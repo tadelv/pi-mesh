@@ -260,6 +260,7 @@ interface InstanceState {
   srv?: { target: string; port: number };
   txt?: Record<string, string>;
   responder?: string;
+  lastLog?: string;
 }
 
 /**
@@ -470,6 +471,20 @@ class DnsSdAssembler {
     }
   }
 
+  /**
+   * mDNS re-answers the same records on every re-query, so a per-packet log
+   * grows without bound (one runtime produced a 9 GB stderr log). Log an
+   * instance's line only when it differs from the last one it emitted; the
+   * line carries host/port/addresses, so a real change still gets a line.
+   */
+  private logOnce(state: InstanceState, line: string): void {
+    if (state.lastLog === line) {
+      return;
+    }
+    state.lastLog = line;
+    this.options.log?.(line);
+  }
+
   private reconcile(state: InstanceState): void {
     // Pieces may arrive in any order or in separate packets: stay silent
     // until PTR+SRV+TXT are all known.
@@ -478,14 +493,16 @@ class DnsSdAssembler {
     }
     const id = state.txt[TXT_KEY_ID];
     if (id === undefined || id === "") {
-      this.options.log?.(
+      this.logOnce(
+        state,
         `mdns: skipping ${state.instance}: TXT record has no id, so there is no peer to name (TXT values are routing labels, never identity)`,
       );
       return;
     }
     const port = state.srv.port;
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-      this.options.log?.(
+      this.logOnce(
+        state,
         `mdns: skipping ${state.instance}: SRV port ${String(port)} is not a dialable port`,
       );
       return;
@@ -493,14 +510,16 @@ class DnsSdAssembler {
     const addresses = this.aRecords.get(state.srv.target) ?? [];
     const host = selectHost(addresses, state.responder);
     if (host === undefined) {
-      this.options.log?.(
+      this.logOnce(
+        state,
         `mdns: skipping ${state.instance}: no IPv4 host for ${state.srv.target} (AAAA records are never used as a dial address)`,
       );
       return;
     }
     const name =
       state.txt[TXT_KEY_NAME] ?? shortInstanceName(state.instance) ?? id;
-    this.options.log?.(
+    this.logOnce(
+      state,
       `mdns: saw ${dnsServiceType(state.serviceType)} name=${name} host=${host} port=${String(port)} addresses=${addresses.join("|") || "none"}`,
     );
     const peer: PeerInput = {

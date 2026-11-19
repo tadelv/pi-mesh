@@ -399,6 +399,50 @@ describe("agent mDNS", () => {
     await handle.stop();
   });
 
+  it("logs a peer once per distinct sighting, not once per re-answer", async () => {
+    // mDNS re-answers on every re-query. Logging each answer grew a real
+    // agent.err.log to 9 GB, so the repeat must be silent - and a genuine
+    // change (new host) must still produce a line.
+    const registry = new PeerRegistry();
+    const mdns = new FakeMdnsSocket();
+    const lines: string[] = [];
+    const handle = browsePeers(registry, {
+      createMdns: () => mdns,
+      log: (line) => lines.push(line),
+    });
+    const service = "_pi-mesh._tcp";
+    const seen = (): number =>
+      lines.filter((line) => line.includes("mdns: saw _pi-mesh._tcp name=BnB"))
+        .length;
+
+    mdns.respond({
+      answers: [
+        ptr(service, "bnb"),
+        srv(service, "bnb", "bnb.local", 7330),
+        txt(service, "bnb", ["id=bnb", "name=BnB"]),
+        a("bnb.local", "192.168.12.111"),
+      ],
+    });
+    expect(seen()).toBe(1);
+
+    for (let i = 0; i < 5; i += 1) {
+      mdns.respond({
+        answers: [
+          ptr(service, "bnb"),
+          srv(service, "bnb", "bnb.local", 7330),
+          txt(service, "bnb", ["id=bnb", "name=BnB"]),
+          a("bnb.local", "192.168.12.111"),
+        ],
+      });
+    }
+    expect(seen()).toBe(1);
+
+    mdns.respond({ answers: [a("bnb.local", "192.168.12.112")] });
+    expect(seen()).toBe(2);
+    expect(lines.some((line) => line.includes("192.168.12.112"))).toBe(true);
+    await handle.stop();
+  });
+
   it("emits nothing without an SRV, and names the reason when TXT lacks id", async () => {
     // An instance with TXT but no SRV has no target and no port, so it is
     // not a peer. An instance whose TXT lacks `id` is skipped with a logged

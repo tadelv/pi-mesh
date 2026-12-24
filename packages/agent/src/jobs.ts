@@ -8,6 +8,7 @@ import {
   type Logger,
 } from "@pi-mesh/shared";
 import type { PiRpcCommand, PiRpcEvent, PiRpcResponse } from "./rpc.js";
+import type { PresencePrincipalKind } from "./presence.js";
 
 /**
  * Concurrent jobs per agent. A Pi session is a full model-backed process, so
@@ -61,6 +62,12 @@ export type JobState = "running" | "stopping" | "exited";
 
 export interface JobSpec {
   readonly peerId: string;
+  /**
+   * The authenticated principal kind that created this job (ADR 0024). Defaults
+   * to `peer` so an unlabelled/local fixture can never be promoted to a paired
+   * control origin; production spawn/resume/handoff always supply it.
+   */
+  readonly originKind?: PresencePrincipalKind;
   readonly project: string;
   readonly cwd: string;
   readonly name: string;
@@ -82,6 +89,7 @@ export interface JobExit {
 export interface JobRecord {
   readonly id: string;
   readonly peerId: string;
+  readonly originKind: PresencePrincipalKind;
   readonly pid: number | undefined;
   readonly startedAt: number;
   readonly argv: readonly string[];
@@ -398,6 +406,7 @@ export class JobManager {
     const record: JobRecord = {
       id,
       peerId: spec.peerId,
+      originKind: spec.originKind ?? "peer",
       pid: handle.pid,
       startedAt: now,
       argv: handle.argv,

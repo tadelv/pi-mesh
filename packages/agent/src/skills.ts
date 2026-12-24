@@ -33,6 +33,13 @@ import { JobStartTimeoutError, type JobManager } from "./jobs.js";
 import { ModelCatalog, hasExactModel } from "./model-catalog.js";
 import { assertInsideWorkspace, resolveWorkspaceRoot } from "./spawner.js";
 import { defaultSessionsRoot, isPlainUuid } from "./sessions.js";
+import {
+  jobVisibleToPrincipal,
+  jobWorkControlAllowed,
+  SessionPresence,
+  type PresencePrincipal,
+  type PresencePrincipalKind,
+} from "./presence.js";
 
 export type SkillInput = Record<string, unknown>;
 export type SkillHandler = (input: SkillInput) => Promise<unknown>;
@@ -83,6 +90,12 @@ export interface SkillRegistryOptions extends SessionStoreOptions {
    * probe answer; card, caps and dispatch agree on it. Defaults to absent.
    */
   intercom?: IntercomOptions;
+  /**
+   * Volatile session-presence lease table (ADR 0024). Injectable so tests can
+   * drive the monotonic clock and bound deterministically; defaults to a fresh
+   * in-memory table that dies with the agent.
+   */
+  presence?: SessionPresence;
 }
 
 /** Who may call a skill: any swarm member, or only an execution grantee. */
@@ -99,6 +112,11 @@ export type SkillRequirement =
 export interface SkillClassification {
   exposure: SkillExposure;
   requires: SkillRequirement;
+  /**
+   * ADR 0024: served only on the local listener for the local swarm identity,
+   * so it is deliberately excluded from servedSkills (card and mDNS caps).
+   */
+  localOnly?: boolean;
 }
 
 /**
@@ -141,6 +159,15 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
   // starts a model turn and is therefore execution (gated, ADR 0008).
   "intercom.list": { exposure: "peer", requires: "intercom" },
   "intercom.send": { exposure: "gated", requires: "intercom" },
+  // ADR 0024: local-only registration of live session presence, restricted to
+  // the local swarm identity over an actual loopback connection by the server.
+  // It is a collaboration signal, never a JobRecord or an execution grant, and
+  // is not advertised on the LAN (servedSkills excludes localOnly entries).
+  "session.presence": {
+    exposure: "peer",
+    requires: "none",
+    localOnly: true,
+  },
 };
 
 function classified(
@@ -150,7 +177,8 @@ function classified(
   return (Object.keys(SKILL_CLASSIFICATION) as Skill[]).filter(
     (skill) =>
       SKILL_CLASSIFICATION[skill]!.exposure === exposure &&
-      SKILL_CLASSIFICATION[skill]!.requires === requires,
+      SKILL_CLASSIFICATION[skill]!.requires === requires &&
+      SKILL_CLASSIFICATION[skill]!.localOnly !== true,
   );
 }
 
@@ -355,12 +383,76 @@ export class SkillRegistry {
   }
 }
 
+/**
+ * The actual authenticated origin for a newly created job (ADR 0024). A
+ * verified call carries both server-injected markers. A direct local call may
+ * carry only `_peerId` (existing fixtures/in-process callers); that is always
+ * recorded as a `peer`, never promoted to a paired `control` origin. A partial
+ * or malformed kind marker is refused (-32602) rather than guessed.
+ */
+function jobOriginFromInput(input: SkillInput): {
+  peerId: string;
+  originKind: PresencePrincipalKind;
+} {
+  const hasKind = "_principalKind" in input;
+  const hasId = "_peerId" in input;
+  if (!hasKind && !hasId) {
+    return { peerId: "unknown-peer", originKind: "peer" };
+  }
+  if (!hasKind && hasId) {
+    const id = input._peerId;
+    if (typeof id === "string" && id.length > 0) {
+      return { peerId: id, originKind: "peer" };
+    }
+    throw new PiMeshError(
+      -32602,
+      "Malformed principal marker: supplying one requires a valid kind and peer id",
+    );
+  }
+  const principal = principalFromInput(input);
+  if (principal === undefined) {
+    throw new PiMeshError(
+      -32602,
+      "Malformed principal marker: supplying one requires a valid kind and peer id",
+    );
+  }
+  return { peerId: principal.id, originKind: principal.kind };
+}
+
+function principalFromInput(input: SkillInput): PresencePrincipal | undefined {
+  const hasKind = "_principalKind" in input;
+  const hasId = "_peerId" in input;
+  // A direct non-mesh registry call carries no principal markers at all and
+  // keeps the local, unfiltered behaviour. A call carrying ONE marker or a
+  // malformed value is refused (-32602) rather than read as local: otherwise
+  // an absent/mangled marker would silently skip visibility filtering.
+  if (!hasKind && !hasId) return undefined;
+  const kind = input._principalKind;
+  const id = input._peerId;
+  if (
+    (kind === "peer" || kind === "control") &&
+    typeof id === "string" &&
+    id.length > 0
+  ) {
+    return { kind, id };
+  }
+  throw new PiMeshError(
+    -32602,
+    "Malformed principal marker: supplying one requires a valid kind and peer id",
+  );
+}
+
 export function createSkillRegistry(
   options: SkillRegistryOptions = {},
 ): SkillRegistry {
   const sessions = new SessionStore(options);
   const registry = options.registry ?? new PeerRegistry();
   const skills = new SkillRegistry();
+  // Volatile session-presence leases (ADR 0024, M1.3 slice 2). Shared by the
+  // local-only `session.presence` skill and by M1.3 slice 3 visibility
+  // filtering (intercom/job views); the server passes the same instance so
+  // registration and filtering can never disagree.
+  const presence = options.presence ?? new SessionPresence();
   const catalog = new ModelCatalog({
     ...(options.piBinary === undefined ? {} : { piBinary: options.piBinary }),
     ...(options.modelCatalogTtlMs === undefined
@@ -518,6 +610,7 @@ export function createSkillRegistry(
     const deadlineMs = input._acceptanceDeadlineMs;
     const deadlineAt =
       typeof deadlineMs === "number" ? Date.now() + deadlineMs : undefined;
+    const origin = jobOriginFromInput(input);
     let record;
     try {
       const remaining =
@@ -526,8 +619,8 @@ export function createSkillRegistry(
           : Math.max(0, deadlineAt - Date.now());
       record = await jobs.startReady(
         {
-          peerId:
-            typeof input._peerId === "string" ? input._peerId : "unknown-peer",
+          peerId: origin.peerId,
+          originKind: origin.originKind,
           project,
           cwd,
           name: project,
@@ -649,11 +742,15 @@ export function createSkillRegistry(
         `session.resume refused: a job already owns session ${sessionId}`,
       );
     }
+    // Validated BEFORE the resuming guard is claimed: a malformed principal
+    // marker throws here, and claiming the guard first would leave the
+    // session permanently stuck as "already being resumed".
+    const origin = jobOriginFromInput(input);
     resumingSessions.add(sessionId);
     try {
       const record = await jobs.startReady({
-        peerId:
-          typeof input._peerId === "string" ? input._peerId : "unknown-peer",
+        peerId: origin.peerId,
+        originKind: origin.originKind,
         project: cwd,
         cwd,
         name: "resume",
@@ -726,12 +823,14 @@ export function createSkillRegistry(
       Object.keys(context).length === 0
         ? task
         : `${task}\n\nContext:\n${JSON.stringify(context, null, 2)}`;
+    const origin = jobOriginFromInput(input);
     try {
       const result = await skills.invoke("process.spawn", {
         project,
         cwd: project,
         prompt,
-        _peerId: input._peerId,
+        _peerId: origin.peerId,
+        _principalKind: origin.originKind,
         _acceptanceDeadlineMs: deadlineMs,
       });
       return { accepted: true, result };
@@ -741,13 +840,21 @@ export function createSkillRegistry(
     }
   });
 
-  skills.register("process.list", async () => {
+  skills.register("process.list", async (input) => {
     assertSkillRequirement("process.list", availability);
     if (options.jobs === undefined) {
       throw new PiMeshError(-32004, "process.list requires a job manager");
     }
+    const principal = principalFromInput(input);
+    const listed = options.jobs.list();
+    const visible =
+      principal === undefined
+        ? listed
+        : listed.filter((job) =>
+            jobVisibleToPrincipal(principal, job, presence),
+          );
     return {
-      jobs: options.jobs.list().map((job) => ({
+      jobs: visible.map((job) => ({
         job_id: job.id,
         session_id: job.sessionId ?? null,
         pid: job.pid ?? null,
@@ -787,6 +894,7 @@ export function createSkillRegistry(
   skills.registerExecution("session.steer", async (input) => {
     const jobId = requiredString(input, "job_id");
     const message = requiredString(input, "message");
+    const principal = principalFromInput(input);
     if (message.trim().length === 0) {
       throw new PiMeshError(-32602, "Skill input requires non-blank message");
     }
@@ -799,6 +907,17 @@ export function createSkillRegistry(
     assertSkillRequirement("session.steer", availability);
     if (options.jobs === undefined) {
       throw new PiMeshError(-32004, "session.steer requires a job manager");
+    }
+    const knownJob = options.jobs.get(jobId);
+    if (
+      knownJob !== undefined &&
+      knownJob.state !== "exited" &&
+      !jobWorkControlAllowed(principal, knownJob, presence)
+    ) {
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "session.steer refused: session has no active presence lease and the caller is not its verified paired origin",
+      );
     }
     // A PROMPT marked streamingBehavior:"steer", not pi's `steer` command.
     //
@@ -976,6 +1095,13 @@ export function createSkillRegistry(
         `Job is not running: ${jobId}`,
       );
     }
+    const principal = principalFromInput(input);
+    if (!jobWorkControlAllowed(principal, job, presence)) {
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "session.set_model refused: session has no active presence lease and the caller is not its verified paired origin",
+      );
+    }
     let models: unknown[];
     try {
       const response = await options.jobs.send(jobId, {
@@ -996,6 +1122,15 @@ export function createSkillRegistry(
     }
     if (!hasExactModel(models, provider, modelId)) {
       throw new PiMeshError(-32602, "Model is not in the Pi catalog");
+    }
+    // Re-check immediately before the mutation: awaiting the catalog is an
+    // unbounded window in which the session can be opted out or its lease can
+    // expire, and the first check must not authorise a later write.
+    if (!jobWorkControlAllowed(principal, job, presence)) {
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "session.set_model refused: the presence lease ended while the model catalog was being read and the caller is not its verified paired origin",
+      );
     }
     const response = await options.jobs.send(jobId, {
       type: "set_model",
@@ -1298,14 +1433,89 @@ export function createSkillRegistry(
   // handler-local authorisation check here, because a second gate would be
   // a second truth about who may execute. Listing is a read: the paired
   // credential, no execution grant.
+  // Volatile session-presence leases (ADR 0024, M1.3 slice 2). Registered
+  // locally but classified localOnly, so it is never advertised in the card
+  // or mDNS caps. The transport boundary (actual loopback + authenticated
+  // local swarm identity) is enforced in AgentServer and marked by
+  // `_presenceLocal`; a direct registry call without that mark is refused
+  // with -32100 rather than bypassing the boundary. No JobRecord, no
+  // transcript write, no persistence.
+  skills.register("session.presence", async (input) => {
+    if (input._presenceLocal !== true) {
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "session.presence is restricted to the local swarm identity over loopback",
+      );
+    }
+    const allowed = ["action", "session_id", "instance_id"];
+    // Only these markers are injected by the server after the wire input has
+    // been validated; any other underscore-prefixed field is a caller-supplied
+    // extra and is refused like any other unexpected key.
+    const trusted = [
+      "_peerId",
+      "_localPeerId",
+      "_presenceLocal",
+      "_principalKind",
+    ];
+    for (const key of Object.keys(input)) {
+      if (trusted.includes(key)) continue;
+      if (!allowed.includes(key)) {
+        throw new PiMeshError(
+          -32602,
+          `session.presence rejects unexpected field: ${key}`,
+        );
+      }
+    }
+    const action = input.action;
+    if (action !== "register" && action !== "renew" && action !== "withdraw") {
+      throw new PiMeshError(
+        -32602,
+        "session.presence action must be register, renew or withdraw",
+      );
+    }
+    const presenceId = (key: "session_id" | "instance_id"): string => {
+      const value = requiredString(input, key);
+      if (value.trim().length === 0 || value.includes("\u0000")) {
+        throw new PiMeshError(
+          -32602,
+          `session.presence ${key} must be a non-blank string`,
+        );
+      }
+      if (Buffer.byteLength(value, "utf8") > 256) {
+        throw new PiMeshError(
+          -32602,
+          `session.presence ${key} exceeds 256 UTF-8 bytes`,
+        );
+      }
+      return value;
+    };
+    const sessionId = presenceId("session_id");
+    const instanceId = presenceId("instance_id");
+    if (action === "register") return presence.register(sessionId, instanceId);
+    if (action === "renew") return presence.renew(sessionId, instanceId);
+    return presence.withdraw(sessionId, instanceId);
+  });
+
   const intercomClient = (): IntercomClient =>
     new IntercomClient(intercomOptions ?? {});
-  skills.register("intercom.list", async () => {
+  skills.register("intercom.list", async (input) => {
     const client = intercomClient();
     assertSkillRequirement("intercom.list", availability);
     const sessions = await client.listSessions();
+    // M1.3 slice 3 (ADR 0023 amendment): an authenticated mesh caller sees
+    // only broker sessions whose exact broker id matches an active Pi session
+    // presence lease. Unregistered/legacy, expired and opted-out sessions
+    // are hidden. The `id` namespaces are NOT assumed equal (pi-intercom
+    // permits a claimed stable id that differs from the Pi session id); a
+    // mismatch is hidden, never inferred from cwd/name/pid. A direct
+    // non-mesh registry call (no principal marker) is local and unchanged.
+    const principal = principalFromInput(input);
+    const visible =
+      principal === undefined
+        ? sessions
+        : sessions.filter((session) => presence.isActive(session.id));
     return {
-      sessions: sessions.map((session) => ({
+      sessions: visible.map((session) => ({
         id: session.id,
         ...(session.name === undefined ? {} : { name: session.name }),
         cwd: session.cwd,
@@ -1327,7 +1537,70 @@ export function createSkillRegistry(
     }
     const client = intercomClient();
     assertSkillRequirement("intercom.send", availability);
-    return client.sendMessage(to, message);
+    const principal = principalFromInput(input);
+    if (principal === undefined) {
+      // Local non-mesh Intercom use is untouched.
+      return client.sendMessage(to, message);
+    }
+    // M1.3 slice 3 (ADR 0023 amendment): resolve the target uniquely against
+    // the CURRENT live broker list (exact id or displayed name), require an
+    // exact active presence lease for that broker id, pin the exact resolved
+    // id, recheck the lease and the broker listing immediately before handoff,
+    // and send only the pinned id. Therefore an alias can never retarget to a
+    // different session between resolution and delivery, and a hidden or
+    // expired target receives nothing (no queued hidden delivery). Unknown,
+    // ambiguous and hidden targets get the same refusal so existence does not
+    // leak.
+    const refuseTarget = (): never => {
+      throw new PiMeshError(
+        ErrorCode.UnknownSession,
+        "intercom.send refused: target is not a uniquely registered live session",
+      );
+    };
+    const resolveUnique = (
+      sessions: { id: string; name?: string; endpointEpoch?: string }[],
+    ) => {
+      const matches = sessions.filter(
+        (session) => session.id === to || session.name === to,
+      );
+      return matches.length === 1 ? matches[0] : undefined;
+    };
+    const initial = resolveUnique(await client.listSessions());
+    if (initial === undefined) return refuseTarget();
+    const pinnedId = initial.id;
+    // The broker's exact target requires BOTH targetId and targetEpoch; a
+    // listing without an epoch cannot be pinned, so it is refused like an
+    // unknown target rather than sent by alias.
+    const pinnedEpoch = initial.endpointEpoch;
+    if (pinnedEpoch === undefined || pinnedEpoch.length === 0) {
+      return refuseTarget();
+    }
+    if (!presence.isActive(pinnedId)) return refuseTarget();
+    // Recheck against a fresh broker listing and the current lease immediately
+    // before handing the pinned exact id+epoch to the broker. If the alias now
+    // points elsewhere, the endpoint rebound, or the session disappeared,
+    // refuse instead of retargeting.
+    const recheck = resolveUnique(await client.listSessions());
+    if (
+      recheck === undefined ||
+      recheck.id !== pinnedId ||
+      recheck.endpointEpoch !== pinnedEpoch
+    ) {
+      return refuseTarget();
+    }
+    if (!presence.isActive(pinnedId)) return refuseTarget();
+    // The lease is rechecked synchronously AFTER connect/registerSender and
+    // immediately before the send frame is written (the connect can outlive
+    // the lease). Past that write the broker owns delivery: the agent cannot
+    // recall or cancel the message, and broker-side queued delivery can
+    // outlive a later withdraw/expiry.
+    return client.sendMessage(pinnedId, message, {
+      targetId: pinnedId,
+      targetEpoch: pinnedEpoch,
+      beforeWrite: () => {
+        if (!presence.isActive(pinnedId)) return refuseTarget();
+      },
+    });
   });
 
   return skills;
@@ -1370,6 +1643,10 @@ export function servedSkills(
 ): Skill[] {
   const serves = (skill: Skill): boolean => {
     const entry = SKILL_CLASSIFICATION[skill]!;
+    // Local-only skills (ADR 0024 session.presence) are never advertised to
+    // LAN peers in the agent card or mDNS caps; their boundary is the local
+    // loopback connection plus the local swarm identity.
+    if (entry.localOnly === true) return false;
     if (entry.exposure === "gated" && !gateOpen) return false;
     if (entry.requires === "jobs" && !jobsAvailable) return false;
     if (entry.requires === "run-layout" && !runsAvailable) return false;

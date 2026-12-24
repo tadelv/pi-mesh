@@ -16,7 +16,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { ErrorCode } from "@pi-mesh/shared";
 import { JobManager } from "../src/jobs.js";
-import { createAgentServer, signedHeaders } from "../src/index.js";
+import {
+  createAgentServer,
+  SessionPresence,
+  signedHeaders,
+} from "../src/index.js";
 import {
   createSkillRegistry,
   EXECUTION_SKILLS,
@@ -89,8 +93,10 @@ async function setup(mode = "catalog", timeoutMs = 1_000, ttlMs = 30_000) {
     },
     unacknowledgedTtlMs: 5_000,
   });
+  const presence = new SessionPresence();
   const skills = createSkillRegistry({
     jobs,
+    presence,
     piBinary: binary,
     modelCatalogTtlMs: ttlMs,
     modelCatalogTimeoutMs: timeoutMs,
@@ -102,6 +108,7 @@ async function setup(mode = "catalog", timeoutMs = 1_000, ttlMs = 30_000) {
     commands,
     pidFile,
     jobs,
+    presence,
     skills,
     // Close the registry BEFORE the jobs: the catalog helper is a process this
     // test owns, and a leaked one would outlive the file. Then remove the root,
@@ -610,6 +617,13 @@ describe("model skills", () => {
     });
     const app = await serve(env.skills, env.parent);
     try {
+      // M1.3 slice 4: a remote known-id set_model requires an active presence
+      // lease unless the caller is the verified paired origin. The fixture
+      // models a live session so this test still reaches Pi's own refusal.
+      env.presence.register(
+        "123e4567-e89b-42d3-a456-426614174099",
+        "model-skills-wire",
+      );
       const body = JSON.parse(
         await post(app.port, "session.set_model", {
           job_id: job.id,
@@ -637,6 +651,10 @@ describe("model skills", () => {
     });
     const app = await serve(env.skills, env.parent);
     try {
+      env.presence.register(
+        "123e4567-e89b-42d3-a456-426614174099",
+        "model-skills-wire",
+      );
       job.state = "stopping";
       const stopped = JSON.parse(
         await post(app.port, "session.set_model", {

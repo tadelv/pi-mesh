@@ -54,6 +54,7 @@ function jobFixture() {
     async start(project = "live") {
       const record = await manager.startReady({
         peerId: controlId,
+        originKind: "control",
         project,
         cwd: process.cwd(),
         name: project,

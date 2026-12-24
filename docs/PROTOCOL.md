@@ -20,8 +20,11 @@ protocol change.
 | `_pi-mesh._tcp` | Agent (only when swarm key present) | `id`, `name`, `version`, `agent_version`, `port`, `caps` |
 
 `caps` is a comma-separated list of skill names the agent serves, and it MUST
-list exactly the skills the listener actually answers. Advertising a skill that
-would be refused is worse than omitting it.
+list exactly the remotely reachable skills the listener actually answers. Local-only
+skills (currently `session.presence`, ADR 0024) are deliberately omitted from
+`caps` and the agent card: they are answered only on the local loopback
+connection by the local swarm identity. Advertising a skill that would be refused
+is worse than omitting it.
 
 There is no `fp` key. M0 advertised a constant `"unpaired"`, which looks like
 data and verifies nothing; the key returns when it has verification semantics
@@ -56,11 +59,11 @@ Each skill also declares its **exposure**:
 | `session.stream` | peer | `{ id }` | SSE stream of `Event` |
 | `mesh.watch` | peer | `{}` | SSE stream of inventory `WatchFrame` (never transcript entries) |
 | `session.models` | peer (ungated; read) | `{ job_id? }` | `{ models: Model[] }` |
-| `session.set_model` | **gated on the spawn policy** | `{ job_id, provider, model_id }` | Pi `set_model` model data |
+| `session.set_model` | **gated on the spawn policy** | `{ job_id, provider, model_id }` | Pi `set_model` model data; for a remote known job the session lease must be active, otherwise refused with `-32100` unless the caller is the job's verified paired-control origin with the current grant |
 | `session.commands` | peer (ungated; read, job manager required) | `{ job_id }` | `{ commands: [{ name, description?, source }] }` from `get_commands` (absolute resource paths are dropped) |
 | `session.status` | peer (ungated; read, job manager required) | `{ job_id }` | `{ model?, thinkingLevel?, tokens?, cost?, contextUsage? }` from `get_state` + `get_session_stats` |
-| `process.list` | peer (ungated; job manager required) | `{}` | `{ jobs: [{ job_id, session_id (nullable), pid (nullable), project, cwd, state, started_at, exit? }] }` |
-| `session.steer` | **gated on the spawn policy** | `{ job_id (mesh id, not PID), message (≤4096 UTF-8 bytes) }` | Pi RPC response; refused with `-32102` when closed |
+| `process.list` | peer (ungated; job manager required) | `{}` | `{ jobs: [{ job_id, session_id (nullable), pid (nullable), project, cwd, state, started_at, exit? }] }`. Remote agent peers see only jobs whose `session_id` has an active `session.presence` lease; a paired control origin keeps visibility of jobs whose recorded `originKind` is `control` and stored `peerId` exactly equals its authenticated control id (ADR 0024). A matching label with peer origin kind is never promoted. `session.abort`/`process.stop` are not filtered |
+| `session.steer` | **gated on the spawn policy** | `{ job_id (mesh id, not PID), message (≤4096 UTF-8 bytes) }` | Pi RPC response; refused with `-32102` when closed; for a remote known job whose Pi session lease is inactive/unregistered/expired, refused with `-32100` unless the caller is the job's verified paired-control origin with the current grant (active leases retain collaboration) |
 | `session.resume` | **gated on the spawn policy** | `{ session_id, acknowledge_concurrent_writers: true }` | `{ job_id, pid, session_id }`; refused with `-32102` when closed |
 | `session.abort` | peer (ungated) | `{ job_id (mesh id, not PID) }` | Pi RPC response |
 | `process.spawn` | **gated on the spawn policy** | `{ project, cwd?, prompt, model? }` | `{ job_id, pid, session_id }` |
@@ -70,8 +73,9 @@ Each skill also declares its **exposure**:
 | `run.findings` | peer (ungated; read, recognised run layout required) | `{}` | `{ findings: [Finding], config, coverage, evaluated_at }` |
 | `run.stop` | **gated on the spawn policy** (recognised run layout required) | `{ run_id }` | `{ run_id, request_id: string\|null, requested: boolean, observed_state: RunState }`; terminal run answers `requested:false, request_id:null` and writes nothing; refused with `-32102` when closed, `-32108` for an unknown run, `-32109` for `RUN_CONTROL_UNAVAILABLE`, `-32004` when no recognised layout exists at all |
 | `run.steer` | **gated on the spawn policy** (recognised run layout required) | `{ run_id, message (non-blank, ≤128 KiB UTF-8) }` | `{ run_id, request_id: string\|null, requested: boolean, observed_state: RunState }`; `request_id` is the committed filename without `.json` (no filesystem path is exposed); a terminal run is `-32109` naming the observed state; refused with `-32102` when closed, `-32004` when no recognised layout exists at all |
-| `intercom.list` | peer (ungated; read, live local broker required) | `{}` | `{ sessions: [{ id, name?, cwd, model, pid, started_at, last_activity }] }` - which Pi sessions are **live right now** on this machine, not which transcript files exist; refused with `-32004` (naming the broker) when absent |
-| `intercom.send` | **gated on the spawn policy** (live local broker required) | `{ to, message }` | `{ delivery: delivered \| queued \| unknown \| failed, code?, reason?, injected, note? }`; refused with `-32102` when closed, `-32004` when the broker is absent |
+| `intercom.list` | peer (ungated; read, live local broker required) | `{}` | `{ sessions: [{ id, name?, cwd, model, pid, started_at, last_activity }] }` - which Pi sessions are **live right now** on this machine, not which transcript files exist; refused with `-32004` (naming the broker) when absent. Remote (mesh) calls return only broker sessions whose exact broker `id` has an active `session.presence` lease: unregistered/legacy, withdrawn and expired sessions are hidden (ADR 0023 amendment). The broker's `endpointEpoch` is retained internally for send pinning and never returned. |
+| `intercom.send` | **gated on the spawn policy** (live local broker required) | `{ to, message }` | `{ delivery: delivered \| queued \| unknown \| failed, code?, reason?, injected, note? }`; refused with `-32102` when closed, `-32004` when the broker is absent, `-32101` when a remote `to` does not resolve uniquely to an active-lease broker session (unknown/ambiguous/hidden indistinguishable, nothing delivered). The resolved broker id AND its broker `endpointEpoch` are both pinned from the current list (a listing without an epoch is refused); the listing and lease are rechecked before connecting, and the lease is rechecked synchronously after connect/register immediately before the send frame is written. The broker's exact target (both `targetId` and `targetEpoch`) refuses a rebound endpoint with `E_TARGET_REBOUND`. Refusals happen before submission: once the send frame is written the broker owns delivery, the agent cannot recall or cancel it, and broker-side queued delivery to a disconnected session can outlive a later withdraw/expiry. Malformed principal metadata on a filtered skill is `-32602`, never an unfiltered local call. |
+| `session.presence` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ action: "register" \| "renew" \| "withdraw", session_id, instance_id }` | `{ active: boolean }`; refused with `-32100` outside the local boundary, `-32602` on malformed input |
 
 A peer exposure means the skill is reachable by any swarm member, and never
 means unauthenticated: every request carries a proof (below).
@@ -148,6 +152,79 @@ Steering is gated with spawning because injected prompts cause tool
 execution. Stopping is not gated: `session.abort` and `process.stop` are
 allowed to any member, since reducing activity cannot be the more dangerous
 operation.
+
+### Session presence (`session.presence`, local-only)
+
+ADR 0024's registration operation. It is served on the existing agent listener
+through the existing signed A2A `message/send` path; there is no new listener,
+route or pairing flow. It is **local-only** and therefore absent from the agent
+card and mDNS `caps` (see above).
+
+A call is refused with `-32100` (`PI_MESH_UNAUTHORIZED`) unless all of the
+following hold:
+
+- the connection's actual socket remote address is loopback (`127.0.0.0/8`,
+  `::1` or IPv4-mapped `::ffff:127.x.x.x`); a missing socket address is
+  refused, and headers are never used as proof of locality;
+- the request passed the existing swarm-key proof, so the principal is a
+  `peer` rather than a paired `control`; and
+- the authenticated peer id is the agent's own local swarm identity.
+
+This is a trusted-host collaboration signal, not proof of process ownership:
+the swarm key is shared, so another key holder could claim the local id, but a
+remote holder still cannot pass the actual-loopback check. No transcript is
+written and no mesh job id is created.
+
+Input is exactly `{ action, session_id, instance_id }`, all non-blank strings
+(`session_id` and `instance_id` at most 256 UTF-8 bytes), and additional fields
+are `-32602`. The daemon keeps one volatile, in-memory lease per `session_id`:
+
+| Action | Result |
+|---|---|
+| `register` | No live lease: create it, `{ active: true }`. Same `instance_id`: idempotent refresh, `{ active: true }`. Different live `instance_id`: refused, `{ active: false }`, the live lease is never displaced. Table at its live-lease bound: refused, `{ active: false }`, nothing is evicted. |
+| `renew` | Missing or expired lease: `{ active: false }` (the client may register again). Matching `instance_id`: extend to `now + 45s`, `{ active: true }`. A different active instance: `{ active: false }` and unchanged. |
+| `withdraw` | Matching `instance_id`: delete the lease, `{ active: false }`. Missing, expired or stale instance: `{ active: false }` and any replacement is unchanged. |
+
+`active` means this `instance_id` holds an active lease after the call. The
+lease lifetime is **45 seconds** measured by the daemon's monotonic clock
+(`performance.now()`, not wall time); a lease is live while `now < expires_at`
+and expires at exactly 45 seconds from its last register/renew. Expired entries
+are pruned lazily. The table is volatile (a daemon restart starts empty, so the
+next renew answers inactive and the client re-registers) and bounded (default
+1024 live leases; excess new registrations are refused, never evicting live
+sessions). Updates are synchronous and serialized in the daemon. A stale
+instance's renew or withdraw cannot change its replacement because both require
+the stored instance id to match. The extension is expected to renew nominally
+every 15 seconds and withdraw on clean exit/opt-out; if withdrawal is
+unreachable it is unconfirmed until acknowledgement or expiry.
+
+M1.3 slice 4 binds every job created by `process.spawn`, `session.resume` or
+`mesh.handoff` to the direct caller's actual authenticated principal kind and
+exact id (`originKind` + `peerId`); a swarm label is never promoted to a paired
+origin and a swarm-origin job has no authenticated human origin. Remote
+known-id `session.steer` and `session.set_model` fail closed with `-32100` when
+the job's session lease is inactive, unregistered or expired, unless the caller
+is that job's verified `control` origin with the exact id and the current
+execution grant (the shared dispatch gate still runs first, so a closed gate
+answers `-32102`). An active lease keeps ordinary authorized collaboration.
+`session.abort` and `process.stop` remain ungated and job-id-scoped for
+authenticated peers, including after opt-out or credential removal;
+`process.list`/`mesh.watch` use the same kind-aware visibility predicate, and
+removing a paired credential revokes new requests at authentication (`-32100`)
+without any alternate auth path.
+
+M1.3 slice 3 applies this lease table to remote `intercom.list`,
+`intercom.send`, `process.list` and `mesh.watch` job frames as specified in
+the ADR 0023 amendment above. `mesh.watch` applies the visibility predicate
+before diffing the job truth: an opt-out/expiry emits `job-removed` for a job
+the subscriber was shown, re-entry emits `job`, hidden job payloads are never
+queued, and unrelated hidden job changes emit nothing. A filtered call whose
+principal markers are present but malformed is refused with `-32602` rather
+than treated as a local unfiltered request. The broker's own session id is matched only by
+exact equality to the Pi session lease id; because pi-intercom can assign or
+accept a broker id that differs from the Pi session id, a mismatch is hidden
+(fail closed) and never inferred from display fields. Historical session
+inventory is unchanged.
 
 ### Runs-plane reads (`run.list`, `run.findings`)
 
@@ -636,6 +713,32 @@ peer's ordinary rejection. `task` is the child's initial prompt. When
 `context` is non-empty it is appended to that prompt under the exact `Context:`
 heading. `project` is resolved beneath the configured workspace root and uses
 the same containment check as `process.spawn`.
+
+## Pi extension mapping (no wire change)
+
+The `mesh` tool in `packages/pi-overseer` is a client of existing skills only.
+It adds no skill, route, listener or authentication path; its tool actions map
+onto the wire as follows:
+
+| Tool action | Existing skill | Input mapping |
+|---|---|---|
+| `peers` | `mesh.peers` | `{}` through the local agent over loopback |
+| `models` | `session.models` | `{}` (the destination's advertised model catalog) |
+| `spawn` | `process.spawn` | `{ project, cwd: project, prompt, model? }` where `prompt` is the tool's `task` and `model` is the exact optional `provider` + `model_id` pair |
+| `jobs` | `process.list` | `{}` |
+| `status` | `session.status` | `{ job_id }` |
+| `abort` | `session.abort` | `{ job_id }` |
+| `handoff` | `mesh.handoff` | the existing handoff payload |
+| `follow` | `session.read` | `{ id, since? }` |
+| `steer` | `session.steer` | `{ job_id, message }` |
+| `stop` | `process.stop` | `{ job_id }` |
+
+A missing or invalid `spawn` or `handoff` reply after the request was sent is
+reported as an unknown outcome: the tool does not retry or fall back, attempts
+at most one `process.list` read on the same peer, and presents those jobs only
+as unattributed candidates. An empty or failed list is not proof that nothing
+started. Coded peer refusals remain distinct, and the per-session outbound
+off setting also suppresses that follow-up read.
 
 ## Error codes
 

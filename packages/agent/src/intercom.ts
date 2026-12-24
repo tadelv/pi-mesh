@@ -60,6 +60,13 @@ export interface IntercomOptions {
 export interface IntercomSession {
   id: string;
   name?: string;
+  /**
+   * Broker-assigned endpoint epoch for the current connection with this id.
+   * Retained internally for exact-target pinning (M1.3 slice 3): the broker's
+   * exact target requires BOTH targetId and targetEpoch, and a reconnect
+   * gives the same id a new epoch. Never returned by `intercom.list`.
+   */
+  endpointEpoch?: string;
   /** Display data only (types.ts): liveness, never identity. */
   cwd: string;
   model: string;
@@ -67,6 +74,21 @@ export interface IntercomSession {
   pid: number;
   startedAt: number;
   lastActivity: number;
+}
+
+/** Exact broker target pin plus the synchronous pre-write guard. */
+export interface IntercomSendPin {
+  /** Exact broker session id to address; the alias `to` is never sent. */
+  targetId: string;
+  /** Endpoint epoch observed for that id; the broker refuses a changed epoch. */
+  targetEpoch: string;
+  /**
+   * Synchronous guard run AFTER connect/registerSender and immediately BEFORE
+   * the send frame is written. Throwing refuses before submission: no send
+   * frame leaves this process. Once the frame is submitted the broker owns
+   * delivery and the agent cannot recall it.
+   */
+  beforeWrite?: () => void;
 }
 
 export type IntercomDelivery = "delivered" | "queued" | "unknown" | "failed";
@@ -194,6 +216,13 @@ function isIntercomSessionInfo(value: unknown): value is IntercomSession {
   if (typeof value.startedAt !== "number") return false;
   if (typeof value.lastActivity !== "number") return false;
   if (value.name !== undefined && typeof value.name !== "string") return false;
+  if (
+    value.endpointEpoch !== undefined &&
+    (typeof value.endpointEpoch !== "string" ||
+      value.endpointEpoch.length === 0)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -490,6 +519,9 @@ export class IntercomClient {
       return sessions.map((session) => ({
         id: session.id,
         ...(session.name === undefined ? {} : { name: session.name }),
+        ...(session.endpointEpoch === undefined
+          ? {}
+          : { endpointEpoch: session.endpointEpoch }),
         cwd: session.cwd,
         model: session.model,
         pid: session.pid,
@@ -514,7 +546,20 @@ export class IntercomClient {
    * when a `message_receipt` with status `injected` actually arrives within
    * the bounded wait. Never reported as steered for anything weaker.
    */
-  async sendMessage(to: string, text: string): Promise<IntercomSendResult> {
+  async sendMessage(
+    to: string,
+    text: string,
+    pin?: IntercomSendPin,
+  ): Promise<IntercomSendResult> {
+    if (
+      pin !== undefined &&
+      (pin.targetId.length === 0 || pin.targetEpoch.length === 0)
+    ) {
+      throw new PiMeshError(
+        -32602,
+        "intercom.send exact target requires a non-empty id and endpoint epoch",
+      );
+    }
     let connection: BrokerConnection;
     try {
       connection = await BrokerConnection.open(this.socketPath, this.timeoutMs);
@@ -526,6 +571,11 @@ export class IntercomClient {
     }
     try {
       await registerSender(connection, this.timeoutMs);
+      pin?.beforeWrite?.();
+      // M1.3 slice 3 race guard: connect/register awaited above, so the lease
+      // (or any other pin invariant) is rechecked synchronously here, in the
+      // same tick as the broker write below. A throw refuses before
+      // submission; no send frame is written.
       type SendOutcome =
         | { delivery: "delivered" | "queued" }
         | {
@@ -538,7 +588,10 @@ export class IntercomClient {
       const outcome = await connection.request<SendOutcome>(
         {
           type: "send",
-          to,
+          to: pin === undefined ? to : pin.targetId,
+          ...(pin === undefined
+            ? {}
+            : { targetId: pin.targetId, targetEpoch: pin.targetEpoch }),
           message: {
             id: messageId,
             timestamp: Date.now(),

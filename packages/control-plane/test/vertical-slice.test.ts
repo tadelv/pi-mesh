@@ -95,11 +95,26 @@ it("pairs a real agent, syncs its session, and retains the cache offline", async
     }),
   });
   const sourceJob = jobs.start({
-    peerId: identity.peerId,
+    peerId: controlId,
+    originKind: "control",
     project: "/synthetic/job-project",
     cwd: "/synthetic/job-project",
     name: "sync-test",
   });
+  const hiddenJob = jobs.start({
+    peerId: identity.peerId,
+    project: "/synthetic/hidden-job-project",
+    cwd: "/synthetic/hidden-job-project",
+    name: "hidden-sync-test",
+  });
+  expect(
+    jobs.list().map((job) => job.id),
+    "positive control: the control-owned job exists before sync",
+  ).toContain(sourceJob.id);
+  expect(
+    jobs.list().map((job) => job.id),
+    "positive control: the agent-owned job exists before sync",
+  ).toContain(hiddenJob.id);
   const agent = createAgentServer({
     jobs,
     spawnPolicy: parseSpawnPolicy(undefined, "*"),
@@ -150,6 +165,10 @@ it("pairs a real agent, syncs its session, and retains the cache offline", async
       project: "/synthetic/job-project",
     }),
   );
+  expect(
+    firstState.jobs.map((job) => job.job_id),
+    "process.list visibility clause: a job owned by another principal is not mirrored",
+  ).not.toContain(hiddenJob.id);
   const restartedControl = createControlServer({
     store,
     host: "127.0.0.1",
@@ -171,6 +190,10 @@ it("pairs a real agent, syncs its session, and retains the cache offline", async
     "restart clause: job freshness is not persisted",
   ).toBeNull();
   expect(restartedState.jobs.map((job) => job.job_id)).toContain(sourceJob.id);
+  expect(
+    restartedState.jobs.map((job) => job.job_id),
+    "restart cache clause: the hidden job is not retained either",
+  ).not.toContain(hiddenJob.id);
   await restartedControl.stop();
   controls.pop();
   const state = await fetch(`http://127.0.0.1:${address.port}/api/state`, {
@@ -225,6 +248,10 @@ it("pairs a real agent, syncs its session, and retains the cache offline", async
   expect(jobsFailureState.jobs.map((job) => job.job_id)).toContain(
     sourceJob.id,
   );
+  expect(
+    jobsFailureState.jobs.map((job) => job.job_id),
+    "failed process.list cache clause: the hidden job stays absent",
+  ).not.toContain(hiddenJob.id);
 
   await agent.stop();
   agents.pop();
@@ -254,6 +281,10 @@ it("pairs a real agent, syncs its session, and retains the cache offline", async
       ?.jobs_synced_at,
   ).toBeNull();
   expect(staleData.jobs.map((job) => job.job_id)).toContain(sourceJob.id);
+  expect(
+    staleData.jobs.map((job) => job.job_id),
+    "offline cache clause: the hidden job stays absent",
+  ).not.toContain(hiddenJob.id);
   const cachedRead = await fetch(sessionUrl, { headers });
   const cachedData = (await cachedRead.json()) as {
     events: unknown[];

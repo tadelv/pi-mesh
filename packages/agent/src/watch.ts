@@ -50,6 +50,15 @@ export interface SessionWatchOptions {
   /** Optional jobs plane: job state changes are inventory facts too. */
   jobs?: JobManager;
   /**
+   * Visibility predicate for live job metadata (M1.3 slice 3, ADR 0024).
+   * Applied to the current job list BEFORE diffing, so a hidden job never
+   * enters the emitted truth set or any queued frame, and a job that becomes
+   * hidden is reported as `job-removed` while a job that becomes visible
+   * again is reported as `job`. Absent means every job is visible (local
+   * watch, unchanged).
+   */
+  jobVisible?: (job: ReturnType<JobManager["list"]>[number]) => boolean;
+  /**
    * Optional runs plane (M8-7): the same epoch the `run.list` /
    * `run.findings` handlers read, so the watch carries no second evaluator.
    * Absent means the watch reports no runs and no findings - omitted from
@@ -219,6 +228,8 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
   private readonly reconcileIntervalMs: number;
   private readonly maxBufferedFrames: number;
   private readonly jobs: JobManager | undefined;
+  private readonly jobVisible:
+    ((job: ReturnType<JobManager["list"]>[number]) => boolean) | undefined;
   private readonly runs: RunsPlane | undefined;
   private readonly statFn: (
     path: string,
@@ -267,6 +278,7 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
       throw new Error("maxBufferedFrames must be a finite number >= 1");
     }
     this.jobs = options.jobs;
+    this.jobVisible = options.jobVisible;
     this.runs = options.runs;
     this.statFn =
       options.stat ??
@@ -290,7 +302,6 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
     const sessions = await this.store.list();
     if (this.stopped) return;
     for (const summary of sessions) this.byId.set(summary.id, summary);
-    for (const job of this.currentJobs()) this.jobsById.set(job.job_id, job);
     // The bootstrap carries the agent's runs and findings alongside sessions
     // and jobs (M8-7), so a newly connected agent needs no second round
     // trip. A failed observation omits the field - not observed, never an
@@ -318,6 +329,10 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
     }
     await this.rebuildIndex();
     if (this.stopped) return;
+    // Sample visible jobs only now, after the index rebuild, so the snapshot
+    // reports lease state as of emission rather than as of connect: a lease
+    // withdrawn during bootstrap must not be emitted as still visible.
+    for (const job of this.currentJobs()) this.jobsById.set(job.job_id, job);
     this.enqueue({
       type: "snapshot",
       sessions: [...this.byId.values()],
@@ -332,8 +347,10 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
 
   private currentJobs(): WatchJob[] {
     if (this.jobs === undefined) return [];
+    const visible = this.jobVisible;
     return this.jobs
       .list()
+      .filter((job) => visible === undefined || visible(job))
       .map((job) =>
         jobSummary({ id: job.id, sessionId: job.sessionId, state: job.state }),
       );
@@ -458,6 +475,10 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
 
   private emitJobDeltas(): void {
     if (this.jobs === undefined) return;
+    // Visibility is applied inside currentJobs() before this diff, so a job
+    // that opted out (or lost its lease) leaves the visible truth and emits
+    // `job-removed`, and a job that re-enters emits `job` again. Hidden job
+    // payloads are never enqueued.
     const current = new Map<string, WatchJob>();
     for (const job of this.currentJobs()) current.set(job.job_id, job);
     for (const [id, job] of current) {

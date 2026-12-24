@@ -36,8 +36,8 @@ export class OverseerPanel {
   private readonly theme: Theme;
   private readonly done: () => void;
   private scroll = 0;
-  private lastWidth?: number;
-  private lastLines?: string[];
+  private lastWidth: number | undefined;
+  private lastLines: string[] | undefined;
 
   constructor(
     data: PanelData,

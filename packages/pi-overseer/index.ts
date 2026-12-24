@@ -33,7 +33,18 @@ import {
   type ControlChannelStatus,
   type ControlCommand,
 } from "./channel.ts";
-import { executeMeshAction, type MeshToolDetails } from "./mesh.ts";
+import {
+  defaultMeshDeps,
+  executeMeshAction,
+  type MeshToolDetails,
+} from "./mesh.ts";
+import { handleMeshCommand, SessionOutbound } from "./outbound.ts";
+import {
+  defaultPresenceDeps,
+  describePresenceStatus,
+  SessionPresenceClient,
+  type PresenceDeps,
+} from "./presence.ts";
 import { executeLocalControl, isVerb, type Verb } from "./control.ts";
 import {
   attentionRuns,
@@ -108,6 +119,11 @@ const MeshParams = Type.Object({
   action: Type.Union(
     [
       Type.Literal("peers"),
+      Type.Literal("models"),
+      Type.Literal("spawn"),
+      Type.Literal("jobs"),
+      Type.Literal("status"),
+      Type.Literal("abort"),
       Type.Literal("handoff"),
       Type.Literal("follow"),
       Type.Literal("steer"),
@@ -115,17 +131,21 @@ const MeshParams = Type.Object({
     ],
     {
       description:
-        "peers: list the fleet. handoff: hand one task to a peer. follow: read that session. steer/stop: redirect or end its job.",
+        "peers: list the fleet. models: list a peer's advertised Pi models. spawn: start a managed job on a peer with an explicit project, task prompt and optional exact model. jobs/status: list jobs or read one job's reported state. abort: abort a running turn. handoff: hand one task to a peer. follow: read that session. steer/stop: redirect or end its job.",
     },
   ),
   peer: Type.Optional(
     Type.String({ description: "Peer id from action peers" }),
   ),
   task: Type.Optional(
-    Type.String({ description: "The work to hand off (handoff)" }),
+    Type.String({
+      description: "The work to hand off (handoff) or initial prompt (spawn)",
+    }),
   ),
   project: Type.Optional(
-    Type.String({ description: "Project path on the destination (handoff)" }),
+    Type.String({
+      description: "Project path on the destination (spawn/handoff)",
+    }),
   ),
   context: Type.Optional(
     Type.Record(Type.String(), Type.Unknown(), {
@@ -141,6 +161,18 @@ const MeshParams = Type.Object({
   message: Type.Optional(Type.String({ description: "Steering text (steer)" })),
   since: Type.Optional(
     Type.String({ description: "Entry id to resume from (follow)" }),
+  ),
+  provider: Type.Optional(
+    Type.String({
+      description:
+        "Exact provider for spawn, together with model_id (from action models)",
+    }),
+  ),
+  model_id: Type.Optional(
+    Type.String({
+      description:
+        "Exact model id for spawn, together with provider (from action models)",
+    }),
   ),
 });
 
@@ -208,9 +240,21 @@ function summaryText(data: PanelData): string {
   return out.join("\n");
 }
 
-export default function (pi: ExtensionAPI) {
+export interface OverseerExtensionOptions {
+  /** Test seam for the local session-presence client. */
+  presence?: PresenceDeps;
+}
+
+export default function (
+  pi: ExtensionAPI,
+  options: OverseerExtensionOptions = {},
+) {
   const config = loadConfig();
   const notified = new Set<string>();
+  const outbound = new SessionOutbound();
+  const presence = new SessionPresenceClient(
+    options.presence ?? defaultPresenceDeps(),
+  );
   let liveCtx: ExtensionContext | undefined;
 
   // Mirror pi-subagents' own identity (`getSessionFile() ?? getSessionId()`), which is
@@ -222,6 +266,15 @@ export default function (pi: ExtensionAPI) {
         liveCtx?.sessionManager.getSessionFile() ??
         liveCtx?.sessionManager.getSessionId()
       );
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** The actual Pi session id (never the transcript path or a PID). */
+  const piSessionId = (): string | undefined => {
+    try {
+      return liveCtx?.sessionManager.getSessionId();
     } catch {
       return undefined;
     }
@@ -312,7 +365,7 @@ export default function (pi: ExtensionAPI) {
       target: owner,
       runId,
       verb,
-      text,
+      ...(text === undefined ? {} : { text }),
     });
     return published.ok
       ? {
@@ -432,30 +485,75 @@ export default function (pi: ExtensionAPI) {
     name: "mesh",
     label: "Mesh",
     description:
-      "Discover pi-mesh peers, hand one task to a chosen peer, then follow, steer or stop it. " +
-      "A handoff addressed at loopback starts work on this machine, not remotely. " +
+      "Discover pi-mesh peers, list advertised models and managed jobs, spawn or hand off work on a chosen peer, then read status, abort, follow, steer or stop it. " +
+      "A spawn or handoff addressed at loopback starts work on this machine, not remotely. " +
       "Needs the pi-mesh agent installed here; otherwise every action refuses and local oversight is unaffected.",
     parameters: MeshParams,
 
     async execute(_toolCallId, params) {
-      const result = await executeMeshAction({
-        action: params.action as string,
-        ...(params.peer === undefined ? {} : { peer: params.peer }),
-        ...(params.task === undefined ? {} : { task: params.task }),
-        ...(params.project === undefined ? {} : { project: params.project }),
-        ...(params.context === undefined
-          ? {}
-          : { context: params.context as Record<string, unknown> }),
-        ...(params.session === undefined ? {} : { session: params.session }),
-        ...(params.job === undefined ? {} : { job: params.job }),
-        ...(params.message === undefined ? {} : { message: params.message }),
-        ...(params.since === undefined ? {} : { since: params.since }),
-      });
+      const result = await executeMeshAction(
+        {
+          action: params.action as string,
+          ...(params.peer === undefined ? {} : { peer: params.peer }),
+          ...(params.task === undefined ? {} : { task: params.task }),
+          ...(params.project === undefined ? {} : { project: params.project }),
+          ...(params.context === undefined
+            ? {}
+            : { context: params.context as Record<string, unknown> }),
+          ...(params.session === undefined ? {} : { session: params.session }),
+          ...(params.job === undefined ? {} : { job: params.job }),
+          ...(params.message === undefined ? {} : { message: params.message }),
+          ...(params.since === undefined ? {} : { since: params.since }),
+          ...(params.provider === undefined
+            ? {}
+            : { provider: params.provider }),
+          ...(params.model_id === undefined
+            ? {}
+            : { model_id: params.model_id }),
+        },
+        {
+          ...defaultMeshDeps(),
+          outboundEnabled: () => outbound.isEnabled(selfSessionKey()),
+        },
+      );
       return {
         content: result.content,
         details: result.details,
         ...(result.isError === true ? { isError: true as const } : {}),
       };
+    },
+  });
+
+  let meshCommandGeneration = 0;
+  pi.registerCommand("mesh", {
+    description:
+      "Enable, disable or show outbound mesh tools for this Pi session (on | off | status)",
+    handler: async (args, ctx) => {
+      liveCtx = ctx;
+      const session = selfSessionKey();
+      const verb = (args ?? "").trim().toLowerCase();
+      const commandGeneration = ++meshCommandGeneration;
+      // Apply the command exactly once, synchronously, before awaiting any
+      // presence round-trip. Completion only reports: a slow earlier command
+      // must never reapply its mutation over a newer opt-out.
+      const outcome = handleMeshCommand(args ?? "", session, outbound);
+      if (verb === "off" || verb === "disable") {
+        await presence.optOut();
+      } else if (verb === "on" || verb === "enable") {
+        await presence.optIn(piSessionId());
+      }
+      if (commandGeneration !== meshCommandGeneration) return;
+      const showsStatus =
+        verb === "" ||
+        verb === "status" ||
+        verb === "off" ||
+        verb === "disable" ||
+        verb === "on" ||
+        verb === "enable";
+      const text = showsStatus
+        ? `${outcome.text}\n${describePresenceStatus(presence.status())}`
+        : outcome.text;
+      ctx.ui.notify(text, outcome.level);
     },
   });
 
@@ -480,9 +578,11 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     liveCtx = ctx;
+    outbound.syncSession(selfSessionKey());
     channel.register();
+    await presence.start(piSessionId());
   });
 
   pi.on("session_tree", (_event, ctx) => {
@@ -541,8 +641,12 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.setStatus("overseer", bits.join(" · "));
   });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", async () => {
     notified.clear();
+    // Switching or quitting: this session's local participation is off now;
+    // withdrawal is best-effort and bounded.
+    outbound.setEnabled(selfSessionKey(), false);
     channel.dispose();
+    await presence.shutdown();
   });
 }

@@ -24,3 +24,4 @@ export * from "./jobs.js";
 export * from "./spawn-env.js";
 export * from "./spawner.js";
 export * from "./intercom.js";
+export * from "./presence.js";

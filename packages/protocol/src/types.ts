@@ -24,7 +24,8 @@ export type Skill =
   | "run.stop"
   | "run.steer"
   | "intercom.list"
-  | "intercom.send";
+  | "intercom.send"
+  | "session.presence";
 
 export interface ControlTxtRecord {
   id: string;

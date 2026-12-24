@@ -16,7 +16,7 @@ liveness is tri-state - `alive | dead | unknown` with its evidence
 (reason, probe time) - from `@pi-mesh/runs` (ADR 0021 decision 1): a
 successful probe proves a process exists, never that it is this run's
 runner; EPERM is `unknown`, a Linux zombie is `dead`. A run counts as
-live only when its state is active (`queued/running/paused`) *and* its
+live only when its state is active (`queued/running/paused`) _and_ its
 probe came back `alive`; anything else is still listed, with its reason
 shown (`◐ unknown(permission-denied)`).
 
@@ -36,25 +36,69 @@ controls its own runs; cross-window control goes quiet.
 ## Surfaces
 
 - **`/overseer`** — live panel: control status, findings, live runs, sessions.
+- **`/mesh`** — local outbound opt-out for the current Pi session: `on | off | status`.
+  Enabled by default; `off` makes the `mesh` tool refuse every action before any
+  credential load or request. State is process-local and resets to enabled when
+  the Pi session changes. Local Intercom, historical reads and daemon emergency
+  controls are unaffected; this is a collaboration setting, not a sandbox.
+  `status` also reports the local `session.presence` state.
+- **Session presence (M1.3 slice 2, ADR 0024)** — when the extension starts a Pi
+  session it registers the actual Pi session id with a fresh per-session
+  instance id through the existing authenticated loopback client
+  (`session.presence`, local-only), renews every 15 s on an unref'd timer, and
+  re-registers when the daemon answers `{ active: false }` (expiry or daemon
+  restart). No credentials or swarm key are generated on startup: if pi-mesh is
+  not configured the client reports `unavailable` and sends nothing, and a
+  daemon that does not support the skill stops renewals with a clear status.
+  `/mesh off` turns local participation off immediately and withdraws
+  best-effort; if the daemon cannot be reached the status says `unconfirmed`
+  (the lease expires within 45 s). `/mesh on` registers again, and session
+  switch/shutdown withdraws cleanly. Changes are serialized so a slow reply
+  cannot resurrect an opted-out or switched session. Presence is a local
+  collaboration signal: it makes no inbound privacy claim and does not filter
+  Intercom, jobs or transcripts by itself.
+
 - **`overseer` tool** — actions `summary | runs | sessions | findings | steer | stop | interrupt`.
-- **`mesh` tool** — actions `peers | handoff | follow | steer | stop`: discover
-  peers through the local agent over loopback, hand one task to a chosen peer
-  (existing `mesh.handoff`, gated there), then `session.read`, `session.steer`
-  or `process.stop` on that peer. Reuses the agent's authenticated client; a
-  handoff at loopback starts work on this machine and says so. Needs the
-  pi-mesh agent installed here, otherwise every action refuses.
+- **`mesh` tool** — actions
+  `peers | models | spawn | jobs | status | abort | handoff | follow | steer | stop`:
+  discover peers and their advertised Pi models through the local agent over
+  loopback, start a managed job with an explicit `project`, task prompt and
+  optional exact `provider` + `model_id` (`process.spawn`, gated there), or hand
+  one task to a chosen peer (existing `mesh.handoff`, gated there; `handoff`
+  refuses `provider`/`model_id` explicitly before any request). `spawn` and
+  `handoff` reject surrounding whitespace in project paths. `spawn` also
+  rejects it in provider and model IDs rather than changing the selection. `jobs`
+  (`process.list`) verifies the reported working directory and state; `status`
+  (`session.status`) reports the chosen job's model and usage; `abort`
+  (`session.abort`) aborts a turn and the same job remains steerable once idle.
+  Then `session.read`, `session.steer` or `process.stop` on that peer. Reuses the
+  agent's authenticated client and adds no wire skill, route or auth. A peer
+  must be named explicitly: a spawn or handoff at loopback starts work on this
+  machine and says so, and a requested model is never silently dropped.
+
+  When a spawn or handoff reply is missing or invalid after the request was
+  sent - including a handoff task that is not `TASK_STATE_WORKING` with
+  matching handles or an explicit `TASK_STATE_REJECTED` with an id - the tool
+  reports the outcome as **unknown**, never retries and never
+  falls back locally. It attempts at most one `process.list` read on the same
+  peer and presents the listed jobs only as unattributed candidates; an empty
+  or failed read is explicitly not proof nothing started. Coded peer refusals
+  (`-32102`, `-32004`, ...) stay distinct refusals with no reconciliation read.
+  `/mesh off` also suppresses that follow-up read. Needs the pi-mesh agent
+  installed here, otherwise every action refuses.
+
 - **Status line** — `N live · X finding(s) · steer ready`.
 
 ## Rules
 
 Deterministic thresholds in `config.json`:
 
-| rule | fires when |
-|---|---|
-| `run-stale` | active run, no update for `staleMs` |
-| `run-long` | active run older than `maxRuntimeMs` |
-| `run-budget-usd` | any run cost > `maxCostUsd` |
-| `run-budget-tokens` | any run tokens > `maxTokens` |
+| rule                     | fires when                                                        |
+| ------------------------ | ----------------------------------------------------------------- |
+| `run-stale`              | active run, no update for `staleMs`                               |
+| `run-long`               | active run older than `maxRuntimeMs`                              |
+| `run-budget-usd`         | any run cost > `maxCostUsd`                                       |
+| `run-budget-tokens`      | any run tokens > `maxTokens`                                      |
 | `session-failure-streak` | trailing `failureStreak` consecutive `failed` runs in one session |
 
 Thresholds are evaluated by `@pi-mesh/runs` - see "Run evidence comes
@@ -86,16 +130,18 @@ They register for control but skip the scan, notifications, and auto-actions.
 
 ## Layout
 
-| file | role |
-|---|---|
-| `discovery.ts` | scans sessions + run artifacts (plain `node:fs`, testable) |
-| `mesh.ts` | `mesh` tool: peers/handoff/follow/steer/stop over the agent's client (injectable transport, no listener, no route) |
-| `rules.ts` | thresholds → findings |
-| `control.ts` | pi-subagents RPC client (steer/stop/interrupt) |
-| `channel.ts` | pi-intercom `overseer/v1` extension channel |
-| `panel.ts` | `/overseer` view |
-| `format.ts` | display helpers |
-| `index.ts` | tool, command, lifecycle, rule execution |
+| file           | role                                                                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `discovery.ts` | scans sessions + run artifacts (plain `node:fs`, testable)                                                                                        |
+| `mesh.ts`      | `mesh` tool: peers/models/spawn/jobs/status/abort/handoff/follow/steer/stop over the agent's client (injectable transport, no listener, no route) |
+| `outbound.ts`  | per-session outbound opt-out state and `/mesh` command handling                                                                                   |
+| `presence.ts`  | `session.presence` heartbeat client: register/renew/withdraw, bounded and serialized                                                              |
+| `rules.ts`     | thresholds → findings                                                                                                                             |
+| `control.ts`   | pi-subagents RPC client (steer/stop/interrupt)                                                                                                    |
+| `channel.ts`   | pi-intercom `overseer/v1` extension channel                                                                                                       |
+| `panel.ts`     | `/overseer` view                                                                                                                                  |
+| `format.ts`    | display helpers                                                                                                                                   |
+| `index.ts`     | tool, command, lifecycle, rule execution                                                                                                          |
 
 ## Adopted into pi-mesh (`packages/pi-overseer`)
 
@@ -166,7 +212,16 @@ Machine A - in the root Pi session (extension installed with
 3. `mesh` with `{"action": "follow", "peer": "<B id>", "session": "<session id>"}` -
    entry count for that session on B.
 4. `mesh` with `{"action": "steer", "peer": "<B id>", "job": "<job id>", "message": "Also note the license"}`.
-5. `mesh` with `{"action": "stop", "peer": "<B id>", "job": "<job id>"}`.
+5. `mesh` with `{"action": "status", "peer": "<B id>", "job": "<job id>"}` -
+   the destination's reported model and usage; verify its `cwd` with
+   `{"action": "jobs", "peer": "<B id>"}`.
+6. `mesh` with `{"action": "abort", "peer": "<B id>", "job": "<job id>"}`,
+   then `mesh` with `{"action": "steer", "peer": "<B id>", "job": "<job id>", "message": "Continue after the abort"}` -
+   the same job accepts another prompt once idle.
+7. `mesh` with `{"action": "models", "peer": "<B id>"}` - advertised
+   `provider`/`model_id` pairs; `spawn` takes `task` (the prompt), `project` and
+   an optional exact `provider` + `model_id`.
+8. `mesh` with `{"action": "stop", "peer": "<B id>", "job": "<job id>"}`.
 
 Machine B - grant **closed** (restart without the flag):
 
@@ -174,7 +229,7 @@ Machine B - grant **closed** (restart without the flag):
 node packages/agent/dist/cli.js start
 ```
 
-Repeat step 2 from machine A: the handoff is refused with a stated refusal
+Repeat step 2 (or a `spawn`) from machine A: the handoff is refused with a stated refusal
 carrying code `-32102` (execution closed on the destination) and starts
 nothing. The same handoff with the grant open (previous run) is the positive
 control: it starts exactly one job and returns its handles.
@@ -190,10 +245,10 @@ artifacts only.
 Behavioural differences, old -> new with reason (liveness: ADR 0021
 decision 1, tri-state `alive | dead | unknown`):
 
-1. EPERM on a pid probe meant *alive* -> now `unknown`
+1. EPERM on a pid probe meant _alive_ -> now `unknown`
    (`permission-denied`): an unsignallable process proves nothing about
    this run.
-2. A Linux zombie read as *alive* (`kill(pid, 0)` succeeds) -> now
+2. A Linux zombie read as _alive_ (`kill(pid, 0)` succeeds) -> now
    `dead`: only `/proc/<pid>/stat` state `Z` is evidence.
 3. The `maxAgeHours` window dropped any run whose `status.json` mtime was
    old -> now it bounds terminal runs only, by payload age
@@ -202,14 +257,14 @@ decision 1, tri-state `alive | dead | unknown`):
 4. Ordering was newest-first by `lastActivityAt ?? startedAt` -> now
    newest-first by `lastUpdate ?? startedAt` with `runId` breaking ties
    (the module's order, adopted verbatim).
-5. A missing pid counted as *live* -> now `unknown` (`no-pid`), never
-   live; `liveRuns` means active state *and* an `alive` probe.
+5. A missing pid counted as _live_ -> now `unknown` (`no-pid`), never
+   live; `liveRuns` means active state _and_ an `alive` probe.
 6. Active states were `running/queued/starting` -> now
    `queued/running/paused`; `starting` and other unknown states are
    skipped as unrecognised layout (the module's shape guard).
 7. Freshness was `lastActivityAt` -> now `lastUpdate` (upstream's
    status-write clock); the stale age is `now - (lastUpdate ??
-   startedAt)`.
+startedAt)`.
 8. Stale/long rules ran over live runs only -> now over all active-state
    runs: liveness no longer gates detection.
 9. Budget rules ran over live runs with `>=` -> now over any run
@@ -236,14 +291,14 @@ decision 1, tri-state `alive | dead | unknown`):
 
 Config mapping (`rules` object, `maxAgeHours` as the window):
 
-| package key | module equivalent |
-|---|---|
-| `rules.staleMs` | `staleMs` (non-finite values fall back to the module default) |
-| `rules.maxRuntimeMs` | `longMs` |
-| `rules.maxCostUsd` | `maxCostUsd` |
-| `rules.maxTokens` | `maxTokens` |
-| `rules.failureStreak` | `failureStreak` |
-| `maxAgeHours` | `maxAgeMs` window (terminal runs only) |
+| package key           | module equivalent                                             |
+| --------------------- | ------------------------------------------------------------- |
+| `rules.staleMs`       | `staleMs` (non-finite values fall back to the module default) |
+| `rules.maxRuntimeMs`  | `longMs`                                                      |
+| `rules.maxCostUsd`    | `maxCostUsd`                                                  |
+| `rules.maxTokens`     | `maxTokens`                                                   |
+| `rules.failureStreak` | `failureStreak`                                               |
+| `maxAgeHours`         | `maxAgeMs` window (terminal runs only)                        |
 
 Kept package-side with no module equivalent: `rules.enabled`,
 `rules.action`, `autoSteerMessage`, finding severity, and the `cwd` /

@@ -38,6 +38,8 @@ const REMOTE_C = {
 
 interface SentCall {
   peerId: string;
+  peerHost: string;
+  peerPort: number;
   skill: string;
   input: unknown;
 }
@@ -52,7 +54,7 @@ function handoffTask(handles: {
   jobId: string;
 }) {
   return {
-    id: "task-1",
+    id: handles.taskId,
     status: {
       state: "TASK_STATE_WORKING",
       message: {
@@ -74,6 +76,19 @@ function handoffTask(handles: {
   };
 }
 
+function jobSummary(overrides: Record<string, unknown> = {}) {
+  return {
+    job_id: "job-1",
+    session_id: "sess-1",
+    pid: 4242,
+    project: "/tmp/proj",
+    cwd: "/tmp/proj",
+    state: "running",
+    started_at: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
 /**
  * A stub transport: `peers` answers the fleet, every other skill delegates
  * to `onSkill` (which may throw a coded refusal like a real peer). All
@@ -84,26 +99,47 @@ function makeDeps(
     credentials?: MeshCredentials | "unavailable";
     peers?: (typeof REMOTE_B)[];
     onSkill?: (call: SentCall) => unknown;
+    outboundEnabled?: () => boolean;
   } = {},
-): { deps: MeshDeps; sent: SentCall[] } {
+): {
+  deps: MeshDeps;
+  sent: SentCall[];
+  loadCredentials: ReturnType<typeof vi.fn>;
+} {
   const sent: SentCall[] = [];
   const peers = options.peers ?? [REMOTE_B, REMOTE_C];
+  const loadCredentials = vi.fn(async () => {
+    if (options.credentials === "unavailable")
+      throw new Error("no swarm key at ~/.pi-mesh/swarm.key");
+    return options.credentials ?? CREDS;
+  });
   const deps: MeshDeps = {
-    loadCredentials: vi.fn(async () => {
-      if (options.credentials === "unavailable")
-        throw new Error("no swarm key at ~/.pi-mesh/swarm.key");
-      return options.credentials ?? CREDS;
-    }),
+    loadCredentials,
     localPort: () => 7330,
+    ...(options.outboundEnabled === undefined
+      ? {}
+      : { outboundEnabled: options.outboundEnabled }),
     sendSkill: vi.fn(async (peer, skill, input) => {
-      sent.push({ peerId: peer.id, skill, input });
+      sent.push({
+        peerId: peer.id,
+        peerHost: peer.host,
+        peerPort: peer.port,
+        skill,
+        input,
+      });
       if (skill === "mesh.peers") return { peers };
       if (options.onSkill === undefined)
         throw new Error(`unexpected skill call: ${skill}`);
-      return options.onSkill({ peerId: peer.id, skill, input });
+      return options.onSkill({
+        peerId: peer.id,
+        peerHost: peer.host,
+        peerPort: peer.port,
+        skill,
+        input,
+      });
     }),
   };
-  return { deps, sent };
+  return { deps, sent, loadCredentials };
 }
 
 describe("mesh handoff validation", () => {
@@ -137,6 +173,155 @@ describe("mesh handoff validation", () => {
       deps,
     );
     expect(result.details.ok).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      name: "spawn without a peer",
+      params: { action: "spawn", project: "/tmp/proj", task: "do x" },
+      pattern: /peer/,
+    },
+    {
+      name: "spawn without a project",
+      params: { action: "spawn", peer: REMOTE_B.id, task: "do x" },
+      pattern: /project/,
+    },
+    {
+      name: "spawn without a task prompt",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+      },
+      pattern: /task/,
+    },
+    {
+      name: "spawn with provider but no model_id",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "provider-a",
+      },
+      pattern: /provider and model_id/,
+    },
+    {
+      name: "spawn with model_id but no provider",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        model_id: "model-a",
+      },
+      pattern: /provider and model_id/,
+    },
+    {
+      name: "spawn with a blank provider",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "   ",
+        model_id: "model-a",
+      },
+      pattern: /provider and model_id/,
+    },
+    {
+      name: "spawn with a provider padded by whitespace",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "provider-a ",
+        model_id: "model-a",
+      },
+      pattern: /provider and model_id/,
+    },
+    {
+      name: "spawn with a model_id padded by whitespace",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "provider-a",
+        model_id: " model-a",
+      },
+      pattern: /provider and model_id/,
+    },
+    {
+      name: "spawn with a project padded by whitespace",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj ",
+        task: "do x",
+      },
+      pattern: /exact path/,
+    },
+    {
+      name: "handoff with a provider",
+      params: {
+        action: "handoff",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "provider-a",
+      },
+      pattern: /does not accept provider or model_id/,
+    },
+    {
+      name: "handoff with a model_id",
+      params: {
+        action: "handoff",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        model_id: "model-a",
+      },
+      pattern: /does not accept provider or model_id/,
+    },
+    {
+      name: "models without a peer",
+      params: { action: "models" },
+      pattern: /peer/,
+    },
+    {
+      name: "jobs without a peer",
+      params: { action: "jobs" },
+      pattern: /peer/,
+    },
+    {
+      name: "status without a peer",
+      params: { action: "status", job: "job-1" },
+      pattern: /peer/,
+    },
+    {
+      name: "status without a job",
+      params: { action: "status", peer: REMOTE_B.id },
+      pattern: /job/,
+    },
+    {
+      name: "abort without a peer",
+      params: { action: "abort", job: "job-1" },
+      pattern: /peer/,
+    },
+    {
+      name: "abort without a job",
+      params: { action: "abort", peer: REMOTE_B.id },
+      pattern: /job/,
+    },
+  ])("$name refuses before any request", async ({ params, pattern }) => {
+    const { deps, sent } = makeDeps();
+    const result = await executeMeshAction(params as MeshActionParams, deps);
+    expect(result.details.ok).toBe(false);
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toMatch(pattern);
     expect(sent).toHaveLength(0);
   });
 });
@@ -201,6 +386,99 @@ describe("mesh peer refusals are results, not exceptions", () => {
   });
 });
 
+describe("local outbound opt-out", () => {
+  const cases: { name: string; params: MeshActionParams }[] = [
+    { name: "peers", params: { action: "peers" } },
+    {
+      name: "handoff",
+      params: {
+        action: "handoff",
+        peer: REMOTE_B.id,
+        task: "do x",
+        project: "/tmp/proj",
+      },
+    },
+    {
+      name: "follow",
+      params: { action: "follow", peer: REMOTE_B.id, session: "session-1" },
+    },
+    {
+      name: "steer",
+      params: {
+        action: "steer",
+        peer: REMOTE_B.id,
+        job: "job-1",
+        message: "keep going",
+      },
+    },
+    {
+      name: "stop",
+      params: { action: "stop", peer: REMOTE_B.id, job: "job-1" },
+    },
+    {
+      name: "models",
+      params: { action: "models", peer: REMOTE_B.id },
+    },
+    {
+      name: "spawn",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "provider-a",
+        model_id: "model-a",
+      },
+    },
+    {
+      name: "jobs",
+      params: { action: "jobs", peer: REMOTE_B.id },
+    },
+    {
+      name: "status",
+      params: { action: "status", peer: REMOTE_B.id, job: "job-1" },
+    },
+    {
+      name: "abort",
+      params: { action: "abort", peer: REMOTE_B.id, job: "job-1" },
+    },
+  ];
+
+  it.each(cases)(
+    "refuses before loading credentials or sending when opted out ($name)",
+    async ({ params }) => {
+      const { deps, sent, loadCredentials } = makeDeps({
+        outboundEnabled: () => false,
+      });
+      const result = await executeMeshAction(params, deps);
+      expect(result.details).toMatchObject({ ok: false, optedOut: true });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]!.text).toMatch(/disabled for this Pi session/);
+      expect(result.content[0]!.text).toMatch(/nothing was sent/);
+      // Neither credentials nor a request were constructed.
+      expect(loadCredentials).not.toHaveBeenCalled();
+      expect(sent).toHaveLength(0);
+    },
+  );
+
+  it("a session that re-enables outbound mesh tools can use them again", async () => {
+    let enabled = false;
+    const { deps, sent, loadCredentials } = makeDeps({
+      outboundEnabled: () => enabled,
+    });
+    const refused = await executeMeshAction({ action: "peers" }, deps);
+    expect(refused.details).toMatchObject({ ok: false, optedOut: true });
+    expect(sent).toHaveLength(0);
+    expect(loadCredentials).not.toHaveBeenCalled();
+
+    enabled = true;
+    const allowed = await executeMeshAction({ action: "peers" }, deps);
+    expect(allowed.details).toMatchObject({ action: "peers", ok: true });
+    expect(allowed.content[0]!.text).toContain(REMOTE_B.id);
+    expect(sent.map((call) => call.skill)).toEqual(["mesh.peers"]);
+  });
+});
+
 describe("mesh without a credential", () => {
   const cases: { name: string; params: MeshActionParams }[] = [
     { name: "peers", params: { action: "peers" } },
@@ -229,6 +507,31 @@ describe("mesh without a credential", () => {
     {
       name: "stop",
       params: { action: "stop", peer: REMOTE_B.id, job: "job-1" },
+    },
+    {
+      name: "models",
+      params: { action: "models", peer: REMOTE_B.id },
+    },
+    {
+      name: "spawn",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+    },
+    {
+      name: "jobs",
+      params: { action: "jobs", peer: REMOTE_B.id },
+    },
+    {
+      name: "status",
+      params: { action: "status", peer: REMOTE_B.id, job: "job-1" },
+    },
+    {
+      name: "abort",
+      params: { action: "abort", peer: REMOTE_B.id, job: "job-1" },
     },
   ];
 
@@ -346,6 +649,750 @@ describe("mesh positive controls", () => {
       jobId: "job-9",
       state: "stopping",
     });
+  });
+});
+
+describe("mesh managed-job controls", () => {
+  it("models lists the catalog the chosen peer advertises", async () => {
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        expect(call.skill).toBe("session.models");
+        expect(call.input).toEqual({});
+        return {
+          models: [{ id: "model-a", provider: "provider-a", name: "Model A" }],
+        };
+      },
+    });
+    const result = await executeMeshAction(
+      { action: "models", peer: REMOTE_B.id },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      action: "models",
+      ok: true,
+      peer: REMOTE_B.id,
+      models: [{ provider: "provider-a", id: "model-a", name: "Model A" }],
+    });
+    expect(result.content[0]!.text).toContain("provider-a/model-a");
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "session.models",
+    ]);
+    expect(sent[0]!.peerId).toBe(CREDS.identity.peerId);
+    expect(sent[1]!.peerId).toBe(REMOTE_B.id);
+  });
+
+  it("spawn sends the explicit project and task prompt, with no model when none was requested", async () => {
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        expect(call.skill).toBe("process.spawn");
+        expect(call.input).toEqual({
+          project: "/tmp/proj",
+          cwd: "/tmp/proj",
+          prompt: "do x",
+        });
+        return { job_id: "job-9", pid: 4321, session_id: "sess-9" };
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      action: "spawn",
+      ok: true,
+      peer: REMOTE_B.id,
+      jobId: "job-9",
+      sessionId: "sess-9",
+      pid: 4321,
+      project: "/tmp/proj",
+    });
+    expect(result.content[0]!.text).toContain("job-9");
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "process.spawn",
+    ]);
+  });
+
+  it("spawn carries the requested exact provider and model_id unchanged", async () => {
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill !== "process.spawn")
+          throw new Error(`unexpected skill call: ${call.skill}`);
+        return { job_id: "job-9", pid: 4321, session_id: "sess-9" };
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "provider-a",
+        model_id: "model-a",
+      },
+      deps,
+    );
+    const spawn = sent.find((call) => call.skill === "process.spawn")!;
+    expect(spawn.input).toMatchObject({
+      project: "/tmp/proj",
+      cwd: "/tmp/proj",
+      prompt: "do x",
+      model: { provider: "provider-a", model_id: "model-a" },
+    });
+    expect(result.details).toMatchObject({
+      ok: true,
+      requestedModel: { provider: "provider-a", model_id: "model-a" },
+    });
+    expect(result.content[0]!.text).toContain("provider-a/model-a");
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "process.spawn",
+    ]);
+  });
+
+  it("jobs reports each managed job's state and working directory", async () => {
+    const listed = jobSummary({ job_id: "job-9", cwd: "/tmp/proj/sub" });
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        expect(call.skill).toBe("process.list");
+        expect(call.input).toEqual({});
+        return { jobs: [listed] };
+      },
+    });
+    const result = await executeMeshAction(
+      { action: "jobs", peer: REMOTE_B.id },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      action: "jobs",
+      ok: true,
+      peer: REMOTE_B.id,
+      jobs: [listed],
+    });
+    expect(result.content[0]!.text).toContain("/tmp/proj/sub");
+    expect(result.content[0]!.text).toContain("job-9");
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "process.list",
+    ]);
+  });
+
+  it("status reports the destination's model and usage snapshot", async () => {
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        expect(call.skill).toBe("session.status");
+        expect(call.input).toEqual({ job_id: "job-9" });
+        return {
+          model: { id: "model-a", provider: "provider-a", name: "Model A" },
+          thinkingLevel: "high",
+          tokens: { input: 100, output: 20, total: 120 },
+          cost: 0.5,
+          contextUsage: {
+            tokens: 60000,
+            contextWindow: 200000,
+            percent: 30,
+          },
+        };
+      },
+    });
+    const result = await executeMeshAction(
+      { action: "status", peer: REMOTE_B.id, job: "job-9" },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      action: "status",
+      ok: true,
+      peer: REMOTE_B.id,
+      jobId: "job-9",
+    });
+    const text = result.content[0]!.text;
+    expect(text).toContain("Model A (provider-a/model-a)");
+    expect(text).toContain("thinking: high");
+    expect(text).toContain("tokens: 120");
+    expect(text).toContain("context: 60000/200000 (30%)");
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "session.status",
+    ]);
+  });
+
+  it("abort is acknowledged and the same job remains steerable", async () => {
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill === "session.abort") {
+          expect(call.input).toEqual({ job_id: "job-9" });
+          return { success: true };
+        }
+        if (call.skill === "session.steer") {
+          expect(call.input).toEqual({
+            job_id: "job-9",
+            message: "continue after abort",
+          });
+          return { success: true };
+        }
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const aborted = await executeMeshAction(
+      { action: "abort", peer: REMOTE_B.id, job: "job-9" },
+      deps,
+    );
+    expect(aborted.details).toMatchObject({
+      action: "abort",
+      ok: true,
+      peer: REMOTE_B.id,
+      jobId: "job-9",
+    });
+    const steered = await executeMeshAction(
+      {
+        action: "steer",
+        peer: REMOTE_B.id,
+        job: "job-9",
+        message: "continue after abort",
+      },
+      deps,
+    );
+    expect(steered.details).toMatchObject({ action: "steer", ok: true });
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "session.abort",
+      "mesh.peers",
+      "session.steer",
+    ]);
+  });
+
+  it("an abort Pi did not accept is not reported as accepted", async () => {
+    const { deps } = makeDeps({
+      onSkill: () => ({ success: false, error: "nothing to abort" }),
+    });
+    const result = await executeMeshAction(
+      { action: "abort", peer: REMOTE_B.id, job: "job-9" },
+      deps,
+    );
+    expect(result.details).toMatchObject({ ok: false, jobId: "job-9" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("nothing to abort");
+  });
+
+  it.each([
+    {
+      name: "spawn",
+      skill: "process.spawn",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "provider-a",
+        model_id: "model-a",
+      },
+    },
+    {
+      name: "models",
+      skill: "session.models",
+      params: { action: "models", peer: REMOTE_B.id },
+    },
+    {
+      name: "jobs",
+      skill: "process.list",
+      params: { action: "jobs", peer: REMOTE_B.id },
+    },
+    {
+      name: "status",
+      skill: "session.status",
+      params: { action: "status", peer: REMOTE_B.id, job: "job-9" },
+    },
+    {
+      name: "abort",
+      skill: "session.abort",
+      params: { action: "abort", peer: REMOTE_B.id, job: "job-9" },
+    },
+  ])(
+    "a coded refusal on $name stays distinct and triggers no reconciliation read",
+    async ({ skill, params }) => {
+      const { deps, sent } = makeDeps({
+        onSkill: () => {
+          throw refusalError(-32102, "execution is disabled on this machine");
+        },
+      });
+      const result = await executeMeshAction(params as MeshActionParams, deps);
+      expect(result.details).toMatchObject({
+        ok: false,
+        refused: true,
+        code: -32102,
+      });
+      expect(result.details.outcomeUnknown).toBeUndefined();
+      expect(result.content[0]!.text).toContain("-32102");
+      expect(sent.map((call) => call.skill)).toEqual(["mesh.peers", skill]);
+    },
+  );
+});
+
+describe("mesh unknown start outcome", () => {
+  it("a dropped spawn reply after one accepted job reports unknown and lists only unattributed candidates", async () => {
+    const accepted = jobSummary({ job_id: "job-accepted" });
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill === "process.spawn") {
+          throw new Error("connection reset before reply");
+        }
+        if (call.skill === "process.list") return { jobs: [accepted] };
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+        provider: "provider-a",
+        model_id: "model-a",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      action: "spawn",
+      ok: false,
+      outcomeUnknown: true,
+      peer: REMOTE_B.id,
+      project: "/tmp/proj",
+      requestedModel: { provider: "provider-a", model_id: "model-a" },
+      reconciliation: "candidates",
+      candidates: [accepted],
+    });
+    expect(result.details.refused).toBeUndefined();
+    expect(result.isError).toBe(true);
+    const text = result.content[0]!.text;
+    expect(text).toMatch(/outcome unknown/);
+    expect(text).toMatch(/nothing was retried/);
+    expect(text).toMatch(/not attributed/);
+    expect(text).toContain("job-accepted");
+    expect(sent.map((call) => [call.skill, call.peerId])).toEqual([
+      ["mesh.peers", CREDS.identity.peerId],
+      ["process.spawn", REMOTE_B.id],
+      ["process.list", REMOTE_B.id],
+    ]);
+    const spawn = sent.find((call) => call.skill === "process.spawn")!;
+    expect(spawn.input).toMatchObject({
+      project: "/tmp/proj",
+      cwd: "/tmp/proj",
+      prompt: "do x",
+      model: { provider: "provider-a", model_id: "model-a" },
+    });
+  });
+
+  it("a dropped handoff reply after one accepted job reports unknown and does not retry", async () => {
+    const accepted = jobSummary({ job_id: "job-handoff" });
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill === "mesh.handoff") {
+          throw new Error("timed out waiting for reply");
+        }
+        if (call.skill === "process.list") return { jobs: [accepted] };
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "handoff",
+        peer: REMOTE_B.id,
+        task: "do x",
+        project: "/tmp/proj",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      action: "handoff",
+      ok: false,
+      outcomeUnknown: true,
+      peer: REMOTE_B.id,
+      reconciliation: "candidates",
+      candidates: [accepted],
+    });
+    expect(result.content[0]!.text).toMatch(/outcome unknown/);
+    expect(result.content[0]!.text).toContain("job-handoff");
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "mesh.handoff",
+      "process.list",
+    ]);
+  });
+
+  it("an invalid spawn reply is treated as unknown, with one process.list read on the same peer", async () => {
+    const accepted = jobSummary({ job_id: "job-invalid-reply" });
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill === "process.spawn") return { job_id: "job-1" };
+        if (call.skill === "process.list") return { jobs: [accepted] };
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      ok: false,
+      outcomeUnknown: true,
+      reconciliation: "candidates",
+      candidates: [accepted],
+    });
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "process.spawn",
+      "process.list",
+    ]);
+  });
+
+  it("a handoff task rejected by the destination is reported as declined without reconciliation", async () => {
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill === "mesh.handoff")
+          return { id: "task-7", status: { state: "TASK_STATE_REJECTED" } };
+        if (call.skill === "process.list") {
+          throw new Error("a decline must not trigger reconciliation");
+        }
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "handoff",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      action: "handoff",
+      ok: false,
+      declined: true,
+      peer: REMOTE_B.id,
+    });
+    expect(result.details.outcomeUnknown).toBeUndefined();
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "mesh.handoff",
+    ]);
+  });
+
+  const malformedHandoffCases: {
+    name: string;
+    reply: () => unknown;
+  }[] = [
+    {
+      name: "a failed task state",
+      reply: () => ({
+        id: "task-1",
+        status: { state: "TASK_STATE_FAILED" },
+      }),
+    },
+    {
+      name: "a missing task state",
+      reply: () => ({ id: "task-1", status: {} }),
+    },
+    {
+      name: "a rejected task without an id",
+      reply: () => ({ status: { state: "TASK_STATE_REJECTED" } }),
+    },
+    {
+      name: "whitespace-only handles",
+      reply: () => ({
+        id: "task-1",
+        status: {
+          state: "TASK_STATE_WORKING",
+          message: {
+            parts: [
+              {
+                data: {
+                  result: {
+                    task_id: "task-1",
+                    session_id: "   ",
+                    job_id: "job-1",
+                  },
+                },
+              },
+            ],
+          },
+        },
+      }),
+    },
+    {
+      name: "handles whose task id does not match the task",
+      reply: () => ({
+        ...handoffTask({
+          taskId: "task-other",
+          sessionId: "sess-1",
+          jobId: "job-1",
+        }),
+        id: "task-1",
+      }),
+    },
+  ];
+
+  it.each(malformedHandoffCases)(
+    "a handoff reply with $name is treated as unknown, with one process.list read on the same peer",
+    async ({ reply }) => {
+      const accepted = jobSummary({ job_id: "job-malformed-handoff" });
+      const { deps, sent } = makeDeps({
+        onSkill: (call) => {
+          if (call.skill === "mesh.handoff") return reply();
+          if (call.skill === "process.list") return { jobs: [accepted] };
+          throw new Error(`unexpected skill call: ${call.skill}`);
+        },
+      });
+      const result = await executeMeshAction(
+        {
+          action: "handoff",
+          peer: REMOTE_B.id,
+          project: "/tmp/proj",
+          task: "do x",
+        },
+        deps,
+      );
+      expect(result.details).toMatchObject({
+        ok: false,
+        outcomeUnknown: true,
+        reconciliation: "candidates",
+        candidates: [accepted],
+      });
+      expect(result.details.declined).toBeUndefined();
+      expect(sent.map((call) => call.skill)).toEqual([
+        "mesh.peers",
+        "mesh.handoff",
+        "process.list",
+      ]);
+    },
+  );
+
+  it("reconciliation presents only candidate jobs for the requested project, unattributed", async () => {
+    const matching = jobSummary({
+      job_id: "job-candidate",
+      project: "/tmp/proj",
+      cwd: "/tmp/proj",
+    });
+    const unrelated = jobSummary({
+      job_id: "job-unrelated",
+      project: "/tmp/other",
+      cwd: "/tmp/other",
+    });
+    const { deps } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill === "process.spawn") throw new Error("socket closed");
+        if (call.skill === "process.list")
+          return { jobs: [matching, unrelated] };
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      ok: false,
+      outcomeUnknown: true,
+      reconciliation: "candidates",
+      candidates: [matching],
+    });
+    expect(result.content[0]!.text).toContain("job-candidate");
+    expect(result.content[0]!.text).not.toContain("job-unrelated");
+    expect(result.content[0]!.text).toMatch(/not attributed/);
+  });
+
+  it("an empty process.list reply is reported as not proof, with no extra calls", async () => {
+    const { deps, sent } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill === "process.spawn") throw new Error("socket closed");
+        if (call.skill === "process.list") return { jobs: [] };
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      ok: false,
+      outcomeUnknown: true,
+      reconciliation: "empty",
+    });
+    expect(result.details.candidates).toBeUndefined();
+    expect(result.content[0]!.text).toMatch(/not proof nothing started/);
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "process.spawn",
+      "process.list",
+    ]);
+  });
+
+  it.each([
+    {
+      name: "fails",
+      listing: () => {
+        throw new Error("reconciliation timeout");
+      },
+      expected: "failed",
+    },
+    {
+      name: "returns an invalid shape",
+      listing: () => ({ notJobs: true }),
+      expected: "failed",
+    },
+  ])(
+    "a process.list read that $name is reported as not proof, with no extra calls",
+    async ({ listing, expected }) => {
+      const { deps, sent } = makeDeps({
+        onSkill: (call) => {
+          if (call.skill === "process.spawn") throw new Error("socket closed");
+          if (call.skill === "process.list") return listing();
+          throw new Error(`unexpected skill call: ${call.skill}`);
+        },
+      });
+      const result = await executeMeshAction(
+        {
+          action: "spawn",
+          peer: REMOTE_B.id,
+          project: "/tmp/proj",
+          task: "do x",
+        },
+        deps,
+      );
+      expect(result.details).toMatchObject({
+        ok: false,
+        outcomeUnknown: true,
+        reconciliation: expected,
+      });
+      expect(result.content[0]!.text).toMatch(/not proof/);
+      expect(sent.map((call) => call.skill)).toEqual([
+        "mesh.peers",
+        "process.spawn",
+        "process.list",
+      ]);
+    },
+  );
+
+  it.each([
+    {
+      name: "spawn",
+      params: {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      skill: "process.spawn",
+    },
+    {
+      name: "handoff",
+      params: {
+        action: "handoff",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      skill: "mesh.handoff",
+    },
+  ])(
+    "outbound opt-out during a lost $name reply skips the follow-up process.list read",
+    async ({ params, skill }) => {
+      let enabled = true;
+      const { deps, sent } = makeDeps({
+        outboundEnabled: () => enabled,
+        onSkill: (call) => {
+          if (call.skill === skill) {
+            enabled = false;
+            throw new Error("socket closed");
+          }
+          throw new Error(`unexpected skill call: ${call.skill}`);
+        },
+      });
+      const result = await executeMeshAction(params as MeshActionParams, deps);
+      expect(result.details).toMatchObject({
+        ok: false,
+        outcomeUnknown: true,
+        reconciliation: "skipped",
+      });
+      expect(result.content[0]!.text).toMatch(/outcome unknown/);
+      expect(result.content[0]!.text).toMatch(
+        /disabled for this Pi session.*not sent/,
+      );
+      expect(sent.map((call) => call.skill)).toEqual(["mesh.peers", skill]);
+    },
+  );
+
+  it("same-named peers stay addressed by the chosen peer id, including the follow-up read", async () => {
+    const sameNameTwin = {
+      id: "peer-b-twin",
+      name: REMOTE_B.name,
+      host: "192.168.1.99",
+      port: 7330,
+    };
+    const accepted = jobSummary({ job_id: "job-twin" });
+    const { deps, sent } = makeDeps({
+      peers: [REMOTE_B, sameNameTwin],
+      onSkill: (call) => {
+        if (call.skill === "process.spawn") {
+          expect(call.peerId).toBe(sameNameTwin.id);
+          throw new Error("socket closed");
+        }
+        if (call.skill === "process.list") {
+          expect(call.peerId).toBe(sameNameTwin.id);
+          return { jobs: [accepted] };
+        }
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: sameNameTwin.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      ok: false,
+      outcomeUnknown: true,
+      peer: sameNameTwin.id,
+      reconciliation: "candidates",
+    });
+    const remoteCalls = sent.filter((call) => call.skill !== "mesh.peers");
+    expect(
+      remoteCalls.map((call) => [
+        call.skill,
+        call.peerId,
+        call.peerHost,
+        call.peerPort,
+      ]),
+    ).toEqual([
+      ["process.spawn", sameNameTwin.id, sameNameTwin.host, sameNameTwin.port],
+      ["process.list", sameNameTwin.id, sameNameTwin.host, sameNameTwin.port],
+    ]);
+    expect(sent.some((call) => call.peerId === REMOTE_B.id)).toBe(false);
   });
 });
 

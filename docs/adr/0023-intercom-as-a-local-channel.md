@@ -104,6 +104,57 @@ broker) rather than importing the package's internals, because a peer dependency
 on another extension's private modules is not a foundation. The cost is
 version skew, which decision 2's health probe makes visible and refusal-safe.
 
+## Amendment — remote live filtering (M1.3 slice 3, ADR 0024)
+
+Remote mesh access (`intercom.list` and `intercom.send` called through the
+authenticated agent listener) is filtered by ADR 0024's live session-presence
+leases. Local, non-mesh Intercom use is unchanged: the broker, its socket and
+an operator's ordinary terminal session are not affected.
+
+- **`intercom.list` (remote, authenticated).** Only broker sessions whose
+exact broker `id` matches an **active** Pi session presence lease are returned.
+Unregistered sessions (including legacy installs with no mesh extension),
+withdrawn (opted-out) sessions and expired leases are hidden. A session is
+never inferred to be registered from its cwd, name, pid or a transcript file.
+- **Identity mismatch is flagged, not assumed.** pi-intercom's broker assigns
+its own session id on `register` and `list` returns that broker id; the broker
+registration carries no Pi session id and no list field maps a broker id to a
+Pi session file id (and pi-intercom permits a claimed stable id that differs
+from the Pi session id). The two namespaces therefore cannot be assumed equal.
+The filter requires exact equality only and fails closed when they differ; no
+mapping, alias or credential scheme is invented here. Until the broker carries
+a verifiable Pi session identity, a real broker session with a custom/different
+id stays hidden remotely rather than being matched by unsafe inference.
+- **`intercom.send` (remote, authenticated).** The target is resolved uniquely
+against the current live broker list (exact broker `id` or displayed name).
+Zero matches, multiple matches, or a resolved target without an exact active
+presence lease are refused with `-32101` (`PI_MESH_UNKNOWN_SESSION`) before any
+delivery; unknown, ambiguous and hidden targets share that refusal so existence
+does not leak. The resolved broker id and its broker `endpointEpoch` are both
+pinned (the broker's exact target requires `targetId` AND `targetEpoch`; a
+listing without an epoch is refused), the lease and a fresh broker listing are
+rechecked before connecting, and the lease is rechecked synchronously after
+connect/register immediately before the send frame is written. The broker is
+sent only the pinned exact id plus its id and epoch, so an alias cannot retarget
+between resolution and delivery and a live endpoint rebound with a new epoch is
+refused by the broker (`E_TARGET_REBOUND`). This control is **pre-submission
+only**: once the send frame is written the broker owns delivery and the agent
+cannot recall or cancel it. The broker may report `queued` and later deliver to
+a disconnected session with the pinned id, and broker-side queued delivery can
+outlive a later withdraw or lease expiry; the mesh makes no claim of control
+over a submitted message. The spawn gate of decision 3 is unchanged.
+- **Job metadata.** `process.list` and `mesh.watch` job frames apply the same
+rule to live jobs: an authenticated agent peer sees a job only while its
+`session_id` holds an active lease. A paired control principal that is the
+job's exact stored origin (`job.peerId === authenticated control id`) keeps
+visibility of its own job regardless of lease (ADR 0024 option A). In
+`mesh.watch` the predicate is applied before diffing the job truth, so an
+opt-out/expiry emits `job-removed` for a shown job, re-entry emits `job`, and no
+hidden job payload is ever queued. Historical
+file-derived session inventory (`session.list`/`read`/`stream` and `mesh.watch`
+session frames) is unchanged, and `session.abort`/`process.stop` remain
+available as emergency controls regardless of visibility.
+
 ## Out of scope
 
 Cross-machine `name@machine` relay (no mesh proof, `send` only), intercom as a

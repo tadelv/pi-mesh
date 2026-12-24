@@ -34,6 +34,7 @@ import {
   probeIntercomBroker,
   resolveIntercomSocketPath,
   SKILL_CLASSIFICATION,
+  SessionPresence,
   type IntercomSendResult,
 } from "../src/index.js";
 
@@ -58,6 +59,7 @@ const logger = {
 interface FixtureSession {
   id: string;
   name?: string;
+  endpointEpoch?: string;
   cwd: string;
   model: string;
   pid: number;
@@ -200,7 +202,39 @@ async function startFixtureBroker(
             );
             return;
           }
-          if (!behavior.sessions.some((session) => session.id === message.to)) {
+          // Exact target requires both targetId and targetEpoch, and the
+          // broker refuses a rebound endpoint, like the real broker.
+          const hasTargetId = message.targetId !== undefined;
+          const hasTargetEpoch = message.targetEpoch !== undefined;
+          let effectiveTo = message.to as string;
+          if (hasTargetId || hasTargetEpoch) {
+            if (
+              !hasTargetId ||
+              !hasTargetEpoch ||
+              typeof message.targetId !== "string" ||
+              message.targetId.length === 0 ||
+              typeof message.targetEpoch !== "string" ||
+              message.targetEpoch.length === 0
+            ) {
+              socket.write(
+                encodeIntercomFrame({
+                  type: "delivery_failed",
+                  messageId,
+                  reason: "Exact target requires an id and endpoint epoch",
+                  code: "E_INVALID_TARGET",
+                  delivery: "failed",
+                  retryable: false,
+                  outcomeKnown: true,
+                }),
+              );
+              return;
+            }
+            effectiveTo = message.targetId;
+          }
+          const targetSession = behavior.sessions.find(
+            (session) => session.id === effectiveTo,
+          );
+          if (targetSession === undefined) {
             socket.write(
               encodeIntercomFrame({
                 type: "delivery_failed",
@@ -214,7 +248,25 @@ async function startFixtureBroker(
             );
             return;
           }
-          const script = behavior.send?.(message.to as string, messageId) ?? {
+          if (
+            hasTargetId &&
+            hasTargetEpoch &&
+            targetSession.endpointEpoch !== message.targetEpoch
+          ) {
+            socket.write(
+              encodeIntercomFrame({
+                type: "delivery_failed",
+                messageId,
+                reason: "Target endpoint changed before delivery",
+                code: "E_TARGET_REBOUND",
+                delivery: "failed",
+                retryable: true,
+                outcomeKnown: true,
+              }),
+            );
+            return;
+          }
+          const script = behavior.send?.(effectiveTo, messageId) ?? {
             reply: {
               type: "delivered",
               messageId,
@@ -255,6 +307,7 @@ function liveSession(id: string): FixtureSession {
   return {
     id,
     name: `session-${id.slice(0, 8)}`,
+    endpointEpoch: `epoch-${id}`,
     cwd: `/tmp/work-${id.slice(0, 8)}`,
     model: "test-model",
     pid: 4242,
@@ -850,8 +903,12 @@ describe("ADR 0023 intercom as a local channel", () => {
       socketPath: broker.socketPath,
       receiptWaitMs: 50,
     };
+    // M1.3 slice 3: a remote intercom.send target must hold an active Pi
+    // session presence lease whose exact id matches the broker session id.
+    const presence = new SessionPresence();
+    presence.register(target.id, "intercom-test-instance");
     const openRegistry = (): ReturnType<typeof createSkillRegistry> =>
-      createSkillRegistry({ intercom });
+      createSkillRegistry({ intercom, presence });
     try {
       // Gate closed: the same -32102 as steer, from the one shared gate -
       // and no call reaches the handler.
@@ -897,6 +954,7 @@ describe("ADR 0023 intercom as a local channel", () => {
         sessionsRoot,
         skillRegistry: openRegistry(),
         intercom,
+        presence,
         spawnPolicy: {
           allows: () => true,
           enabled: true,

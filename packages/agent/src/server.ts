@@ -51,6 +51,11 @@ import {
   type SkillRegistryOptions,
 } from "./skills.js";
 import { assertSkillRequirement } from "./skills.js";
+import {
+  isLoopbackRemoteAddress,
+  jobVisibleToPrincipal,
+  SessionPresence,
+} from "./presence.js";
 import { defaultRunsTmp, hasRecognisedRunLayout } from "./runs.js";
 import { PiRpcResponseError } from "./rpc.js";
 import {
@@ -342,6 +347,7 @@ export class HttpAgentServer implements AgentServer {
    * all read this one flag, so advertisement and serving cannot disagree.
    */
   private readonly intercomAvailable: boolean;
+  private readonly presence: SessionPresence;
   private readonly pendingHandshakes = new Map<
     string,
     { transcript: HandshakeTranscript; expiresAt: number }
@@ -355,7 +361,10 @@ export class HttpAgentServer implements AgentServer {
     this.maxReplayEntries = options.maxReplayEntries ?? MAX_REPLAY_ENTRIES;
     this.maxPendingHandshakes =
       options.maxPendingHandshakes ?? MAX_PENDING_HANDSHAKES;
-    this.skills = options.skillRegistry ?? createSkillRegistry(options);
+    this.presence = options.presence ?? new SessionPresence();
+    this.skills =
+      options.skillRegistry ??
+      createSkillRegistry({ ...options, presence: this.presence });
     this.runsAvailable = hasRecognisedRunLayout(
       options.runsTmp ?? defaultRunsTmp(),
     );
@@ -580,11 +589,11 @@ export class HttpAgentServer implements AgentServer {
       return;
     }
     if (body.method === "message/stream") {
-      await this.streamMessage(body, principal.id, request, response);
+      await this.streamMessage(body, principal, request, response);
       return;
     }
     try {
-      const result = await this.call(body, principal.id);
+      const result = await this.call(body, principal, request);
       // Acknowledge on `finish`, not on a flag read before the write. `finish`
       // never fires for a response whose socket was destroyed (verified: only
       // `close` fires), so it is positive evidence the payload actually left.
@@ -841,21 +850,73 @@ export class HttpAgentServer implements AgentServer {
     assertExecutionAllowed(this.spawnPolicy, peerId, skill);
   }
 
+  /**
+   * ADR 0024: `session.presence` is a local-only collaboration signal. It is
+   * accepted only over an actual loopback TCP connection, after the swarm-key
+   * proof authenticated a `peer` principal whose id is this agent's own local
+   * swarm identity. Paired control principals, non-loopback swarm members and
+   * an absent transport are all refused.
+   */
+  private presenceAllowed(
+    principal: Principal,
+    incoming: IncomingMessage,
+  ): boolean {
+    const identity = this.identity;
+    if (identity === undefined) return false;
+    if (principal.kind !== "peer") return false;
+    if (principal.id !== identity.peerId) return false;
+    return isLoopbackRemoteAddress(incoming.socket?.remoteAddress);
+  }
+
   private async call(
     request: JsonRpcRequest,
-    peerId: string,
+    principal: Principal,
+    incoming: IncomingMessage,
   ): Promise<unknown> {
     if (request.method === "message/send") {
       const call = invocation(objectParams(request.params).message);
-      this.gateExecution(call.skill, peerId);
+      if (
+        call.skill === "session.presence" &&
+        !this.presenceAllowed(principal, incoming)
+      ) {
+        throw new PiMeshError(
+          ErrorCode.Unauthorized,
+          "session.presence is restricted to the local swarm identity over loopback",
+        );
+      }
+      if (call.skill === "session.presence") {
+        // Validate the wire keys BEFORE trusted metadata is injected, so an
+        // underscore-prefixed extra (or a spoofed `_presenceLocal`) is refused
+        // with -32602 exactly like any other unexpected field.
+        if (
+          typeof call.input === "object" &&
+          call.input !== null &&
+          !Array.isArray(call.input)
+        ) {
+          const allowed = ["action", "session_id", "instance_id"];
+          for (const key of Object.keys(call.input)) {
+            if (!allowed.includes(key)) {
+              throw new PiMeshError(
+                -32602,
+                `session.presence rejects unexpected field: ${key}`,
+              );
+            }
+          }
+        }
+      }
+      this.gateExecution(call.skill, principal.id);
       const inputWithPeer =
         typeof call.input === "object" &&
         call.input !== null &&
         !Array.isArray(call.input)
           ? {
               ...(call.input as Record<string, unknown>),
-              _peerId: peerId,
+              _peerId: principal.id,
+              _principalKind: principal.kind,
               _localPeerId: this.identity?.peerId,
+              ...(call.skill === "session.presence"
+                ? { _presenceLocal: true }
+                : {}),
             }
           : call.input;
       if (call.skill === "mesh.handoff") {
@@ -931,7 +992,7 @@ export class HttpAgentServer implements AgentServer {
 
   private async streamMessage(
     request: JsonRpcRequest,
-    peerId: string,
+    principal: Principal,
     incoming: IncomingMessage,
     response: ServerResponse,
   ): Promise<void> {
@@ -940,13 +1001,13 @@ export class HttpAgentServer implements AgentServer {
       // The same gate as message/send: this is a second dispatch path, and
       // gating only one of them would leave a silence hole the moment a gated
       // skill becomes streamable.
-      this.gateExecution(call.skill, peerId);
+      this.gateExecution(call.skill, principal.id);
       // Two streamable skills, two dispatches (ADR 0022 supersedes the
       // one-streamable-skill rule): `session.stream` takes a session id and
       // replays transcript entries, while `mesh.watch` takes no session id
       // and streams inventory facts only. They must not share an iterator.
       if (call.skill === "mesh.watch") {
-        await this.streamWatch(call, peerId, incoming, response);
+        await this.streamWatch(call, principal, incoming, response);
         return;
       }
       if (call.skill !== "session.stream")
@@ -1020,7 +1081,7 @@ export class HttpAgentServer implements AgentServer {
    */
   private async streamWatch(
     call: { skill: string; input: unknown; contextId?: string },
-    _peerId: string,
+    principal: Principal,
     incoming: IncomingMessage,
     response: ServerResponse,
   ): Promise<void> {
@@ -1049,11 +1110,19 @@ export class HttpAgentServer implements AgentServer {
     // subscription with no second evaluator. A bare registry has no plane
     // and the watch omits both - absent, never fabricated.
     const runs = this.skills.runsPlane;
+    // M1.3 slice 3 (ADR 0024): filter live job metadata inside the watch
+    // before it diffs and queues frames, so opt-out emits `job-removed`,
+    // re-entry emits `job`, and a hidden job payload is never enqueued.
+    // Session file inventory is historical and stays unchanged; job
+    // lifecycle tracking and stop/abort are untouched.
+    const jobVisible = (job: ReturnType<JobManager["list"]>[number]): boolean =>
+      jobVisibleToPrincipal(principal, job, this.presence);
     const iterator = (this.options.watch ?? sessionWatch)({
       ...(this.options.sessionsRoot === undefined
         ? {}
         : { sessionsRoot: this.options.sessionsRoot }),
       ...(this.options.jobs === undefined ? {} : { jobs: this.options.jobs }),
+      jobVisible,
       ...(runs === undefined ? {} : { runs }),
       ...(this.options.watchPollIntervalMs === undefined
         ? {}

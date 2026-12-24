@@ -571,7 +571,7 @@ describe("process and session control skills", () => {
     // mesh.handoff delegates to the local process.spawn, so it needs the manager
     // too - the indirection that made this wrong twice.
     expect(servedSkills(false, true)).toEqual([...ALWAYS_SERVED_SKILLS]);
-    expect(servedSkills(true, true)).toHaveLength(15);
+    expect(servedSkills(true, true)).toHaveLength(18);
     expect(servedSkills(true, true)).toContain("session.steer");
   });
 
@@ -617,6 +617,12 @@ describe("process and session control skills", () => {
       "intercom.send": { to: "some-session", message: "hi" },
       "run.stop": { run_id: "run-1" },
       "run.steer": { run_id: "run-1", message: "hi" },
+      "session.decisions": {},
+      "session.decision.respond": {
+        handle: "h",
+        answer: { kind: "cancel" },
+      },
+      "session.decisions.configure": { action: "list" },
     };
     const reasons: Record<string, string> = {
       "intercom.send": "requires the local intercom broker",

@@ -43,6 +43,10 @@ export interface CallOptions {
   controlId: string;
   timeoutMs?: number;
   fetch?: typeof globalThis.fetch;
+  /** Speak HTTPS to the agent; callers must require TLS for non-loopback targets. */
+  tls?: boolean;
+  /** Redirect policy for this call; authenticated execution paths reject them. */
+  redirect?: "follow" | "error" | "manual";
 }
 
 function credentialBytes(credential: string): Uint8Array {
@@ -83,8 +87,9 @@ export async function callAgent<T = unknown>(
       timestamp,
     });
     const fetchImpl = options.fetch ?? globalThis.fetch;
+    const scheme = options.tls === true ? "https" : "http";
     const response = await fetchImpl(
-      `http://${target.host.includes(":") && !target.host.startsWith("[") ? `[${target.host}]` : target.host}:${target.port}/`,
+      `${scheme}://${target.host.includes(":") && !target.host.startsWith("[") ? `[${target.host}]` : target.host}:${target.port}/`,
       {
         method: "POST",
         headers: {
@@ -96,6 +101,9 @@ export async function callAgent<T = unknown>(
           [PI_MESH_HEADERS.signature]: signature,
         },
         body,
+        ...(options.redirect === undefined
+          ? {}
+          : { redirect: options.redirect }),
         signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
       },
     );

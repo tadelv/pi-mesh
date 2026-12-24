@@ -30,6 +30,10 @@ const EXECUTION_SKILLS = [
   "session.set_model",
   "session.resume",
   "mesh.handoff",
+  // ADR 0026 (M2): interactive job decisions are gated execution.
+  "session.decisions",
+  "session.decision.respond",
+  "session.decisions.configure",
 ].sort();
 const ALWAYS_SKILLS = [
   "mesh.peers",
@@ -268,7 +272,7 @@ describe("M2-8 capability honesty", () => {
     expect(disabled.capsSkills.length).toBeGreaterThan(0);
   });
 
-  it("clause 6: ENABLED advertises all sixteen served skills", () => {
+  it("clause 6: ENABLED advertises all nineteen served skills", () => {
     expect(enabled.cardSkills).toEqual(GATE_OPEN_SKILLS);
     expect(enabled.capsSkills).toEqual(GATE_OPEN_SKILLS);
   });

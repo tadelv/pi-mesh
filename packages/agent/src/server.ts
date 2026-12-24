@@ -80,6 +80,11 @@ import {
   type ControlCredential,
 } from "./control-credentials.js";
 import type { JobManager, LiveStreamEvent } from "./jobs.js";
+import {
+  PI_MESH_CONFIDENTIAL_REQUIRED,
+  PI_MESH_DECISION_ALREADY_RESOLVED,
+  PI_MESH_DECISION_UNKNOWN,
+} from "./decisions.js";
 
 const MAX_REPLAY_ENTRIES = 10_000;
 const MAX_PENDING_HANDSHAKES = 1_024;
@@ -134,6 +139,12 @@ export interface AgentServerOptions extends SkillRegistryOptions {
    */
   spawnPolicy?: SpawnPolicy;
   jobs?: JobManager;
+  /**
+   * M2 (ADR 0026): what counts as a confidential transport for interactive
+   * decisions. Defaults to ADR 0014's rule (TLS-terminated here, or actual
+   * loopback); injectable only so a test can produce a non-confidential caller.
+   */
+  confidential?: (request: IncomingMessage) => boolean;
 }
 
 export interface AgentServer {
@@ -180,6 +191,13 @@ function reasonFor(code: number): string | undefined {
   // even if its tests pass.
   if (code === -32108) return "PI_MESH_UNKNOWN_RUN";
   if (code === -32109) return "PI_MESH_RUN_CONTROL_UNAVAILABLE";
+  if (code === PI_MESH_CONFIDENTIAL_REQUIRED) {
+    return "PI_MESH_CONFIDENTIAL_REQUIRED";
+  }
+  if (code === PI_MESH_DECISION_UNKNOWN) return "PI_MESH_DECISION_UNKNOWN";
+  if (code === PI_MESH_DECISION_ALREADY_RESOLVED) {
+    return "PI_MESH_DECISION_ALREADY_RESOLVED";
+  }
   // A2A's own errors carry a reason too. The spec makes ErrorInfo a SHOULD for
   // the JSON-RPC binding (a MUST for gRPC and HTTP details), but emitting it
   // only for pi-mesh errors and not for A2A's would be an odd inconsistency,
@@ -326,6 +344,7 @@ export class HttpAgentServer implements AgentServer {
   private readonly replay = new Map<string, number>();
   private readonly maxReplayEntries: number;
   private readonly spawnPolicy: SpawnPolicy;
+  private readonly confidential: (request: IncomingMessage) => boolean;
   private readonly maxPendingHandshakes: number;
   /**
    * Whether a recognised pi-subagents run layout exists on this machine,
@@ -373,6 +392,7 @@ export class HttpAgentServer implements AgentServer {
     );
     this.intercomAvailable = options.intercom?.available ?? false;
     this.spawnPolicy = options.spawnPolicy ?? parseSpawnPolicy();
+    this.confidential = options.confidential ?? isConfidentialRequest;
     if (this.spawnPolicy.warning !== undefined) {
       // stderr, not stdout: the CLI prints machine-readable JSON on stdout, and
       // a rejected policy must be visible - silently denying everything looks
@@ -425,6 +445,15 @@ export class HttpAgentServer implements AgentServer {
       throw new Error("A swarm key is required to start the agent");
     }
     this.identity = this.options.identity ?? (await loadOrCreateIdentity());
+    // ADR 0026: delegated authority follows live pairing, and node scope uses
+    // the actual server-injected identity (never a caller label).
+    const jobs = this.options.jobs;
+    if (jobs?.decisions !== undefined) {
+      jobs.decisions.setIsControlPaired?.((id) =>
+        this.controlCredentials.some((entry) => entry.controlId === id),
+      );
+      jobs.decisions.setNodeId?.(this.identity.peerId);
+    }
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error): void => {
         this.server.off("listening", onListening);
@@ -905,6 +934,17 @@ export class HttpAgentServer implements AgentServer {
         }
       }
       this.gateExecution(call.skill, principal.id);
+      // ADR 0026: interactive decision skills require a confidential channel
+      // (TLS or actual loopback) before any handler runs.
+      if (
+        DECISION_SKILLS.includes(call.skill) &&
+        !this.confidential(incoming)
+      ) {
+        throw new PiMeshError(
+          PI_MESH_CONFIDENTIAL_REQUIRED,
+          `${call.skill} requires a confidential transport (TLS or loopback)`,
+        );
+      }
       const inputWithPeer =
         typeof call.input === "object" &&
         call.input !== null &&
@@ -1161,6 +1201,23 @@ export class HttpAgentServer implements AgentServer {
       response.end();
     }
   }
+}
+
+const DECISION_SKILLS: readonly string[] = [
+  "session.decisions",
+  "session.decision.respond",
+  "session.decisions.configure",
+];
+
+/**
+ * ADR 0014's confidentiality rule, reused for interactive decisions: a TLS
+ * connection terminated here or an actual loopback peer. Proxy headers are
+ * not trusted; the check is on the socket itself.
+ */
+function isConfidentialRequest(request: IncomingMessage): boolean {
+  const socket = request.socket as { encrypted?: boolean } | undefined;
+  if (socket?.encrypted === true) return true;
+  return isLoopbackRemoteAddress(request.socket?.remoteAddress);
 }
 
 class RpcFailure extends Error {

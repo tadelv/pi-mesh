@@ -55,6 +55,10 @@ const EXECUTION_SKILLS = [
   "session.resume",
   "session.set_model",
   "mesh.handoff",
+  // ADR 0026 (M2): interactive job decisions are gated execution.
+  "session.decisions",
+  "session.decision.respond",
+  "session.decisions.configure",
 ];
 const RUN_SKILLS = ["run.list", "run.findings"];
 // M8-8 run control: gated execution needing a recognised run layout (never
@@ -352,7 +356,7 @@ describe("M8-5 capability honesty over the signed wire", () => {
     ).resolves.toEqual([...ALWAYS_SKILLS].sort());
   });
 
-  it("honesty-advertised-full: with jobs, an open gate and a layout, all twenty skills are advertised", async () => {
+  it("honesty-advertised-full: with jobs, an open gate and a layout, all served skills are advertised", async () => {
     await expect(
       cardSkills(fullPort),
       "honesty-advertised-full: advertisement must be the full served set",

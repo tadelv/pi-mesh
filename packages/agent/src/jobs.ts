@@ -9,6 +9,11 @@ import {
 } from "@pi-mesh/shared";
 import type { PiRpcCommand, PiRpcEvent, PiRpcResponse } from "./rpc.js";
 import type { PresencePrincipalKind } from "./presence.js";
+import {
+  DecisionStore,
+  type DialogRequest,
+  type DialogResponse,
+} from "./decisions.js";
 
 /**
  * Concurrent jobs per agent. A Pi session is a full model-backed process, so
@@ -78,6 +83,11 @@ export interface JobSpec {
    * caller never supplies flags, only this bounded pair.
    */
   readonly model?: { readonly provider: string; readonly modelId: string };
+  /**
+   * M2 (ADR 0026): explicit opt-in to hold Pi dialogs pending instead of
+   * cancelling them immediately. Only a paired control spawn may set this.
+   */
+  readonly interactive?: boolean;
 }
 
 export interface JobExit {
@@ -101,6 +111,8 @@ export interface JobRecord {
   stdioClosed: boolean;
   /** Learned by the spawner once the child is ready; absent until then. */
   sessionId?: string;
+  /** Whether Pi dialogs are held as pending decisions (M2). */
+  readonly interactive: boolean;
 }
 
 export interface JobReporter {
@@ -108,6 +120,11 @@ export interface JobReporter {
   session(sessionId: string): void;
   exited(status: { code: number | null; signal: string | null }): void;
   event?(event: PiRpcEvent): void;
+  /**
+   * M2: an interactive dialog, kept off the general live stream. The manager
+   * only accepts this for an interactive job; other dialogs are cancelled.
+   */
+  dialog?(request: DialogRequest): void;
 }
 
 export interface LiveStreamEvent {
@@ -198,6 +215,11 @@ export interface JobHandle {
   /** Optional readiness barrier for spawners that need an RPC handshake. */
   readonly ready?: Promise<void>;
   command(command: PiRpcCommand): Promise<PiRpcResponse>;
+  /** Write exactly one extension_ui_response on the original pipe (M2). */
+  answerDialog?(
+    id: string | number,
+    response: DialogResponse,
+  ): boolean | Promise<boolean>;
   close(): Promise<void>;
 }
 
@@ -286,6 +308,8 @@ export class JobManager {
   private readonly liveEvents = new Map<string, LiveStreamEvent[]>();
   private readonly liveSubscribers = new Map<string, Set<LiveJobStream>>();
   private readonly peerStarts = new Map<string, number[]>();
+  /** Bounded volatile pending decisions and delegation policies (ADR 0026). */
+  readonly decisions: DecisionStore;
 
   constructor(options: JobManagerOptions) {
     this.spawnJob = options.spawnJob;
@@ -327,6 +351,14 @@ export class JobManager {
     );
     this.logger = options.logger ?? createLogger({ name: "jobs" });
     this.now = options.now ?? Date.now;
+    this.decisions = new DecisionStore({
+      now: this.now,
+      write: (jobId, piRequestId, response) => {
+        const handle = this.handles.get(jobId);
+        return handle?.answerDialog?.(piRequestId, response) ?? false;
+      },
+      isJobRunning: (jobId) => this.jobs.get(jobId)?.state === "running",
+    });
   }
 
   start(spec: JobSpec): JobRecord {
@@ -360,6 +392,25 @@ export class JobManager {
     const id = randomUUID();
     const current: { record?: JobRecord } = {};
     let earlyExit: { code: number | null; signal: string | null } | undefined;
+    // A dialog can arrive during spawnJob, before the record exists (the same
+    // ordering hazard `earlyExit` covers). Buffer it and open it once the
+    // record and handle are in the maps instead of silently dropping it.
+    const earlyDialogs: DialogRequest[] = [];
+    const openDialog = (record: JobRecord, request: DialogRequest): void => {
+      if (!record.interactive) return;
+      this.decisions.open(
+        {
+          id: record.id,
+          ownerId: record.peerId,
+          originKind: record.originKind,
+          project: record.project,
+          cwd: record.cwd,
+          nodeId: this.decisions.currentNodeId(),
+          state: record.state,
+        },
+        request,
+      );
+    };
     const report: JobReporter = {
       output: (line) => {
         const record = current.record;
@@ -392,6 +443,16 @@ export class JobManager {
         if (record === undefined) return;
         this.publishLiveEvent(record.id, event);
       },
+      dialog: (request) => {
+        const record = current.record;
+        if (record === undefined) {
+          earlyDialogs.push(request);
+          return;
+        }
+        // Dialogs are never published on the general live stream; only the
+        // owner (or explicit delegate) lists them through session.decisions.
+        openDialog(record, request);
+      },
       exited: (status) => {
         const record = current.record;
         if (record === undefined) {
@@ -415,6 +476,7 @@ export class JobManager {
       state: "running",
       acknowledged: false,
       stdioClosed: false,
+      interactive: spec.interactive === true,
     };
     current.record = record;
     this.jobs.set(id, record);
@@ -426,6 +488,7 @@ export class JobManager {
     starts.push(now);
     this.peerStarts.set(spec.peerId, starts);
     if (earlyExit !== undefined) this.markExited(record, earlyExit);
+    for (const request of earlyDialogs) openDialog(record, request);
 
     if (earlyExit === undefined) {
       const timer = setTimeout(() => {
@@ -579,6 +642,13 @@ export class JobManager {
     ) {
       throw new PiMeshError(ErrorCode.UnknownJob, `Unknown job: ${id}`);
     }
+    // ADR 0026: abort retires pending handles (cancel on the original pipe) but
+    // RETAINS owner overrides until stop, exit or explicit owner removal. An
+    // emergency peer abort must not silently restore standing delegation for
+    // the still-running job.
+    if (command.type === "abort") {
+      this.decisions.retireJob(id, "aborted", true, false);
+    }
     return handle.command(command);
   }
 
@@ -597,6 +667,9 @@ export class JobManager {
     record.state = "stopping";
     this.clearDeliveryTimer(id);
     this.closeLiveStreams(id);
+    // Retire pending decisions and try one cancel while Pi's stdin is still
+    // writable, before the handle is closed.
+    this.decisions.retireJob(id, "stopped", true);
     const handle = this.handles.get(id);
     if (handle === undefined) return record;
     const close = Promise.resolve()
@@ -664,6 +737,8 @@ export class JobManager {
     record.exit = { code: status.code, signal: status.signal, at: this.now() };
     this.clearDeliveryTimer(record.id);
     this.closeLiveStreams(record.id);
+    // Exit retires any pending decision; nothing can be written any more.
+    this.decisions.retireJob(record.id, "exited", false);
     const handle = this.handles.get(record.id);
     if (handle !== undefined) record.stdioClosed = handle.stdioClosed;
   }

@@ -168,6 +168,12 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
     requires: "none",
     localOnly: true,
   },
+  // ADR 0026 (M2): interactive job decisions behind the existing execution
+  // gate. All three need a job manager, and the server additionally requires
+  // a confidential transport (TLS or loopback) before dispatch.
+  "session.decisions": { exposure: "gated", requires: "jobs" },
+  "session.decision.respond": { exposure: "gated", requires: "jobs" },
+  "session.decisions.configure": { exposure: "gated", requires: "jobs" },
 };
 
 function classified(
@@ -610,7 +616,23 @@ export function createSkillRegistry(
     const deadlineMs = input._acceptanceDeadlineMs;
     const deadlineAt =
       typeof deadlineMs === "number" ? Date.now() + deadlineMs : undefined;
+    let interactive = false;
+    if (input.interactive !== undefined) {
+      if (typeof input.interactive !== "boolean") {
+        throw new PiMeshError(
+          -32602,
+          "process.spawn interactive must be a boolean",
+        );
+      }
+      interactive = input.interactive;
+    }
     const origin = jobOriginFromInput(input);
+    if (interactive && origin.originKind !== "control") {
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "process.spawn interactive mode is restricted to an authenticated paired control origin",
+      );
+    }
     let record;
     try {
       const remaining =
@@ -625,6 +647,7 @@ export function createSkillRegistry(
           cwd,
           name: project,
           ...(model === undefined ? {} : { model }),
+          ...(interactive ? { interactive: true } : {}),
         },
         remaining,
       );
@@ -1601,6 +1624,161 @@ export function createSkillRegistry(
         if (!presence.isActive(pinnedId)) return refuseTarget();
       },
     });
+  });
+
+  // ADR 0026 (M2): interactive job decisions. These handlers are behind the
+  // same one execution gate as every execution skill (the server also refuses
+  // non-confidential transports before dispatch); there is deliberately no
+  // second gate here beyond owner/delegate authorization, which is the
+  // decision-specific rule and lives with the volatile decision store.
+  const decisionKeys = (
+    input: SkillInput,
+    allowed: readonly string[],
+    skill: string,
+  ): void => {
+    const trusted = ["_peerId", "_principalKind", "_localPeerId"];
+    for (const key of Object.keys(input)) {
+      if (trusted.includes(key)) continue;
+      if (!allowed.includes(key)) {
+        throw new PiMeshError(
+          -32602,
+          `${skill} rejects unexpected field: ${key}`,
+        );
+      }
+    }
+  };
+  const decisionNodeId = (input: SkillInput): string => {
+    if (typeof input._localPeerId === "string" && input._localPeerId !== "") {
+      return input._localPeerId;
+    }
+    return options.jobs?.decisions.currentNodeId() ?? "";
+  };
+  const requireControlPrincipal = (
+    input: SkillInput,
+    skill: string,
+  ): PresencePrincipal => {
+    const principal = principalFromInput(input);
+    if (principal === undefined || principal.kind !== "control") {
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        `${skill} is restricted to an authenticated paired control principal`,
+      );
+    }
+    return principal;
+  };
+  skills.registerExecution("session.decisions", async (input) => {
+    assertSkillRequirement("session.decisions", availability);
+    if (options.jobs === undefined) {
+      throw new PiMeshError(-32004, "session.decisions requires a job manager");
+    }
+    decisionKeys(input, ["job_id"], "session.decisions");
+    const principal = requireControlPrincipal(input, "session.decisions");
+    const jobId = input.job_id;
+    if (
+      jobId !== undefined &&
+      (typeof jobId !== "string" || jobId.length === 0)
+    ) {
+      throw new PiMeshError(
+        -32602,
+        "session.decisions job_id must be a non-blank string",
+      );
+    }
+    const nodeId = decisionNodeId(input);
+    if (typeof jobId === "string") {
+      const job = options.jobs.get(jobId);
+      if (job === undefined) {
+        throw new PiMeshError(ErrorCode.UnknownJob, `Unknown job: ${jobId}`);
+      }
+      if (!options.jobs.decisions.canObserveJob(principal, job, nodeId)) {
+        throw new PiMeshError(
+          ErrorCode.Unauthorized,
+          "session.decisions refused: the caller is neither the paired owner nor an explicitly configured observer for this job",
+        );
+      }
+    }
+    return options.jobs.decisions.list(principal, {
+      ...(typeof jobId === "string" ? { jobId } : {}),
+      nodeId,
+    });
+  });
+  skills.registerExecution("session.decision.respond", async (input) => {
+    assertSkillRequirement("session.decision.respond", availability);
+    if (options.jobs === undefined) {
+      throw new PiMeshError(
+        -32004,
+        "session.decision.respond requires a job manager",
+      );
+    }
+    decisionKeys(
+      input,
+      ["handle", "answer", "job_id"],
+      "session.decision.respond",
+    );
+    const principal = requireControlPrincipal(
+      input,
+      "session.decision.respond",
+    );
+    const handle = requiredString(input, "handle");
+    const receipt = await options.jobs.decisions.respond(principal, {
+      handle,
+      answer: input.answer,
+      ...(input.job_id === undefined ? {} : { jobId: input.job_id }),
+      nodeId: decisionNodeId(input),
+    });
+    return { receipt };
+  });
+  skills.registerExecution("session.decisions.configure", async (input) => {
+    assertSkillRequirement("session.decisions.configure", availability);
+    if (options.jobs === undefined) {
+      throw new PiMeshError(
+        -32004,
+        "session.decisions.configure requires a job manager",
+      );
+    }
+    decisionKeys(
+      input,
+      [
+        "action",
+        "grant",
+        "grant_id",
+        "job_id",
+        "override",
+        "handle",
+        "action_id",
+      ],
+      "session.decisions.configure",
+    );
+    const principal = requireControlPrincipal(
+      input,
+      "session.decisions.configure",
+    );
+    const action = input.action;
+    if (action === "set_override" || action === "clear_override") {
+      const jobId = input.job_id;
+      if (typeof jobId !== "string" || jobId.trim().length === 0) {
+        throw new PiMeshError(
+          -32602,
+          `session.decisions.configure ${action} requires a non-blank job_id`,
+        );
+      }
+      const job = options.jobs.get(jobId);
+      if (job === undefined) {
+        throw new PiMeshError(ErrorCode.UnknownJob, `Unknown job: ${jobId}`);
+      }
+      if (job.originKind !== "control" || job.peerId !== principal.id) {
+        throw new PiMeshError(
+          ErrorCode.Unauthorized,
+          "session.decisions.configure refused: only the paired owner of a live job may override it",
+        );
+      }
+      if (job.state === "exited") {
+        throw new PiMeshError(
+          ErrorCode.JobNotRunning,
+          `Job is not running: ${jobId}`,
+        );
+      }
+    }
+    return options.jobs.decisions.configure(principal, input);
   });
 
   return skills;

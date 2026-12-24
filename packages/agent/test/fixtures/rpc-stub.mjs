@@ -2,6 +2,7 @@
 
 import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
+import { closeSync } from "node:fs";
 import { stdin, stdout } from "node:process";
 
 const mode = globalThis.process.env.PI_RPC_STUB_MODE;
@@ -20,6 +21,11 @@ function response(id, data = {}) {
 
 function handle(line) {
   const command = JSON.parse(line);
+  if (mode === "drain") {
+    // Accepts and discards every command; used to exercise client bounds.
+    if (command.id !== undefined) response(command.id, { value: "drained" });
+    return;
+  }
   if (command.type === "extension_ui_response") {
     // A response is only legal for a DIALOG method, and only while one is
     // pending. Answering a fire-and-forget request (notify, setStatus,
@@ -324,6 +330,22 @@ function handle(line) {
     write({ type: "response", id: "not-the-request", value: "wrong" });
     write({ type: "event", value: "between" });
     globalThis.setTimeout(() => response(command.id, { value: "right" }), 10);
+    return;
+  }
+  if (mode === "closedstdin") {
+    // Acknowledge readiness, then close the read end of fd 0 while staying
+    // alive. The next write from the parent fails asynchronously with EPIPE,
+    // which is the case a synchronous write-success check misreports.
+    response(command.id, { value: "ready" });
+    stdin.removeAllListeners("end");
+    stdin.on("error", () => undefined);
+    stdin.pause();
+    try {
+      closeSync(0);
+    } catch {
+      // Already closed.
+    }
+    globalThis.setInterval(() => undefined, 1_000);
     return;
   }
   if (mode === "dialog") {

@@ -23,6 +23,18 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 500;
 const DEFAULT_MAX_RECORD_BYTES = 1024 * 1024;
 const DEFAULT_MAX_STDERR_BYTES = 64 * 1024;
 const DEFAULT_UI_TIMEOUT_MS = 1_000;
+/**
+ * Bound on observing a dialog write's completion/error callback. A callback
+ * that never fires (backpressure against a child that stopped reading) must
+ * settle as an uncertain write, never hang the answer path.
+ */
+const DEFAULT_DIALOG_WRITE_TIMEOUT_MS = 1_000;
+/**
+ * Bounded duplicate-answer memory. The decision store already reserves each
+ * handle before its single write; this is the pipe-level second guard, so it
+ * must not grow without bound over a long-running interactive job (ADR 0026).
+ */
+const MAX_ANSWERED_DIALOG_IDS = 256;
 
 export interface PiRpcClientOptions {
   /** The resolved pi executable. Defaults to `pi` for the real agent. */
@@ -49,6 +61,12 @@ export interface PiRpcClientOptions {
   env?: NodeJS.ProcessEnv;
   /** Working directory for the child process. */
   cwd?: string;
+  /**
+   * M2 (ADR 0026): keep Pi dialogs pending as `dialog` events instead of
+   * cancelling them immediately. Default false preserves unattended
+   * cancellation for every caller that does not opt in.
+   */
+  interactive?: boolean;
 }
 
 export type PiRpcCommand = Record<string, unknown>;
@@ -243,6 +261,8 @@ export class PiRpcClient extends EventEmitter {
   private readonly maxRecordBytes: number;
   private readonly maxStderrBytes: number;
   private readonly uiTimeoutMs: number;
+  private readonly interactive: boolean;
+  private readonly answeredDialogIds = new Set<string>();
   private readonly logger: Logger;
   private readonly decoder: LineDecoder;
   private readonly pending = new Map<string, PendingRequest>();
@@ -284,6 +304,7 @@ export class PiRpcClient extends EventEmitter {
       options.uiTimeoutMs,
       DEFAULT_UI_TIMEOUT_MS,
     );
+    this.interactive = options.interactive === true;
     this.logger = options.logger ?? createLogger({ name: "pi-rpc" });
     this.decoder = new LineDecoder(this.maxRecordBytes);
 
@@ -552,6 +573,79 @@ export class PiRpcClient extends EventEmitter {
     this.emit("event", message as PiRpcEvent);
   }
 
+  /**
+   * Write one extension_ui_response for a dialog id, at most once.
+   *
+   * Reserves the id synchronously BEFORE the write, so even a re-entrant call
+   * cannot write twice. The returned promise settles only after the pipe
+   * write's completion/error callback (bounded by a timeout), so an
+   * asynchronous failure such as EPIPE is reported as an uncertain write
+   * instead of a false success, and is never retried. Returns false when the
+   * pipe is not writable, this id was already answered, or the write failed.
+   * A successful write is not proof Pi consumed it (ADR 0026).
+   */
+  answerUi(
+    id: string | number,
+    response: { value: string } | { confirmed: boolean } | { cancelled: true },
+  ): Promise<boolean> {
+    const key = idKey(id);
+    if (this.answeredDialogIds.has(key)) return Promise.resolve(false);
+    if (this.closed || this.child.stdin?.writable !== true)
+      return Promise.resolve(false);
+    // Reserve BEFORE the write, so even a re-entrant call cannot write twice.
+    this.answeredDialogIds.add(key);
+    while (this.answeredDialogIds.size > MAX_ANSWERED_DIALOG_IDS) {
+      const oldest = this.answeredDialogIds.values().next().value;
+      if (oldest === undefined) break;
+      this.answeredDialogIds.delete(oldest);
+    }
+    const stdin = this.child.stdin;
+    return this.writeDialogLine(
+      stdin,
+      `${JSON.stringify({
+        type: "extension_ui_response",
+        id,
+        ...response,
+      })}\n`,
+    );
+  }
+
+  /**
+   * Observe a single bounded pipe write. The callback (including an
+   * asynchronous EPIPE) is the only path to `true`; a synchronous throw or a
+   * write that never settles within the bound is `false` (uncertain write).
+   */
+  private writeDialogLine(
+    stdin: NodeJS.WritableStream,
+    line: string,
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean, error?: unknown): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!ok) {
+          this.logger.warn("Unable to answer extension UI request", {
+            error: String(error),
+          });
+        }
+        resolve(ok);
+      };
+      const timer = setTimeout(() => {
+        finish(false, new Error("dialog write callback timed out"));
+      }, DEFAULT_DIALOG_WRITE_TIMEOUT_MS);
+      timer.unref();
+      try {
+        stdin.write(line, (error?: Error | null) => {
+          finish(error === undefined || error === null, error);
+        });
+      } catch (error) {
+        finish(false, error);
+      }
+    });
+  }
+
   private handleUiRequest(message: Record<string, unknown>): void {
     const method = message.method;
     if (typeof method !== "string") {
@@ -573,19 +667,59 @@ export class PiRpcClient extends EventEmitter {
       this.logger.warn("Dropped extension dialog without an id", { method });
       return;
     }
+    if (this.interactive) {
+      // Surface the dialog without classifying it. Only the fields Pi's RPC
+      // defines are carried; the question is untrusted text to the daemon.
+      const options = Array.isArray(message.options)
+        ? message.options.filter(
+            (item): item is string => typeof item === "string",
+          )
+        : undefined;
+      this.emit("dialog", {
+        id,
+        method,
+        title: typeof message.title === "string" ? message.title : "",
+        ...(typeof message.message === "string"
+          ? { message: message.message }
+          : {}),
+        ...(options === undefined ? {} : { options }),
+        ...(typeof message.placeholder === "string"
+          ? { placeholder: message.placeholder }
+          : {}),
+        ...(typeof message.defaultValue === "string"
+          ? { defaultValue: message.defaultValue }
+          : {}),
+        ...(typeof message.timeout === "number" &&
+        Number.isFinite(message.timeout) &&
+        message.timeout > 0
+          ? { timeout: message.timeout }
+          : {}),
+      });
+      return;
+    }
     let sent = false;
     const sendCancelled = (): void => {
       // `writable` as well as `closed`: the window between the child's stdin
       // being destroyed and the close event is exactly when this runs.
       if (sent || this.closed || this.child.stdin?.writable !== true) return;
       sent = true;
+      const stdin = this.child.stdin;
+      if (stdin === null || stdin === undefined) return;
       try {
-        this.child.stdin?.write(
+        stdin.write(
           `${JSON.stringify({
             type: "extension_ui_response",
             id,
             cancelled: true,
           })}\n`,
+          (error?: Error | null) => {
+            if (error !== undefined && error !== null) {
+              this.logger.warn("Unable to answer extension UI request", {
+                method,
+                error: String(error),
+              });
+            }
+          },
         );
       } catch (error) {
         this.logger.warn("Unable to answer extension UI request", {

@@ -11,6 +11,7 @@ import {
   type ControlPlaneService,
 } from "./mdns.js";
 import { ControlStore } from "./db.js";
+import { runDecisions } from "./decisions.js";
 import { PairingService } from "./pairing.js";
 import { createControlServer, type ControlServer } from "./server.js";
 
@@ -20,6 +21,8 @@ export interface CliIO {
   stderr: StreamLike;
   bonjour?: BonjourLike;
   store?: ControlStore;
+  stdin?: AsyncIterable<string | Uint8Array> | string;
+  fetch?: typeof globalThis.fetch;
   server?: Pick<ControlServer, "start" | "stop" | "dashboardUrl"> & {
     /** Absent on a stub: a serve test asserts on its own traffic. */
     readonly syncAll?: () => Promise<void>;
@@ -27,8 +30,9 @@ export interface CliIO {
 }
 const usage =
   "Usage: pi-mesh-control-plane <serve|publish|token|help>\n" +
-  "\nCommands:\n  serve    Run the dashboard and advertise the control plane\n  publish  Advertise the control plane over mDNS\n  token    Print the dashboard token (for pasting into the dashboard)\n  help     Show this usage information\n" +
-  "\nserve flags:\n  --print-token                Also print the dashboard token to stderr\n  --allow-insecure-execution   Serve execution over plaintext, non-loopback HTTP\n";
+  "\nCommands:\n  serve      Run the dashboard and advertise the control plane\n  publish    Advertise the control plane over mDNS\n  token      Print the dashboard token (for pasting into the dashboard)\n  decisions  Interactive job decisions and Overseer mode (see decisions help)\n  help       Show this usage information\n" +
+  "\nserve flags:\n  --print-token                Also print the dashboard token to stderr\n  --allow-insecure-execution   Serve execution over plaintext, non-loopback HTTP\n" +
+  "\ndecisions flags:\n  --agent <id>   Explicit paired agent id (required)\n  --tls          Use actual TLS (required for targets that are not literal loopback)\n";
 const DEFAULT_PORT = 7331;
 function controlPlanePort(): number {
   const configured = Number(process.env.PI_MESH_PORT ?? DEFAULT_PORT);
@@ -57,6 +61,7 @@ export async function run(
   }
   if (command === "serve") return serve(io, argv.slice(1));
   if (command === "token") return printToken(io);
+  if (command === "decisions") return runDecisions(argv.slice(1), io);
   if (command !== "publish") {
     io.stderr.write(usage);
     return 2;

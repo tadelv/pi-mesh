@@ -7,7 +7,7 @@ import { type Logger } from "@pi-mesh/shared";
 import { PiRpcClient } from "./rpc.js";
 import { buildSpawnEnv } from "./spawn-env.js";
 import { defaultSessionsRoot, sessionDirectory } from "./sessions.js";
-import type { JobSpawner } from "./jobs.js";
+import type { JobReporter, JobSpawner } from "./jobs.js";
 
 function realFile(path: string, label: string): string {
   try {
@@ -134,6 +134,9 @@ export function createPiSpawner(options: PiSpawnerOptions): JobSpawner {
       name: spec.name,
       cwd,
       env: environment,
+      // M2: only an explicitly interactive job holds dialogs pending; every
+      // other job keeps immediate cancellation inside PiRpcClient.
+      interactive: spec.interactive === true,
       // ADR 0017: the caller named an exact (provider, model id) the agent has
       // already compared for equality against its own Pi catalog; the flags are
       // still built here, on the server, never taken from the caller.
@@ -153,7 +156,14 @@ export function createPiSpawner(options: PiSpawnerOptions): JobSpawner {
     const onEvent = (event: Record<string, unknown>): void =>
       report.event?.(event);
     rpc.on("event", onEvent);
-    rpc.once("exit", () => rpc.off("event", onEvent));
+    const onDialog = (
+      request: Parameters<NonNullable<JobReporter["dialog"]>>[0],
+    ): void => report.dialog?.(request);
+    if (spec.interactive === true) rpc.on("dialog", onDialog);
+    rpc.once("exit", () => {
+      rpc.off("event", onEvent);
+      if (spec.interactive === true) rpc.off("dialog", onDialog);
+    });
     rpc.on("stderr", (line: string) => report.output(line));
     const ready = (async (): Promise<void> => {
       try {
@@ -192,6 +202,7 @@ export function createPiSpawner(options: PiSpawnerOptions): JobSpawner {
         return rpc.stdioClosed;
       },
       command: (command) => rpc.request(command),
+      answerDialog: (id, response) => rpc.answerUi(id, response),
       close: () => rpc.close(),
       ready,
     };

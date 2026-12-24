@@ -66,7 +66,7 @@ Each skill also declares its **exposure**:
 | `session.steer` | **gated on the spawn policy** | `{ job_id (mesh id, not PID), message (≤4096 UTF-8 bytes) }` | Pi RPC response; refused with `-32102` when closed; for a remote known job whose Pi session lease is inactive/unregistered/expired, refused with `-32100` unless the caller is the job's verified paired-control origin with the current grant (active leases retain collaboration) |
 | `session.resume` | **gated on the spawn policy** | `{ session_id, acknowledge_concurrent_writers: true }` | `{ job_id, pid, session_id }`; refused with `-32102` when closed |
 | `session.abort` | peer (ungated) | `{ job_id (mesh id, not PID) }` | Pi RPC response |
-| `process.spawn` | **gated on the spawn policy** | `{ project, cwd?, prompt, model? }` | `{ job_id, pid, session_id }` |
+| `process.spawn` | **gated on the spawn policy** | `{ project, cwd?, prompt, model?, interactive? }` | `{ job_id, pid, session_id }`; `interactive: true` is the explicit M2 opt-in for pending Pi dialogs, accepted only for a paired control origin (`-32100` for a swarm peer origin); omitted/false keeps immediate cancellation |
 | `process.stop` | peer (ungated) | `{ job_id (mesh id, not PID) }` | `{ job_id, state, pid }` |
 | `mesh.handoff` | **gated on the spawn policy** | `HandoffPayload` | `{ task_id, session_id, job_id }` on acceptance; `{ task: Task }` when rejected; refused with `-32102` when closed |
 | `run.list` | peer (ungated; read, recognised run layout required) | `{}` | `{ runs: [RunEntry], coverage, evaluated_at }` |
@@ -76,6 +76,9 @@ Each skill also declares its **exposure**:
 | `intercom.list` | peer (ungated; read, live local broker required) | `{}` | `{ sessions: [{ id, name?, cwd, model, pid, started_at, last_activity }] }` - which Pi sessions are **live right now** on this machine, not which transcript files exist; refused with `-32004` (naming the broker) when absent. Remote (mesh) calls return only broker sessions whose exact broker `id` has an active `session.presence` lease: unregistered/legacy, withdrawn and expired sessions are hidden (ADR 0023 amendment). The broker's `endpointEpoch` is retained internally for send pinning and never returned. |
 | `intercom.send` | **gated on the spawn policy** (live local broker required) | `{ to, message }` | `{ delivery: delivered \| queued \| unknown \| failed, code?, reason?, injected, note? }`; refused with `-32102` when closed, `-32004` when the broker is absent, `-32101` when a remote `to` does not resolve uniquely to an active-lease broker session (unknown/ambiguous/hidden indistinguishable, nothing delivered). The resolved broker id AND its broker `endpointEpoch` are both pinned from the current list (a listing without an epoch is refused); the listing and lease are rechecked before connecting, and the lease is rechecked synchronously after connect/register immediately before the send frame is written. The broker's exact target (both `targetId` and `targetEpoch`) refuses a rebound endpoint with `E_TARGET_REBOUND`. Refusals happen before submission: once the send frame is written the broker owns delivery, the agent cannot recall or cancel it, and broker-side queued delivery to a disconnected session can outlive a later withdraw/expiry. Malformed principal metadata on a filtered skill is `-32602`, never an unfiltered local call. |
 | `session.presence` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ action: "register" \| "renew" \| "withdraw", session_id, instance_id }` | `{ active: boolean }`; refused with `-32100` outside the local boundary, `-32602` on malformed input |
+| `session.decisions` | **gated on the spawn policy** (job manager required; confidential transport required) | `{}` or `{ job_id? }` | `{ decisions: [PendingDecision], receipts: [DecisionReceipt] }`; owner (paired control origin) sees its own jobs; a paired control delegate named by an applicable owner grant may observe pending items with server-computed `authority` (`owner` or `delegate`) and `answerable`; receipts are visible to the owner and to a paired delegate whose applicable grant covers that receipt's owner, delegate, node, canonical cwd, job, handle and expiry; refused with `-32110` on a non-confidential transport |
+| `session.decision.respond` | **gated on the spawn policy** (job manager required; confidential transport required) | `{ handle, answer, job_id? }` | `{ receipt: DecisionReceipt }`; `answer` is `{ kind: "choice", value }` for `select` (exact advertised option), `{ kind: "text", value }` for `input` (≤4096 UTF-8 bytes), `{ kind: "confirm", value: boolean }` for `confirm`, or `{ kind: "cancel" }`; refused with `-32110` non-confidential, `-32111` unknown/expired/retired/wrong-job, `-32112` already resolved (race/duplicate), `-32100` unauthorized owner/delegate, `-32602` wrong answer type/value |
+| `session.decisions.configure` | **gated on the spawn policy** (job manager required; confidential transport required; owner paired control only) | `{ action: "set_standing", grant }` \| `{ action: "clear_standing", grant_id }` \| `{ action: "set_override", job_id, override }` \| `{ action: "clear_override", job_id }` \| `{ action: "classify", handle, job_id?, action_id }` \| `{ action: "list" }` | `{ standing: Grant[], overrides: [{ job_id, override }], classified?: { handle, job_id, action_id } }`; refused with `-32110` non-confidential, `-32100` for a swarm peer or non-owner, `-32103` for an unknown job, `-32111` for an unknown/mismatched classify handle, `-32602` malformed grant/override/classify |
 
 A peer exposure means the skill is reachable by any swarm member, and never
 means unauthenticated: every request carries a proof (below).
@@ -225,6 +228,168 @@ exact equality to the Pi session lease id; because pi-intercom can assign or
 accept a broker id that differs from the Pi session id, a mismatch is hidden
 (fail closed) and never inferred from display fields. Historical session
 inventory is unchanged.
+
+### Interactive job decisions (`session.decisions`, `session.decision.respond`, `session.decisions.configure`)
+
+M2 (ADR 0026) keeps pending Pi dialogs in bounded volatile daemon memory, bound
+to the live job instance and Pi request id behind a daemon handle. They are
+never persisted, never written to the transcript, and never published on
+`session.stream` or `mesh.watch`: only the caller allowed to list them can see
+them. Every job started without `process.spawn` `interactive: true` keeps the
+unattended behaviour: every Pi dialog is cancelled immediately. Interactive
+mode requires an explicit `interactive: true` from an authenticated paired
+control origin; a swarm-key peer origin is refused with `-32100` and
+swarm-started jobs (including `mesh.handoff`) never wait for a human.
+
+All three skills are ordinary **gated** execution skills: they meet the one
+existing A2A execution gate (closed gate answers `-32102`) and additionally
+require a confidential transport (TLS-terminated connection or actual loopback,
+ADR 0014's rule with no `--allow-insecure-execution` override for decisions):
+a plaintext non-loopback request answers `-32110` before any handler runs.
+They return only the authenticated caller's pending items: the owner is the
+paired control principal whose kind and exact id match the job's recorded
+origin (`originKind === "control"`, `peerId === principal.id`). A swarm label
+is never an owner or a delegate. Reconnecting from another device under the
+same paired credential lists and answers the same handles; nothing is bound to
+the original connection.
+
+`PendingDecision` is:
+
+```json
+{
+  "handle": "<daemon uuid>",
+  "job_id": "<mesh job id>",
+  "method": "select | input | confirm",
+  "title": "<untrusted question text>",
+  "message": "<optional untrusted text>",
+  "options": ["<exact advertised choice>"],
+  "placeholder": "<optional input hint>",
+  "defaultValue": "<optional input default>",
+  "created_at": "<ISO 8601>",
+  "expires_at": "<ISO 8601>",
+  "authority": "owner | delegate",
+  "answerable": true
+}
+```
+
+`authority` is server-computed for the authenticated caller: `owner` for the
+paired control whose exact origin created the job, `delegate` for a paired
+control observing only through an applicable owner grant. It is never inferred
+from a title, method or caller-supplied label. `title`, `message`, `placeholder` and `defaultValue` are **untrusted text** from
+the extension; the daemon never classifies a dialog by title, model inference
+or the `confirm` method. Only daemon facts (canonical real job `cwd`, the
+**server-injected actual node id** - never a caller-supplied label - method,
+handle, exact advertised select options) are trusted scope evidence. The free
+`project` label is not trusted scope evidence for a grant.
+
+`DecisionReceipt` is bounded and volatile:
+
+```json
+{
+  "handle": "<daemon uuid>",
+  "job_id": "<mesh job id>",
+  "outcome": "answered | cancelled | expired | aborted | stopped | exited | overflow | unsupported | write_uncertain",
+  "actor": { "kind": "control", "id": "<paired control id>" },
+  "authority": "owner | delegate | null",
+  "grant_id": "<grant id> | null",
+  "at": "<ISO 8601>",
+  "pi_acknowledged": false
+}
+```
+
+No response text is stored or logged. `pi_acknowledged` is always `false`: a
+successful write to Pi's stdin is not proof Pi consumed it. The handle is
+synchronously reserved before the single pipe write, so a racing or duplicate
+answer answers `-32112` and never writes twice; if the write itself fails the
+outcome is `write_uncertain` and the receipt is the reconciliation record -
+the write is never replayed. A handle that is unknown, expired, retired by
+stop/abort/exit or supplied with a different `job_id` answers `-32111`.
+
+Limits: at most 5 minutes wait (`expires_at`), shortened by a positive numeric
+Pi dialog timeout in milliseconds and never extended on reconnect. The deadline
+is checked when an answer is accepted, not only in the timer callback. Expiry,
+abort, stop or exit retires the handle and tries exactly one cancel on the
+original pipe while writable. Bounded outstanding count (64), per-request
+payload bytes (16 KiB), receipts (128) apply: an unsupported dialog (`editor`)
+or overflow is cancelled immediately rather than queued. Lists are bounded and
+oldest-first.
+
+**Standing policies and per-job overrides.** The owner configures delegation
+explicitly with `session.decisions.configure`; policy is keyed to the
+authenticated paired control owner id. Grants have this shape:
+
+```json
+{
+  "id": "<server-assigned id>",
+  "owner_id": "<authenticated paired control id>",
+  "delegate_id": "<exact paired control id>",
+  "projects": ["<exact canonical job cwd>"],
+  "nodes": ["<exact agent peer id>"],
+  "job_id": "<one live job instance>",
+  "handle": "<one exact pending daemon handle>",
+  "action_id": "<exact owner-attested action id for a handle-less grant>",
+  "decisions": ["select", "input", "confirm"],
+  "allowed_answers": {
+    "select": ["<exact answer>"],
+    "input": ["<exact answer>"],
+    "confirm": [true, false]
+  },
+  "allow_cancel": false,
+  "expires_at": "<ISO 8601 in the future>"
+}
+```
+
+A **standing** grant (no `handle`) must name at least one of `projects`, `nodes`
+or `job_id`, and must give `allowed_answers` for every method it permits, but an
+exact allowed value list is an answer constraint, not action evidence. Every
+handle-less grant (standing or override) must also carry `action_id` equal to
+the exact `action_id` the owner attested for that pending handle through the
+`classify` action below. `allowed_answers.confirm: [true]`, a title/method
+match, or a `confirm` method is **not** trusted action evidence: an identical
+unclassified prompt stays pending for the owner. `projects` entries are matched
+against the job's canonical real `cwd`; `nodes` entries are matched against the
+actual server-injected node id. A **handle** grant must name `job_id` and
+`handle` and covers only that exact pending request; an explicit owner handle
+grant is allowed without `action_id` or classification. `delegate_id` must be a
+different identity and is matched only against an authenticated paired control
+principal's exact id - never a shared swarm label, and there is no onward
+delegation. Authority, scope, expiry and revocation are rechecked immediately
+before reserving/writing an answer, and again when listing: if the owner or
+delegate credential is no longer paired, delegation and observation stop
+immediately. Observer listing and receipt listing honor the grant's owner,
+delegate, node, canonical project, job, handle and expiry scope on every item
+and receipt. Policy configuration is bounded: at most 32 standing grants per
+owner, 64 overrides, an 8 KiB grant payload and a 128-byte `action_id`;
+expired standing grants are pruned.
+
+**Owner per-handle classification (`session.decisions.configure` action
+`classify`).** `{ "action": "classify", "handle": "<pending handle>",
+"job_id": "<optional matching job>", "action_id": "<exact id>" }` records the
+owner's trusted structured evidence for that one live handle. It is restricted
+to the paired owner of a live, running, interactive control job's pending
+handle (a delegate or another principal answers `-32100`; an unknown, expired,
+retired or mismatched `job_id` handle answers `-32111`). Classification is
+immutable: a second `classify` for the same handle answers `-32602` regardless
+of value. The daemon never derives or guesses an `action_id` from the dialog
+method, title, message or options, and no caller can supply one on
+`session.decision.respond` (unexpected fields answer `-32602`). The response
+carries `classified: { handle, job_id, action_id }` alongside `standing` and
+`overrides`.
+
+An override is bound to one live `job_id` and replaces the matching standing
+rules for that job only: `{ "mode": "require_human" }` forces owner review,
+or `{ "mode": "grant", "grant": { ... } }` narrows or grants a scoped
+exception within the owner's authority. It cannot bypass the machine gate or
+restore a revoked credential. Reconnecting does not reset an override; a fresh
+job inherits only the standing policies. With no override, the owner's standing
+grants that match the job scope, method and answer are evaluated: exactly one
+applicable grant delegates; zero means the owner must answer; more than one
+applicable conflicting grant is ambiguous and also requires the owner.
+Overseer observes by default: a paired control delegate named by an applicable
+grant may list pending items it is allowed to observe (`answerable` states
+whether it may answer this one) but may answer only within that explicit grant;
+out-of-scope, lookalike, expired, revoked or unowned questions stay pending for
+the owner. The owner may always cancel or answer.
 
 ### Runs-plane reads (`run.list`, `run.findings`)
 
@@ -765,6 +930,9 @@ once a transport exists to carry it.
 | `-32107` | `PI_MESH_JOB_NOT_RUNNING` | The named job is tracked but not running |
 | `-32108` | `PI_MESH_UNKNOWN_RUN` | Unknown run id (no retained artifact claims it) |
 | `-32109` | `PI_MESH_RUN_CONTROL_UNAVAILABLE` | Run control unavailable: no inbox, closed inbox, an unrecognised **per-run** shape, a terminal steer, or an installed version outside the pin |
+| `-32110` | `PI_MESH_CONFIDENTIAL_REQUIRED` | Interactive decision skills require a confidential transport (TLS or loopback) |
+| `-32111` | `PI_MESH_DECISION_UNKNOWN` | Decision handle unknown, expired, retired, or bound to a different job |
+| `-32112` | `PI_MESH_DECISION_ALREADY_RESOLVED` | Decision handle already answered/cancelled (race or duplicate answer) |
 
 The two run-control refusals are deliberately different. `-32004` is the
 machine-level requirement refusal: no recognised run layout exists at all,

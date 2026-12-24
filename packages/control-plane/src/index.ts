@@ -8,6 +8,7 @@ export * from "./db.js";
 export * from "./controls.js";
 export * from "./pairing.js";
 export * from "./client.js";
+export * from "./decisions.js";
 export * from "./streams.js";
 export * from "./watch.js";
 export * from "./server.js";

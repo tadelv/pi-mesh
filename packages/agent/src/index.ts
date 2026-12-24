@@ -25,3 +25,4 @@ export * from "./spawn-env.js";
 export * from "./spawner.js";
 export * from "./intercom.js";
 export * from "./presence.js";
+export * from "./decisions.js";

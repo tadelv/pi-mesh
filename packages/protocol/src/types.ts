@@ -25,7 +25,10 @@ export type Skill =
   | "run.steer"
   | "intercom.list"
   | "intercom.send"
-  | "session.presence";
+  | "session.presence"
+  | "session.decisions"
+  | "session.decision.respond"
+  | "session.decisions.configure";
 
 export interface ControlTxtRecord {
   id: string;

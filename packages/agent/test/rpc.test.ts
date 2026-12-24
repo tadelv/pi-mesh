@@ -151,6 +151,43 @@ describe("Pi RPC client", () => {
     }
   });
 
+  it("reports an asynchronous failed dialog write instead of a false success", async () => {
+    // Mutating answerUi back to a synchronous `return true` after stdin.write
+    // makes this return true here: the pipe write's EPIPE arrives only on the
+    // callback, so the outcome must be awaited (bounded) to be accurate.
+    const rpc = makeClient("closedstdin");
+    try {
+      await expect(rpc.request({ type: "prompt" })).resolves.toMatchObject({
+        value: "ready",
+      });
+      await expect(rpc.answerUi("dialog-1", { cancelled: true })).resolves.toBe(
+        false,
+      );
+    } finally {
+      await rpc.close();
+    }
+  });
+
+  it("bounds the duplicate-answer memory across many dialogs", async () => {
+    const rpc = makeClient("drain");
+    try {
+      await expect(rpc.request({ type: "get_state" })).resolves.toMatchObject({
+        value: "drained",
+      });
+      for (let index = 0; index < 300; index += 1) {
+        expect(await rpc.answerUi(index, { cancelled: true })).toBe(true);
+      }
+      expect(await rpc.answerUi(299, { cancelled: true })).toBe(false);
+      const ids = (rpc as unknown as { answeredDialogIds: Set<string> })
+        .answeredDialogIds;
+      expect(ids.size).toBeLessThanOrEqual(256);
+      expect(ids.has("number:0")).toBe(false);
+      expect(ids.has("number:299")).toBe(true);
+    } finally {
+      await rpc.close();
+    }
+  });
+
   it("ignores a blank line instead of tearing down the session", async () => {
     // A descendant that inherits fd 1 can print a bare newline. Failing the
     // whole session and every pending request for that is disproportionate.

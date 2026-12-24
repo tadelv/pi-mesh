@@ -140,6 +140,19 @@ async function executionServer(
     calls.push(input);
     return { accepted: true };
   });
+  // ADR 0026 (M2): the decision skills are gated execution and need stubs here
+  // for the same reason as every other execution skill - the gate must answer
+  // -32102 before the handler runs.
+  for (const skill of [
+    "session.decisions",
+    "session.decision.respond",
+    "session.decisions.configure",
+  ] as const) {
+    skills.registerExecution(skill, async (input) => {
+      calls.push(input);
+      return { accepted: true };
+    });
+  }
   if (includeSpawn) {
     skills.registerExecution("process.spawn", async (input) => {
       calls.push(input);
@@ -456,7 +469,7 @@ describe("capability honesty and the gate", () => {
     ] as const) {
       expect(served).not.toContain(skill);
     }
-    expect(servedSkills(true, true)).toHaveLength(15);
+    expect(servedSkills(true, true)).toHaveLength(18);
     expect(servedSkills(true, true)).toContain("process.list");
   });
 

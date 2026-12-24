@@ -1070,7 +1070,13 @@ describe("M8-8 run control behind the folded grant", () => {
       steerIndex,
       "no-second-gate: run.steer must be registered via registerExecution",
     ).toBeGreaterThan(-1);
-    const endIndex = source.indexOf("return skills;", steerIndex);
+    // The run-control block ends where the intercom handlers begin; later
+    // handlers (M2 decisions) legitimately touch options.jobs and must not be
+    // attributed to run control.
+    const endIndex = source.indexOf(
+      'skills.register("intercom.list"',
+      steerIndex,
+    );
     const block = source.slice(
       stopIndex,
       endIndex === -1 ? undefined : endIndex,

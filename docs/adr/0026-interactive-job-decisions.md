@@ -1,0 +1,30 @@
+# Keep pending Pi questions with the running job
+
+**Accepted and implemented for M2: delegated answers using standing policies with optional per-job overrides.** The concrete grant mechanics, wire schemas, error codes and time limits are specified in [`docs/PROTOCOL.md`](../PROTOCOL.md#interactive-job-decisions-sessiondecisions-sessiondecisionrespond-sessiondecisionsconfigure). [M2](../../tasks/pi-pocket-roadmap.md) needs a phone to reconnect to a question without starting another Pi. The job's daemon owns the open RPC stream, so it should keep pending questions in bounded memory, not in Pocket, the transcript or a new database. This survives client disconnects, not daemon or process restarts.
+
+## Who can answer?
+
+Start with explicit interactive opt-in by the initiating paired client. Require the existing execution grant, authenticated control kind and exact origin ID for delivery and answers, including after reconnect. Recheck on each operation. Pocket can serve two devices behind that one client, but must enforce its own viewer access. Mesh adds no human accounts. Never forward a paired grant through a swarm handoff. Unattended jobs keep immediate cancellation. Swarm-started jobs need a separate explicit assignment decision before they can wait for a human.
+
+Pi RPC provides no trustworthy permission label: an extension can use `confirm` for both a harmless preference and authorization to act. Treat every dialog as potentially consequential. Show its source node, job and exact question as untrusted text. Overseer observes by default. It may answer directly only within an explicit delegation from the authorized owner. Escalate anything outside scope to the human. There is no positive default, title matching or chat-to-approval conversion. Answering a dialog cannot change daemon execution policy. The existing emergency stop and abort remain available.
+
+## Delegation from day one
+
+A standing policy applies across matching sessions without repeated setup. The owner can override it for one session without changing the policy or affecting other sessions. With no override, use the standing policy. Without applicable delegation, ask the owner.
+
+Proposed precedence: a session override replaces the matching rule for that session only. It can require human review, narrow the rule or explicitly grant a scoped exception within the owner's authority. It cannot bypass the machine gate or restore revoked authority. Bind overrides to the live job instance, not a reusable session name. Reconnecting does not reset them. If applicable rules conflict and precedence is ambiguous, ask the owner.
+
+Proposed grant fields: the owner names the applicable projects and nodes or a single job instance, one verifiable delegate, the permitted decision and answer constraints, and an expiry. A grant can cover permission decisions, not just preferences. Recheck the underlying authority, scope, expiry and revocation immediately before accepting a delegated answer. Do not treat a shared swarm label as delegate identity. No onward delegation.
+
+For an untyped Pi dialog, the owner can delegate the specific pending request by its daemon handle. A standing grant requires trusted structured evidence of the action and its scope: the owner attests the exact pending handle through `session.decisions.configure` action `classify` (`handle`, `action_id`, optional matching `job_id`), and a handle-less grant's `action_id` must match that attestation. A matching title, model inference or `confirm` method is insufficient. Pending views carry a server-computed `authority` of `owner` or `delegate`; a delegated client refuses to answer an owner or authority-less view, while the owner can always answer through the direct answer path. If evidence is missing, keep the question pending for the owner. Record whether the owner or delegate answered and which grant authorized it.
+
+## Lifetime and failure
+
+- Bind each request to the live job instance and Pi request ID behind a unique daemon handle. Return only that caller's pending items; never publish them on general session streams. Bound outstanding count, payload bytes and retention. Cancel unsupported dialogs and overflow rather than queueing indefinitely.
+- Proposed maximum wait: 5 minutes, shortened by Pi's timeout. Never extend on reconnect. Check the deadline when accepting an answer, not only in the timer callback. Expiry, abort, stop or exit retires the handle; cancel on the original pipe when still possible.
+- Match the response type: exact advertised choice, bounded text, explicit boolean, or cancel. Reserve the handle before writing once. Reject stale, duplicate and cross-job answers. Record outcome and authenticated client, not response text, in a bounded in-memory receipt. A write is not proof Pi consumed it. On lost acknowledgement reconcile the receipt; never replay an uncertain write.
+- Use existing authenticated A2A transport and gate. Specify skill schemas, error mapping and limits in `docs/PROTOCOL.md` before exposing routes. Do not send sensitive input over an unprotected LAN path; require a confidential channel for interactive delivery and replies.
+
+## Acceptance before enabling
+
+Prove real Pi choice, input, and a harmless action guarded by confirmation. Disconnect all clients and reconnect from a second device under the same owner. Race conflicting answers, remove the grant, expire the question, abort the job and simulate a lost reply. Verify exactly one continuation in the successful case and no unauthorized action in each negative control. Prove an in-scope delegated approval continues the job without a second human click. Run two sessions under the same standing policy. Override one to require human review and prove the other still delegates. Reconnect and verify the override survives; start a fresh job and verify it inherits only the standing policy. Repeat with a lookalike question outside scope, a revoked grant and a job outside the policy: all must require the owner. Race the owner against Overseer and verify a single response and correct attribution. Keep the existing unattended behavior as a control.

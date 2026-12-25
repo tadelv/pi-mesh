@@ -28,6 +28,12 @@ Restart Pocket during output and again with a pending decision. Verify transcrip
 
 Aggregate directly authorized nodes. Prioritize decisions, retain unread details and filter by machine/project. Distinguish stale, offline, waiting and working. Test LAN and explicit WireGuard addresses without multicast. A disconnected node must not block other conversations.
 
+### Project selection and creation (approved)
+
+Each node's operator configures allowed workspace roots locally. In Pocket, choose a node, browse within its roots, favourite a project or reopen a recent one. From the selected parent, create a new project directory and explicitly start Pi there. Creating a directory alone must not start a job. Verify the resulting working directory on the selected node.
+
+The daemon enforces current authorization and containment for browsing, creation and launch, including favourites and recent paths. Reject traversal, escaping symlinks, revoked roots and existing-name collisions without modifying existing files. Pocket cannot add roots or fall back to its own filesystem. These are workspace controls, not a sandbox for Pi tools.
+
 ## M4 — Daily-driver trial
 
 Plan on desktop, delegate to another node, disconnect, restart Pocket, answer a pending decision from a phone via WireGuard, steer the worker and continue the original conversation on desktop. Compare session identities, transcript and running processes before and after. Keep Paseo available until this passes without SSH or terminal intervention. Defer daemon restart recovery, simultaneous terminal writers and bundled distribution.

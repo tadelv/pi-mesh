@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { userInfo } from "node:os";
 import { isIP } from "node:net";
+import { withLedger } from "./lifecycle.mjs";
 import {
   AgentSkillError,
   AgentUnreachableError,
@@ -368,18 +369,34 @@ function addressable(job) {
   );
 }
 
+function lifecycleEnabled() {
+  return (
+    process.env.POCKET_MESH_NODES !== undefined &&
+    process.env.POCKET_MESH_LIFECYCLE_DIR !== undefined
+  );
+}
+
+function conversationNode(id) {
+  return nodeConfig(
+    workspaceNodes().find(
+      (n) => typeof id === "string" && id.startsWith(n.scope),
+    ),
+  );
+}
+
 async function liveConfig(id) {
+  if (lifecycleEnabled())
+    return withConversation(id, ({ config, live }) => {
+      if (!live) throw new ProviderError("pinned job is not running");
+      return config;
+    });
   if (process.env.POCKET_MESH_NODES === undefined) {
     const config = await readConfig();
     assertConversationId(id, config);
     verifyLiveJob(config, await listJobs(config));
     return config;
   }
-  const node = await nodeConfig(
-    workspaceNodes().find(
-      (n) => typeof id === "string" && id.startsWith(n.scope),
-    ),
-  );
+  const node = await conversationNode(id);
   const jobs = await listJobs(node);
   const job = jobs.find(
     (j) => addressable(j) && conversationId(node, j) === id,
@@ -404,8 +421,159 @@ function sessionInfo(config, job) {
   };
 }
 
-async function nodeSessions(node) {
+// Persist an allow-list, not a process.list row: project is arbitrary text.
+function validRecord(row) {
+  return (
+    addressable(row) &&
+    Object.keys(row).length === 4 &&
+    typeof row.archived === "boolean" &&
+    typeof row.cwd === "string" &&
+    absolutePath(row.cwd) === row.cwd &&
+    literalIdentifier(row.job_id, "job id") === row.job_id
+  );
+}
+
+// Only unambiguous live observations can create or replace a record. Retained
+// exited jobs and session.list never seed the ledger. A successful empty job
+// inventory (e.g. after a daemon restart) leaves the last observed id intact.
+async function observeJobs(jobs, records, save) {
+  const blocked = new Set();
+  const active = new Map();
+  const byJob = new Map();
+  for (const job of jobs) {
+    if (!isObject(job) || typeof job.job_id !== "string")
+      throw new ProviderError("invalid process.list job");
+    const duplicate = byJob.get(job.job_id);
+    if (duplicate) {
+      blocked.add(duplicate.session_id);
+      blocked.add(job.session_id);
+    }
+    byJob.set(job.job_id, job);
+    if (job.state === "exited" || job.session_id === null) continue;
+    if (
+      job.state !== "running" ||
+      !addressable(job) ||
+      active.has(job.session_id)
+    )
+      blocked.add(job.session_id);
+    active.set(job.session_id, job);
+  }
+  for (const record of records.values()) {
+    const exact = byJob.get(record.job_id);
+    if (
+      exact &&
+      (exact.session_id !== record.session_id || exact.cwd !== record.cwd)
+    ) {
+      blocked.add(record.session_id);
+      blocked.add(exact.session_id);
+    }
+  }
+  let changed = false;
+  for (const [session_id, job] of active) {
+    const previous = records.get(session_id);
+    if (previous && previous.cwd !== job.cwd) blocked.add(session_id);
+    if (blocked.has(session_id) || previous?.job_id === job.job_id) continue;
+    const record = {
+      session_id,
+      job_id: job.job_id,
+      cwd: job.cwd,
+      archived: previous?.archived ?? false,
+    };
+    if (!validRecord(record))
+      throw new ProviderError("invalid lifecycle job metadata");
+    records.set(session_id, record);
+    changed = true;
+  }
+  if (changed) await save();
+  return [...records.values()]
+    .filter((r) => !blocked.has(r.session_id))
+    .map((record) => ({ record, live: active.get(record.session_id) }));
+}
+
+async function withConversation(id, action) {
+  if (!lifecycleEnabled())
+    throw new ProviderError(
+      "lifecycle requires POCKET_MESH_NODES and POCKET_MESH_LIFECYCLE_DIR",
+    );
+  const node = await conversationNode(id);
+  return withLedger(node.scope, validRecord, async (records, save) => {
+    const jobs = await listJobs(node);
+    const rows = await observeJobs(jobs, records, save);
+    const row = rows.find(({ record }) => conversationId(node, record) === id);
+    if (!row)
+      throw new ProviderError(
+        "unknown, replaced or ambiguous mesh conversation id",
+      );
+    const config = {
+      ...node,
+      jobId: row.record.job_id,
+      sessionId: row.record.session_id,
+    };
+    return action({ config, ...row, records, save, jobs });
+  });
+}
+
+// session.read can pick the first of duplicate files. Check the header id and
+// cwd before exposing stopped history or offering a resume. Keep no names.
+async function savedSessions(config) {
+  const result = await callAgent(
+    targetOf(config),
+    "session.list",
+    {},
+    { ...callOptions(config), timeoutMs: NODE_LIST_TIMEOUT_MS },
+  );
+  if (!Array.isArray(result?.sessions))
+    throw new ProviderError("malformed session.list");
+  const files = new Map();
+  for (const session of result.sessions) {
+    if (typeof session?.id !== "string" || typeof session.project !== "string")
+      throw new ProviderError("malformed session summary");
+    files.set(session.id, files.has(session.id) ? null : session.project);
+  }
+  return files;
+}
+
+// A header (or settings alone) also appears in session.list. Only read an
+// observed, stopped session after matching its saved identity and cwd.
+async function canResume(config, record, files) {
+  if (files.get(record.session_id) !== record.cwd) return false;
+  const entries = await durableEntries(
+    { ...config, sessionId: record.session_id },
+    NODE_LIST_TIMEOUT_MS,
+  );
+  return entries.some(
+    (entry) =>
+      entry?.type === "message" &&
+      ["user", "assistant"].includes(entry.data?.message?.role),
+  );
+}
+
+function lifecycleInfo(config, { record, live }, resumable = false) {
+  return {
+    ...sessionInfo(config, live ?? record),
+    archived: record.archived,
+    state: live ? "running" : "stopped",
+    resumable,
+  };
+}
+
+async function nodeSessions(node, includeStopped) {
   const config = await nodeConfig(node);
+  if (lifecycleEnabled())
+    return withLedger(config.scope, validRecord, async (records, save) => {
+      const rows = await observeJobs(await listJobs(config), records, save);
+      if (!includeStopped) return [];
+      const files = rows.some((row) => !row.live)
+        ? await savedSessions(config)
+        : undefined;
+      const sessions = [];
+      for (const row of rows) {
+        const resumable =
+          !row.live && (await canResume(config, row.record, files));
+        sessions.push(lifecycleInfo(config, row, resumable));
+      }
+      return sessions;
+    });
   const jobs = await listJobs(config);
   return jobs
     .filter(
@@ -418,9 +586,9 @@ async function nodeSessions(node) {
     .map((job) => sessionInfo(config, job));
 }
 
-// Bound each inventory independently. A conversation never queues behind it:
-// liveConfig always rechecks just its own node, never these display results.
-async function nodeInventory() {
+// Bound each inventory independently. A conversation only rechecks its own
+// node and never queues behind another node's probe.
+async function nodeInventory(includeStopped = false) {
   const nodes = workspaceNodes();
   const pending = nodes.entries();
   const results = [];
@@ -428,7 +596,7 @@ async function nodeInventory() {
     for (const [index, node] of pending) {
       const { peerId: id, name } = node;
       try {
-        const sessions = await nodeSessions(node);
+        const sessions = await nodeSessions(node, includeStopped);
         results[index] = { id, name, online: true, sessions };
       } catch {
         results[index] = { id, name, online: false, sessions: [] };
@@ -721,14 +889,14 @@ function liveMessageTimestamp(message) {
 
 // Pi reports the live UUID before creating a transcript. Only this precise
 // missing-file response is empty; -32101 also covers refused reads.
-async function durableEntries(config) {
+async function durableEntries(config, timeoutMs) {
   let result;
   try {
     result = await callAgent(
       targetOf(config),
       "session.read",
       { id: config.sessionId },
-      callOptions(config),
+      { ...callOptions(config), timeoutMs },
     );
   } catch (error) {
     if (
@@ -843,7 +1011,10 @@ async function writeOnce(config, skill, input, confirm) {
     );
   } catch (error) {
     if (error instanceof AgentSkillError) {
-      if (skill === "process.spawn" && error.code === -32104)
+      if (
+        (skill === "process.spawn" || skill === "session.resume") &&
+        error.code === -32104
+      )
         throw Object.assign(new ProviderError("Session limit reached"), {
           code: "SESSION_LIMIT",
         });
@@ -853,7 +1024,14 @@ async function writeOnce(config, skill, input, confirm) {
           error.code,
           `${skill} outcome unknown; do not retry`,
         );
-      if (skill === "session.set_model" || skill === "session.enqueue")
+      if (
+        [
+          "session.set_model",
+          "session.enqueue",
+          "session.resume",
+          "process.stop",
+        ].includes(skill)
+      )
         throw new AgentSkillError(
           error.code,
           `${skill} refused (${error.code})`,
@@ -867,6 +1045,22 @@ async function writeOnce(config, skill, input, confirm) {
   } catch {
     throw new ProviderError(`${skill} outcome unknown; do not retry`);
   }
+}
+
+async function confirmStart(config, result, cwd, records, save) {
+  if (!addressable(result)) throw new ProviderError("invalid job identity");
+  const jobs = await listJobs(config);
+  const job = verifyLiveJob(
+    { ...config, jobId: result.job_id, sessionId: result.session_id },
+    jobs,
+  );
+  if (job.cwd !== cwd)
+    throw new ProviderError("job does not match the selected directory");
+  if (!records) return sessionInfo(config, job);
+  const rows = await observeJobs(jobs, records, save);
+  const row = rows.find((row) => row.live === job);
+  if (!row) throw new ProviderError("ambiguous job");
+  return lifecycleInfo(config, row);
 }
 
 /** The Pocket-facing external-session provider (server-only). */
@@ -921,24 +1115,18 @@ const provider = {
   async startSession(node, path) {
     const config = await selectedNode(node);
     const input = { project: absolutePath(path), cwd: path, interactive: true };
-    return writeOnce(config, "process.spawn", input, async (result) => {
-      if (!addressable(result))
-        throw new ProviderError("invalid spawn identity");
-      const job = verifyLiveJob(
-        { ...config, jobId: result.job_id, sessionId: result.session_id },
-        await listJobs(config),
+    const start = (records, save) =>
+      writeOnce(config, "process.spawn", input, (result) =>
+        confirmStart(config, result, path, records, save),
       );
-      if (job.cwd !== path)
-        throw new ProviderError(
-          "spawned job does not match the selected directory",
-        );
-      return sessionInfo(config, job);
-    });
+    return lifecycleEnabled()
+      ? withLedger(config.scope, validRecord, start)
+      : start();
   },
 
   async list() {
     if (process.env.POCKET_MESH_NODES !== undefined) {
-      const results = await nodeInventory();
+      const results = await nodeInventory(true);
       if (!results.some((node) => node.online))
         throw new ProviderError("no mesh node available");
       return results.flatMap((node) => node.sessions);
@@ -947,11 +1135,93 @@ const provider = {
     return [sessionInfo(config, verifyLiveJob(config, await listJobs(config)))];
   },
 
-  async history(id) {
-    const config = await liveConfig(id);
-    return historyMessages(await durableEntries(config)).slice(
-      -HISTORY_MAX_MESSAGES,
+  async archive(id, archived) {
+    if (typeof archived !== "boolean")
+      throw new ProviderError("archived must be a boolean");
+    return withConversation(id, async ({ record, save }) => {
+      if (record.archived === archived) return;
+      record.archived = archived;
+      await save();
+    });
+  },
+
+  async stop(id) {
+    return withConversation(id, async ({ config, record, live, jobs }) => {
+      const exited = (listing) => {
+        const exact = listing.filter((j) => j?.job_id === config.jobId);
+        return (
+          exact.length === 1 &&
+          exact[0].state === "exited" &&
+          exact[0].session_id === config.sessionId &&
+          exact[0].cwd === record.cwd
+        );
+      };
+      if (!live) {
+        if (exited(jobs)) return;
+        throw new ProviderError("job exit not confirmed");
+      }
+      return writeOnce(
+        config,
+        "process.stop",
+        { job_id: config.jobId },
+        async (result) => {
+          if (
+            result?.job_id !== config.jobId ||
+            result.state !== "exited" ||
+            !exited(await listJobs(config))
+          )
+            throw new ProviderError("job exit not confirmed");
+          sendAnchors.delete(anchorKey(config));
+        },
+      );
+    });
+  },
+
+  async resume(id, options) {
+    if (options?.acknowledgeConcurrentWriters !== true)
+      throw new ProviderError(
+        "resume requires acknowledgeConcurrentWriters: true",
+      );
+    return withConversation(
+      id,
+      async ({ config, record, live, records, save, jobs }) => {
+        if (
+          live ||
+          !(await canResume(config, record, await savedSessions(config)))
+        )
+          throw new ProviderError("session is not resumable");
+        const input = {
+          session_id: config.sessionId,
+          acknowledge_concurrent_writers: true,
+          interactive: true,
+        };
+        return writeOnce(config, "session.resume", input, (result) => {
+          if (
+            result?.session_id !== config.sessionId ||
+            result.job_id === config.jobId ||
+            jobs.some((j) => j.job_id === result.job_id)
+          )
+            throw new ProviderError("invalid resume identity");
+          return confirmStart(config, result, record.cwd, records, save);
+        });
+      },
     );
+  },
+
+  async history(id) {
+    const entries = lifecycleEnabled()
+      ? await withConversation(id, async ({ config, record, live }) => {
+          if (live) return durableEntries(config);
+          const cwd = (await savedSessions(config)).get(config.sessionId);
+          if (cwd !== undefined && cwd !== record.cwd)
+            throw new ProviderError("ambiguous or mismatched saved session");
+          const entries = await durableEntries(config);
+          if (cwd === undefined && entries.length)
+            throw new ProviderError("unconfirmed saved session");
+          return entries;
+        })
+      : await durableEntries(await liveConfig(id));
+    return historyMessages(entries).slice(-HISTORY_MAX_MESSAGES);
   },
 
   async models(id) {

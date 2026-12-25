@@ -3,7 +3,18 @@
 // Run: node --test experiments/pocket/provider.test.mjs
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -31,6 +42,7 @@ const logger = {
 };
 const ENV_KEYS = [
   "POCKET_MESH_NODES",
+  "POCKET_MESH_LIFECYCLE_DIR",
   "POCKET_MESH_HOST",
   "POCKET_MESH_PORT",
   "POCKET_MESH_PEER_ID",
@@ -182,7 +194,7 @@ async function setup(options = {}) {
   const reports = [];
   let spawnCount = 0;
   const state = { failNextCommand: false, sessionId: SESSION_ID, models: [] };
-  const jobs = new JobManager({
+  const jobOptions = {
     maxJobs: options.maxJobs,
     spawnJob: (spec, report) => {
       spawnCount += 1;
@@ -253,10 +265,11 @@ async function setup(options = {}) {
     },
     unacknowledgedTtlMs: 10_000,
     logger,
-  });
+  };
+  let jobs = new JobManager(jobOptions);
   const presence = new SessionPresence();
   if (options.otherOwner) presence.register(SESSION_ID, "fixture");
-  const server = createAgentServer({
+  const serverOptions = {
     host: "127.0.0.1",
     port: 0,
     swarmKey: SWARM_KEY,
@@ -273,13 +286,13 @@ async function setup(options = {}) {
         pairedAt: new Date().toISOString(),
       },
     ],
-    jobs,
     workspaceRoot: cwd,
     presence,
     sessionsRoot,
     runsTmp: root,
     spawnPolicy: parseSpawnPolicy(options.closed ? "" : controlId, ""),
-  });
+  };
+  let server = createAgentServer({ ...serverOptions, jobs });
   const address = await server.start();
   const record = await jobs.startReady({
     peerId: options.otherOwner ? "other-owner" : controlId,
@@ -348,6 +361,15 @@ async function setup(options = {}) {
     report,
     state,
     spawnCount: () => spawnCount,
+    async restart() {
+      await server.stop();
+      await jobs.shutdown();
+      jobs = new JobManager(jobOptions);
+      server = createAgentServer({ ...serverOptions, jobs });
+      this.jobs = jobs;
+      this.server = server;
+      this.node.port = (await server.start()).port;
+    },
     setEnv,
     cleanup,
   };
@@ -1560,6 +1582,384 @@ const SECOND_NODE = {
   name: "Second node",
   interactive: true,
 };
+
+const ACK = { acknowledgeConcurrentWriters: true };
+const RUNNING = { archived: false, state: "running", resumable: false };
+
+async function lifecycle(...nodes) {
+  useNodes(...nodes.map((h) => h.node));
+  const dir = join(nodes[0].root, "pocket");
+  await mkdir(dir, { mode: 0o700 });
+  process.env.POCKET_MESH_LIFECYCLE_DIR = dir;
+  return dir;
+}
+
+test("lifecycle keeps existing opaque ids, isolates archives, and recovers only observed sessions after Pocket and agent restarts", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({ project: "PRIVATE_PROJECT_LABEL" }, async (a) => {
+    await withHarness(SECOND_NODE, async (b) => {
+      useNodes(a.node, b.node);
+      const [old, other] = await provider.list();
+      const dir = await lifecycle(a, b);
+      assert.deepEqual(
+        await provider.list(),
+        [
+          { ...old, ...RUNNING },
+          { ...other, ...RUNNING },
+        ],
+        "lifecycle must extend, not replace, current job ids",
+      );
+      await assert.rejects(provider.archive(old.id, "yes"), /boolean/);
+      assert.equal(await provider.archive(old.id, true), undefined);
+      assert.deepEqual(
+        (await provider.list()).map((r) => r.archived),
+        [true, false],
+      );
+      assert.equal(a.jobs.list()[0].state, "running");
+      assert.ok(
+        !calls.some(
+          (c) => c.skill === "process.stop" || c.skill === "session.abort",
+        ),
+      );
+      await provider.send(old.id, "PRIVATE_PROMPT");
+      await a.restart();
+      useNodes(a.node, b.node);
+      const { default: pocket } = await import("./provider.mjs?restart");
+      const rows = await pocket.list();
+      assert.equal(rows.length, 2, "session.list is not an import source");
+      const [stopped, live] = rows;
+      assert.deepEqual(live, { ...other, ...RUNNING });
+      assert.deepEqual(stopped, {
+        ...old,
+        title: `${a.node.name}: ${a.cwd}`,
+        archived: true,
+        state: "stopped",
+        resumable: true,
+      });
+      assert.equal((await pocket.history(old.id))[0].text, "hello history");
+      await pocket.archive(old.id, false);
+      assert.equal((await pocket.list())[0].archived, false);
+      await assert.rejects(pocket.send(old.id, "not running"));
+      await assert.rejects(pocket.resume(other.id, ACK));
+      const files = await readdir(dir);
+      assert.ok(files.length > 0);
+      for (const file of files) {
+        assert.equal((await stat(join(dir, file))).mode & 0o777, 0o600);
+        const metadata = await readFile(join(dir, file), "utf8");
+        for (const secret of [
+          "hello history",
+          "SECRET_THINKING",
+          "PRIVATE_PROMPT",
+          "PRIVATE_PROJECT_LABEL",
+          OTHER_SESSION_ID,
+          CONTROL_KEY.toString("base64"),
+          SECOND_NODE.key.toString("base64"),
+          a.credentialsPath,
+        ])
+          assert.ok(
+            !metadata.includes(secret),
+            "metadata only, never prompts, labels, credentials or unrelated sessions",
+          );
+      }
+      await b.server.stop();
+      assert.deepEqual(
+        (await pocket.list()).map((r) => r.id),
+        [old.id],
+      );
+      await assert.rejects(pocket.resume(other.id, ACK));
+      await assert.rejects(pocket.stop(other.id));
+      assert.equal(calls.filter((c) => c.skill === "session.resume").length, 0);
+    });
+  });
+});
+
+test("lifecycle exact stop is idempotent; acknowledged interactive resume replaces the job, not the archive flag", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (h) => {
+    await lifecycle(h);
+    const [old] = await provider.list();
+    await provider.archive(old.id, true);
+    assert.equal(await provider.stop(old.id), undefined);
+    assert.equal(h.jobs.list()[0].state, "exited");
+    await provider.stop(old.id);
+    assert.deepEqual(
+      (await provider.list()).map((r) => [r.state, r.resumable]),
+      [["stopped", true]],
+    );
+    assert.equal((await provider.history(old.id))[1].text, "world");
+    for (const input of [
+      undefined,
+      {},
+      { acknowledgeConcurrentWriters: false },
+      { acknowledgeConcurrentWriters: 1 },
+    ])
+      await assert.rejects(provider.resume(old.id, input), /acknowledge/i);
+    const resumed = await provider.resume(old.id, ACK);
+    assert.notEqual(resumed.id, old.id);
+    assert.equal(resumed.cwd, old.cwd);
+    assert.equal(resumed.archived, true);
+    assert.equal(resumed.state, "running");
+    assert.equal(resumed.resumable, false);
+    assert.deepEqual(await provider.list(), [resumed]);
+    await Promise.all(
+      [
+        provider.stop(old.id),
+        provider.archive(old.id, false),
+        provider.resume(old.id, ACK),
+        provider.send(old.id, "stale"),
+        provider.abort(old.id),
+        provider.history(old.id),
+      ].map((request) => assert.rejects(request, /replaced/)),
+    );
+    assert.deepEqual(h.commands, []);
+    assert.deepEqual(
+      calls
+        .filter((c) =>
+          [
+            "process.stop",
+            "session.resume",
+            "session.abort",
+            "process.spawn",
+          ].includes(c.skill),
+        )
+        .map(({ skill, input }) => [skill, input]),
+      [
+        ["process.stop", { job_id: h.record.id }],
+        [
+          "session.resume",
+          {
+            session_id: SESSION_ID,
+            acknowledge_concurrent_writers: true,
+            interactive: true,
+          },
+        ],
+      ],
+    );
+    assert.ok(calls.every((c) => c.redirect === "error"));
+    await provider.send(resumed.id, "next");
+    assert.equal(
+      calls.at(-1).job,
+      h.jobs.list().find((j) => j.state === "running").id,
+    );
+    await h.restart();
+    useNodes(h.node);
+    assert.deepEqual(
+      (await provider.list()).map((r) => [r.id, r.archived, r.state]),
+      [[resumed.id, true, "stopped"]],
+    );
+  });
+});
+
+test("lifecycle persists an empty start before a first list but never resumes an unwritten transcript", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (h) => {
+    await lifecycle(h);
+    workspaceFixture(h);
+    const started = await provider.startSession(h.node.id, h.cwd);
+    assert.deepEqual(started, { ...started, ...RUNNING });
+    await h.restart();
+    useNodes(h.node);
+    const stopped = (await provider.list()).find((r) => r.id === started.id);
+    assert.equal(stopped.state, "stopped");
+    assert.equal(stopped.resumable, false);
+    assert.deepEqual(await provider.history(stopped.id), []);
+    await assert.rejects(
+      provider.resume(stopped.id, ACK),
+      /transcript|resumable/i,
+    );
+    // A header alone makes session.list but is not a saved first turn.
+    await writeSession(
+      h.sessionsRoot,
+      h.cwd,
+      h.state.sessionId,
+      JSON.stringify({
+        type: "session",
+        version: 3,
+        id: h.state.sessionId,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        cwd: h.cwd,
+      }) + "\n",
+    );
+    assert.equal(
+      (await provider.list()).find((r) => r.id === started.id).resumable,
+      false,
+      "a header without a saved first turn cannot be resumed",
+    );
+    await assert.rejects(
+      provider.resume(stopped.id, ACK),
+      /transcript|resumable/i,
+    );
+    assert.ok(!calls.some((c) => c.skill === "session.resume"));
+  });
+});
+
+test("lifecycle refuses ambiguous jobs, stale ids and duplicate saved files without mutating either job", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (h) => {
+    await lifecycle(h);
+    const [old] = await provider.list();
+    const other = await h.jobs.startReady({
+      peerId: CONTROL_ID,
+      originKind: "control",
+      project: h.project,
+      cwd: h.cwd,
+      name: "replacement",
+    });
+    h.jobs.acknowledge(other.id);
+    assert.deepEqual(await provider.list(), []);
+    await assert.rejects(provider.stop(old.id));
+    await assert.rejects(provider.resume(old.id, ACK));
+    await h.jobs.stop(h.record.id);
+    await assert.rejects(provider.stop(old.id));
+    const [current] = await provider.list();
+    assert.notEqual(current.id, old.id);
+    await h.jobs.stop(other.id);
+    await writeSession(
+      h.sessionsRoot,
+      h.cwd,
+      "duplicate",
+      richSessionEntries(h.cwd),
+    );
+    assert.equal((await provider.list())[0].resumable, false);
+    await assert.rejects(provider.history(current.id));
+    await assert.rejects(provider.resume(current.id, ACK));
+    assert.ok(
+      !calls.some((c) =>
+        ["process.stop", "session.resume", "session.abort"].includes(c.skill),
+      ),
+    );
+  });
+});
+
+test("lifecycle requires fresh confirmation even after a successful stop acknowledgement", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (h) => {
+    await lifecycle(h);
+    const [old] = await provider.list();
+    const list = h.jobs.list.bind(h.jobs);
+    h.jobs.list = () => list().map((job) => ({ ...job, state: "running" }));
+    calls.length = 0;
+    await assert.rejects(provider.stop(old.id), /unknown.*do not retry/);
+    assert.equal(list()[0].state, "exited");
+    assert.deepEqual(
+      calls.map((c) => c.skill),
+      ["process.list", "process.stop", "process.list"],
+    );
+  });
+});
+
+test("lifecycle serializes concurrent observations and archives in the same scope", async () => {
+  await withHarness({}, async (h) => {
+    await lifecycle(h);
+    const [first] = await provider.list();
+    workspaceFixture(h);
+    const second = await provider.startSession(h.node.id, h.cwd);
+    await Promise.all([
+      provider.archive(first.id, true),
+      provider.list(),
+      provider.archive(second.id, true),
+    ]);
+    assert.deepEqual(
+      (await provider.list()).map((r) => [r.id, r.archived]),
+      [
+        [first.id, true],
+        [second.id, true],
+      ],
+    );
+  });
+});
+
+test("lifecycle never retries a lost stop or resume acknowledgement", async (t) => {
+  for (const skill of ["process.stop", "session.resume"]) {
+    const calls = observeCalls(t, skill);
+    await withHarness({}, async (h) => {
+      await lifecycle(h);
+      const [old] = await provider.list();
+      if (skill === "session.resume") await h.jobs.stop(h.record.id);
+      await assert.rejects(
+        skill === "process.stop"
+          ? provider.stop(old.id)
+          : provider.resume(old.id, ACK),
+        /unknown.*do not retry/,
+      );
+      assert.equal(calls.filter((c) => c.skill === skill).length, 1);
+      const [actual] = await provider.list();
+      assert.equal(
+        actual.state,
+        skill === "process.stop" ? "stopped" : "running",
+      );
+      assert.equal(actual.id === old.id, skill === "process.stop");
+      assert.deepEqual(h.commands, []);
+    });
+    t.mock.restoreAll();
+  }
+});
+
+test("lifecycle resume preserves capacity and gate refusals, and checks fresh job cwd and session", async (t) => {
+  const calls = observeCalls(t);
+  for (const options of [
+    { maxJobs: 1 },
+    { closed: true },
+    { cwd: "/wrong" },
+    { sessionId: OTHER_SESSION_ID },
+  ]) {
+    await withHarness(options, async (h) => {
+      await lifecycle(h);
+      const [old] = await provider.list();
+      await h.jobs.stop(h.record.id);
+      if (options.maxJobs) {
+        workspaceFixture(h);
+        await provider.startSession(h.node.id, h.cwd);
+        h.state.sessionId = SESSION_ID;
+      }
+      const list = h.jobs.list.bind(h.jobs);
+      if (options.cwd || options.sessionId)
+        h.jobs.list = () =>
+          list().map((j) => (j.id === h.record.id ? j : { ...j, ...options }));
+      calls.length = 0;
+      await assert.rejects(
+        provider.resume(old.id, ACK),
+        options.closed
+          ? { code: -32102 }
+          : options.maxJobs
+            ? { code: "SESSION_LIMIT" }
+            : /unknown.*do not retry/,
+      );
+      assert.equal(calls.filter((c) => c.skill === "session.resume").length, 1);
+      assert.deepEqual(h.commands, []);
+    });
+  }
+});
+
+test("lifecycle requires an explicit existing private directory and will not overwrite a corrupt ledger", async () => {
+  await withHarness({}, async (h) => {
+    useNodes(h.node);
+    const [old] = await provider.list();
+    await assert.rejects(provider.stop(old.id), /LIFECYCLE_DIR/);
+    const dir = join(h.root, "ledger");
+    process.env.POCKET_MESH_LIFECYCLE_DIR = dir;
+    await assert.rejects(provider.list());
+    await mkdir(dir);
+    await chmod(dir, 0o755);
+    await assert.rejects(provider.list());
+    await chmod(dir, 0o700);
+    const link = join(h.root, "link");
+    await symlink(dir, link);
+    process.env.POCKET_MESH_LIFECYCLE_DIR = link;
+    await assert.rejects(provider.list());
+    process.env.POCKET_MESH_LIFECYCLE_DIR = dir;
+    await provider.list();
+    const [name] = await readdir(dir);
+    const path = join(dir, name);
+    await writeFile(path, "PRIVATE_INVALID");
+    await assert.rejects(
+      provider.stop(old.id),
+      (e) => !e.message.includes("PRIVATE_INVALID"),
+    );
+    assert.equal(await readFile(path, "utf8"), "PRIVATE_INVALID");
+    assert.equal(h.jobs.list()[0].state, "running");
+  });
+});
 
 test("multi-node opt-in rejects invalid pins rather than falling back to the legacy job", async (t) => {
   const calls = observeCalls(t);

@@ -23,6 +23,8 @@ Default export object:
 
 - `list()` -> `[{ id, title, cwd }]` — one pinned session in legacy mode;
   unambiguous running jobs across the configured nodes in multi-node mode.
+  The optional lifecycle ledger below extends these rows and retains stopped
+  conversations.
 - `models(id)` -> `{ current: Model | null, models: Model[] }`, where `Model`
   is `{ provider, id, name? }`. Reads `session.status` and `session.models`
   for the same live `job_id`, never the pre-spawn catalog. No model headers,
@@ -164,17 +166,68 @@ legacy pins entirely; an invalid configuration never falls back to them.
 **This broadens access** from one pinned job to all unambiguous running jobs
 visible to the corresponding control in `process.list`, including those visible
 through a presence lease. Pocket must restrict access to trusted viewers. All
-chat operations, including decisions, recheck the selected live job. Session
+live operations, including decisions, recheck the selected running job. Session
 ids are opaque, deterministic lookup keys scoped to agent, control, job and Pi
 session, not credentials. They survive a Pocket restart or reordering the
 nodes, changing a label or moving a forward, not replacing the job.
 
 `list()` and `workspaces()` each probe up to four nodes concurrently with a
 one-second network timeout per multi-node `process.list`. `list()` omits
-unavailable nodes and fails if none responds successfully. Neither method
-caches jobs. A conversation checks only its configured node, without waiting
-for inventory or falling back to another node or local Pi. After a disconnect,
-restore the forward and refresh. Never replay a write whose outcome is unknown.
+unavailable nodes and fails if none responds successfully. A conversation
+checks only its configured node, without waiting for other nodes or falling
+back to another node or local Pi. After a disconnect, restore the forward and
+refresh. Never replay a write whose outcome is unknown.
+
+### Lifecycle ledger (optional, multi-node only)
+
+Set `POCKET_MESH_LIFECYCLE_DIR` to the absolute path of an **existing private
+server directory** (owned by the Pocket service user, mode `0700`, not a
+symlink). Keep it across Pocket restarts and use only one Pocket server per
+directory. Leave it unset for the live-only provider. Keep `lifecycle.mjs`
+next to `provider.mjs`.
+
+The first signed observation of a unique running job, including an already
+running job or a confirmed empty start, records its job ID, Pi session UUID,
+cwd and archive bit. One private (`0600`) JSON file per agent/control scope
+is published by atomic rename. No transcript, title, prompt, decision, queue
+text or credential is stored. Paths are still sensitive. A damaged or
+insecure ledger is refused, not reset. No history is imported from
+`session.list`: it only checks for a unique saved UUID and matching cwd.
+Listing and resuming use `session.read` for matching stopped records to check
+for a saved message; a header alone is insufficient. These reads can make
+listing slower with many stopped conversations or large transcripts.
+
+- `list()` and confirmed starts return `{ id, title, cwd, archived, state,
+  resumable }`. `state` is `"running"` or `"stopped"`. Archive does not hide
+  a row from this API. A stopped row retains the last opaque job ID and uses
+  the node name and cwd as its title. A replacement gets a new ID, not a
+  second row. The archive flag follows the Pi session within that scope.
+- `archive(id, boolean)` changes Pocket metadata only. Pass `false` to
+  restore. It does not abort, stop or resume anything.
+- `stop(id)` calls `process.stop` for the exact running job, never
+  `session.abort`. Success requires an exited acknowledgement and fresh
+  matching `process.list` evidence; an already confirmed exit is a no-op.
+  A missing job alone cannot confirm a stop. A stale ID cannot stop a
+  replacement.
+- `history(id)` still uses signed `session.read` after stop or daemon restart.
+  A job stopped before its first transcript was written has empty history
+  and `resumable: false`. Duplicate or mismatched saved files are refused.
+- `resume(id, { acknowledgeConcurrentWriters: true })` returns the **new**
+  running session row. Use its ID for subsequent operations. The adapter sends
+  one gated `session.resume` with the saved `session_id`,
+  `acknowledge_concurrent_writers: true` and `interactive: true`, no prompt or
+  path. Use a daemon that supports interactive resume. A fresh listing must
+  confirm the new job, same session and same cwd. Capacity refusal is
+  `SESSION_LIMIT`; a lost or unconfirmed reply is not retried. Refresh the
+  list to reconcile.
+
+`stopped` means no visible active job in a successful signed inventory,
+**not** proof that every writer has exited. Offline nodes and ambiguous live
+jobs are omitted, not converted to stopped rows. `resumable` is a saved-file
+check, not an execution grant. Before **each** resume, warn the operator that
+another Pi writer can corrupt the file or lose history. Require explicit
+confirmation that all other writers are closed; otherwise do not resume
+([ADR 0019](../../docs/adr/0019-resume-session-writer-safety.md)).
 
 ### Loopback SSH forwards
 
@@ -254,3 +307,5 @@ probes, disconnect and recovery, misdirected forwards, job-bound
 model selection and readback, owner queue snapshots and enqueue dispositions,
 automatic follow-ups through settlement and durable refresh, retries, sanitized
 terminal errors, owner decisions, delegate filtering and ungated abort.
+Lifecycle tests also exercise metadata isolation, daemon and provider reload,
+empty starts, exact stop, resume identity, stale IDs and uncertain writes.

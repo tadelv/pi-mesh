@@ -562,7 +562,7 @@ function modelInfo(model) {
   return typeof name === "string" ? { provider, id, name } : { provider, id };
 }
 
-async function readModelSkill(config, skill) {
+async function readJobSkill(config, skill) {
   try {
     return await callAgent(
       targetOf(config),
@@ -578,13 +578,13 @@ async function readModelSkill(config, skill) {
 }
 
 async function currentModel(config) {
-  const status = await readModelSkill(config, "session.status");
+  const status = await readJobSkill(config, "session.status");
   if (!isObject(status)) throw new ProviderError("malformed session.status");
   return status.model == null ? null : modelInfo(status.model);
 }
 
 async function modelCatalog(config) {
-  const result = await readModelSkill(config, "session.models");
+  const result = await readJobSkill(config, "session.models");
   if (!Array.isArray(result?.models))
     throw new ProviderError("malformed model catalog");
   return result.models.map(modelInfo);
@@ -798,6 +798,18 @@ function directoryInfo(value) {
   return { name: value.name, path: absolutePath(value.path) };
 }
 
+function validateMessage(text) {
+  if (typeof text !== "string") {
+    throw new ProviderError("message text must be a string");
+  }
+  if (text.trim().length === 0) {
+    throw new ProviderError("message text must be non-blank");
+  }
+  if (Buffer.byteLength(text, "utf8") > MAX_STEER_TEXT_BYTES) {
+    throw new ProviderError("message text exceeds 4096 UTF-8 bytes");
+  }
+}
+
 // A lost response or unconfirmed post-write state must not cause another
 // mutation. Only a coded refusal of the write itself is a known rejection.
 async function writeOnce(config, skill, input, confirm) {
@@ -811,7 +823,13 @@ async function writeOnce(config, skill, input, confirm) {
     );
   } catch (error) {
     if (error instanceof AgentSkillError) {
-      if (skill === "session.set_model")
+      // Pi may already have accepted the prompt when its reply is invalid.
+      if (skill === "session.enqueue" && error.code === -32603)
+        throw new AgentSkillError(
+          error.code,
+          `${skill} outcome unknown; do not retry`,
+        );
+      if (skill === "session.set_model" || skill === "session.enqueue")
         throw new AgentSkillError(
           error.code,
           `${skill} refused (${error.code})`,
@@ -996,16 +1014,40 @@ const provider = {
     }
   },
 
+  async queue(id) {
+    const result = await readJobSkill(await liveConfig(id), "session.queue");
+    const strings = (list) =>
+      Array.isArray(list) && list.every((item) => typeof item === "string");
+    if (
+      typeof result?.busy !== "boolean" ||
+      !strings(result.steering) ||
+      !strings(result.followUp)
+    )
+      throw new ProviderError("session.queue returned a malformed result");
+    const { busy, steering, followUp } = result;
+    return { busy, steering, followUp };
+  },
+
+  async enqueue(id, mode, message) {
+    if (mode !== "steer" && mode !== "followUp")
+      throw new ProviderError("expected queue mode steer or followUp");
+    validateMessage(message);
+    const config = await liveConfig(id);
+    // Never call send or change its anchor, even if Pi raced to idle.
+    return writeOnce(
+      config,
+      "session.enqueue",
+      { job_id: config.jobId, mode, message },
+      (result) => {
+        if (!["queued", "started", "handled"].includes(result?.disposition))
+          throw new ProviderError("invalid enqueue disposition");
+        return { disposition: result.disposition };
+      },
+    );
+  },
+
   async send(id, text) {
-    if (typeof text !== "string") {
-      throw new ProviderError("message text must be a string");
-    }
-    if (text.trim().length === 0) {
-      throw new ProviderError("message text must be non-blank");
-    }
-    if (Buffer.byteLength(text, "utf8") > MAX_STEER_TEXT_BYTES) {
-      throw new ProviderError("message text exceeds 4096 UTF-8 bytes");
-    }
+    validateMessage(text);
     const config = await liveConfig(id);
     // Record the durable tail BEFORE steering so the live ring replay cannot
     // smuggle an older turn past the boundary.
@@ -1048,7 +1090,7 @@ const provider = {
       signal,
     );
     const anchor = sendAnchors.get(anchorKey(config));
-    let anchorTimestamp;
+    let replyTo;
     let sawMessage = false;
     let sawText = false;
     let finalMessage;
@@ -1100,7 +1142,7 @@ const provider = {
           );
         }
         const type = value.type;
-        if (anchorTimestamp === undefined) {
+        if (replyTo === undefined) {
           // The job ring replays older turns before the current one. Only a
           // user message_start with the exact sent text AND a Pi timestamp
           // strictly after the pre-send durable tail opens the turn.
@@ -1123,7 +1165,7 @@ const provider = {
               }
               const text = textFromContent(message.content);
               if (afterBaseline && text === anchor.text) {
-                anchorTimestamp = timestamp;
+                replyTo = message;
                 continue;
               }
               if (afterBaseline) {
@@ -1143,7 +1185,13 @@ const provider = {
           // before the anchor are ignored, never emitted and never an end.
           continue;
         }
-        if (type === "message_update") {
+        if (type === "message_start" && value.message?.role === "user") {
+          // Pi can consume queued input within this same run. Match a sparse
+          // final reply to the latest observed user, not the original send.
+          replyTo = value.message;
+          finalMessage = undefined;
+          sawText = false;
+        } else if (type === "message_update") {
           const update = value.assistantMessageEvent;
           if (
             isObject(update) &&
@@ -1172,23 +1220,24 @@ const provider = {
             errorMessage: value.finalError,
           };
         } else if (type === "agent_end" || type === "agent_settled") {
-          // Pi can emit multiple agent_end events for one prompt. A retry
-          // is not a terminal failure, and a tool turn is not the final reply.
           if (Array.isArray(value.messages)) {
-            finalMessage =
-              value.messages.findLast((m) => m?.role === "assistant") ??
-              finalMessage;
+            const last = value.messages.findLast(
+              (m) => m?.role === "assistant" || m?.role === "user",
+            );
+            if (last?.role === "assistant") finalMessage = last;
           }
+          // Even a non-retrying low-level run can be followed by automatic
+          // work. Only agent_settled closes the session-level run.
+          if (type === "agent_end") continue;
           if (
             !sawText &&
             finalMessage?.stopReason !== "error" &&
             !textFromContent(finalMessage?.content)?.trim()
           ) {
-            finalMessage = await durableReply(
-              config,
-              anchor.text,
-              anchorTimestamp,
-            );
+            const text = textFromContent(replyTo.content);
+            const timestamp = liveMessageTimestamp(replyTo);
+            if (text !== undefined && timestamp !== undefined)
+              finalMessage = await durableReply(config, text, timestamp);
             if (signal?.aborted) return;
           }
           if (finalMessage?.stopReason === "error") {
@@ -1220,7 +1269,7 @@ const provider = {
           "session.stream ended without a live message frame",
         );
       }
-      if (anchorTimestamp === undefined) {
+      if (replyTo === undefined) {
         throw new ProviderError(
           "live session stream ended without the sent user message anchor (missing or unmatched)",
         );

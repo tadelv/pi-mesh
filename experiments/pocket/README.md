@@ -49,6 +49,20 @@ Default export object:
   (`session.read`) as an in-memory per-session send anchor, then calls
   `session.steer` exactly once for the pinned `job_id`; no retry, no fallback,
   no spawn. A failed steer clears the anchor.
+- `queue(id)` -> `{ busy: boolean, steering: string[], followUp: string[] }` —
+  reads `session.queue` for the pinned live job. This is a point-in-time
+  snapshot of Pi's streaming flag and pending text, not transcript history.
+  Re-read after enqueue and on reconnect. An unavailable or inconsistent
+  snapshot is an error, not an empty queue.
+- `enqueue(id, mode, message)` -> `{ disposition: "queued" | "started" | "handled" }`
+  sends one `session.enqueue` for that job. Use `"steer"` to redirect ongoing
+  work or `"followUp"` for input after it. Text must be nonblank and at most
+  4096 UTF-8 bytes. The daemon refuses an idle precheck (`-32113`), but Pi can
+  become idle and start a run before submission. `handled` means an extension
+  consumed the input; `queued` does not prove delivery. No disposition opens a
+  new stream or replaces the original `send` anchor. Check queue and history
+  for a racing start or unknown outcome; never retry automatically or fall
+  back to `send`. No queue cancellation or clearing is supported.
 - `decisions(id)` -> `{ decisions, receipts }` — reads `session.decisions` for
   the pinned job. Only pending, answerable **owner** items are shown. Receipts
   show this paired owner's actions or daemon retirements, never a delegate's
@@ -71,9 +85,12 @@ Default export object:
 - `stream(id, signal)` -> async generator of `{ type: "delta", text }` and one
   terminal `{ type: "end" }` or `{ type: "error", message }`. Refresh history
   after **either** terminal event. Signed `session.stream` text deltas are live;
-  `agent_end` with `willRetry: true` is not terminal. A final failure uses the
-  same safe label as history. If no text streamed, the provider checks the
-  final assistant message, then the exact anchored turn in `session.read`;
+  only Pi's `agent_settled` ends automatic work. Even `agent_end` with
+  `willRetry: false` can precede another run. Deltas from queued turns share
+  the same live view; refresh `history(id)` for the separate user and assistant
+  messages. A final failure uses the same safe label as history. If the last
+  observed user received no streamed text, the provider checks the final
+  assistant message, then that exact user text and timestamp in `session.read`;
   a still-empty result reports an error instead of silently succeeding.
   Durable `source: "file"` stream replay and wrong-job/session events are refused.
   The job's live ring replays older turns, so no delta or `end` is emitted until
@@ -178,6 +195,12 @@ replace `POCKET_MESH_HOME` with an explicit absolute credentials-file path
   (`--allow-execution <controlId>` or `PI_MESH_ALLOW_SPAWN`), and expose
   `process.list`, `session.read`, `session.stream`, `session.steer` on its
   existing listener.
+- For queue inspection and steering during work, use a daemon supporting
+  `session.queue` and `session.enqueue` ([ADR 0028](../../docs/adr/0028-owner-session-queue.md)).
+  Both require the execution grant, loopback here and the exact paired control
+  that owns the job. A visible job is not necessarily owned by this control.
+  Use Pi with RPC queue updates, prompt dispositions and `agent_settled`
+  (Pi 1.3.0). Pending input is private; never log queue contents.
 - For questions, use `startSession` in multi-node mode or start the job
   outside Pocket with `process.spawn` and `interactive: true` using that
   same paired control. `session.decisions` and
@@ -202,5 +225,6 @@ Rebuild the agent after changing its skills. The tests use real loopback
 and `JobManager` with a fixture Pi job handle. They verify the exact browse,
 create and promptless start requests, fresh job confirmation, first send,
 closed gates and lost acknowledgements alongside multi-node chat, job-bound
-model selection and readback, retries, sanitized terminal errors, streams,
-owner decisions, delegate filtering and ungated abort.
+model selection and readback, owner queue snapshots and enqueue dispositions,
+automatic follow-ups through settlement and durable refresh, retries, sanitized
+terminal errors, owner decisions, delegate filtering and ungated abort.

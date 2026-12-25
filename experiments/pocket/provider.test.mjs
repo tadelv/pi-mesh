@@ -204,7 +204,17 @@ async function setup(options = {}) {
             throw new Error("fixture steer failure");
           }
           if (command.type === "get_state")
-            return { success: true, data: { model: state.model } };
+            return {
+              type: "response",
+              command: "get_state",
+              success: true,
+              data: {
+                model: state.model,
+                sessionId: state.sessionId,
+                isStreaming: state.busy ?? false,
+                pendingMessageCount: state.pending ?? 0,
+              },
+            };
           if (command.type === "get_session_stats")
             return { success: true, data: { cost: 1 } };
           if (command.type === "get_available_models")
@@ -221,8 +231,14 @@ async function setup(options = {}) {
           }
           if (command.type === "prompt" && state.promptError)
             return { success: false, error: state.promptError };
-          if (command.type === "prompt" || command.type === "abort")
-            return { success: true, accepted: true };
+          if (command.type === "prompt")
+            return {
+              type: "response",
+              command: "prompt",
+              success: true,
+              data: { disposition: state.disposition ?? "started" },
+            };
+          if (command.type === "abort") return { success: true };
           throw new Error("Unexpected Pi command");
         },
         answerDialog(id, response) {
@@ -451,6 +467,146 @@ function observeCalls(t, loseAck = false) {
   });
   return calls;
 }
+
+test("signed queue and enqueue use the selected job and preserve Pi's modes, text and dispositions", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (a) => {
+    await withHarness(SECOND_NODE, async (b) => {
+      useNodes(a.node, b.node);
+      const [, { id }] = await provider.list();
+      calls.length = 0;
+      const job = { job_id: b.record.id };
+      assert.deepEqual(await provider.queue(id), {
+        busy: false,
+        steering: [],
+        followUp: [],
+      });
+      const pending = { steering: ["same", "same"], followUp: [" later "] };
+      b.state.busy = true;
+      b.state.pending = 3;
+      b.report().event({ type: "queue_update", ...pending });
+      assert.deepEqual(await provider.queue(id), { busy: true, ...pending });
+      const expected = [
+        ["process.list", {}],
+        ["session.queue", job],
+        ["process.list", {}],
+        ["session.queue", job],
+      ];
+      const prompts = [];
+      for (const [mode, message, disposition] of [
+        ["steer", " change course ", "queued"],
+        ["followUp", "é".repeat(2048), "started"],
+        ["followUp", "/custom", "handled"],
+      ]) {
+        b.state.disposition = disposition;
+        assert.deepEqual(await provider.enqueue(id, mode, message), {
+          disposition,
+        });
+        expected.push(
+          ["process.list", {}],
+          ["session.enqueue", { ...job, mode, message }],
+        );
+        prompts.push({ type: "prompt", message, streamingBehavior: mode });
+      }
+      assert.deepEqual(
+        calls.map(({ skill, input }) => [skill, input]),
+        expected,
+      );
+      assert.ok(calls.every((c) => c.redirect === "error"));
+      assert.deepEqual(
+        b.commands.filter((c) => c.type === "prompt"),
+        prompts,
+      );
+      assert.deepEqual(a.commands, []);
+      assert.equal(b.spawnCount(), 1);
+    });
+  });
+});
+
+test("enqueue rejects invalid input before submission; a lost ACK never retries, falls back or replaces the send anchor", async (t) => {
+  const calls = observeCalls(t, "session.enqueue");
+  await withHarness({}, async (h) => {
+    await provider.send(SESSION_ID, "original");
+    h.state.busy = true;
+    h.state.disposition = "queued";
+    calls.length = 0;
+    for (const [mode, message] of [
+      ["follow_up", "not the wire mode"],
+      ["steer", "  "],
+      ["followUp", 3],
+      ["steer", "é".repeat(2049)],
+    ]) {
+      await assert.rejects(
+        provider.enqueue(SESSION_ID, mode, message),
+        /mode|message/i,
+      );
+    }
+    assert.deepEqual(calls, []);
+    await assert.rejects(
+      provider.enqueue(SESSION_ID, "followUp", "PRIVATE_TEXT"),
+      { message: "session.enqueue outcome unknown; do not retry" },
+    );
+    assert.deepEqual(
+      calls.map((c) => c.skill),
+      ["process.list", "session.enqueue"],
+    );
+    assert.deepEqual(
+      h.commands.filter((c) => c.type === "prompt").map((c) => c.message),
+      ["original", "PRIVATE_TEXT"],
+    );
+    assert.equal(h.spawnCount(), 1);
+    const { event } = h.report();
+    event(userStart("original", ANCHOR_TS));
+    event({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "ok" },
+    });
+    event({ type: "agent_settled", aborted: false });
+    assert.deepEqual(
+      await withDeadline(Array.fromAsync(provider.stream(SESSION_ID))),
+      [{ type: "delta", text: "ok" }, { type: "end" }],
+    );
+  });
+});
+
+test("enqueue distinguishes idle refusal from an unconfirmed Pi disposition and never resubmits", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (h) => {
+    await assert.rejects(provider.enqueue(SESSION_ID, "steer", "idle"), {
+      code: -32113,
+    });
+    assert.deepEqual(h.commands, [{ type: "get_state" }]);
+    h.state.busy = true;
+    h.state.disposition = "delivered";
+    await assert.rejects(
+      provider.enqueue(SESSION_ID, "followUp", "next"),
+      /outcome unknown.*do not retry/,
+    );
+    assert.deepEqual(
+      calls.map((c) => c.skill),
+      ["process.list", "session.enqueue", "process.list", "session.enqueue"],
+    );
+    assert.deepEqual(h.commands.slice(1), [
+      { type: "get_state" },
+      { type: "prompt", message: "next", streamingBehavior: "followUp" },
+    ]);
+  });
+});
+
+test("queue and enqueue propagate a closed gate without calling Pi or falling back to steer", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({ closed: true }, async (h) => {
+    await assert.rejects(provider.queue(SESSION_ID), { code: -32102 });
+    await assert.rejects(provider.enqueue(SESSION_ID, "steer", "private"), {
+      code: -32102,
+    });
+    assert.deepEqual(
+      calls.map((c) => c.skill),
+      ["process.list", "session.queue", "process.list", "session.enqueue"],
+    );
+    assert.deepEqual(h.commands, []);
+  });
+});
 
 const MODEL = { provider: "second", id: "exact/v1" };
 
@@ -877,6 +1033,96 @@ test("durable history keeps only final errors per prompt, never raw provider det
   });
 });
 
+test("signed stream covers automatic follow-ups until agent_settled; history restores distinct turns", async () => {
+  await withHarness({}, async (h) => {
+    await provider.send(SESSION_ID, "first");
+    const { event } = h.report();
+    const first = userStart("first", ANCHOR_TS);
+    const next = userStart("next", ANCHOR_TS + 1);
+    const reply = (content, timestamp) => ({
+      role: "assistant",
+      stopReason: "stop",
+      content,
+      timestamp,
+    });
+    const a = reply("one", ANCHOR_TS + 2);
+    const b = reply("two", ANCHOR_TS + 3);
+    event({ type: "agent_start" });
+    event(first);
+    h.state.busy = true;
+    h.state.disposition = "queued";
+    assert.deepEqual(await provider.enqueue(SESSION_ID, "followUp", "next"), {
+      disposition: "queued",
+    });
+    event({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: a.content },
+    });
+    const stream = provider.stream(SESSION_ID);
+    assert.deepEqual((await withDeadline(stream.next())).value, {
+      type: "delta",
+      text: "one",
+    });
+    event({ type: "message_end", message: a });
+    event({
+      type: "agent_end",
+      messages: [first.message, a],
+      willRetry: false,
+    });
+    event({ type: "queue_update", steering: [], followUp: ["next"] });
+    event({ type: "agent_start" });
+    event({ type: "queue_update", steering: [], followUp: [] });
+    event(next);
+    event({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: b.content },
+    });
+    event({ type: "message_end", message: b });
+    event({ type: "agent_end", messages: [next.message, b], willRetry: false });
+    await persistTurn(h, [first.message, a, next.message, b]);
+    event({ type: "agent_settled", aborted: false });
+    assert.deepEqual(await withDeadline(Array.fromAsync(stream)), [
+      { type: "delta", text: "two" },
+      { type: "end" },
+    ]);
+    assert.deepEqual((await provider.history(SESSION_ID)).slice(-4), [
+      { role: "user", text: "first", timestamp: ANCHOR_TS },
+      { role: "assistant", text: "one", timestamp: a.timestamp },
+      { role: "user", text: "next", timestamp: ANCHOR_TS + 1 },
+      { role: "assistant", text: "two", timestamp: b.timestamp },
+    ]);
+  });
+});
+
+test("a sparse follow-up settlement checks its own durable reply, not the first streamed answer", async () => {
+  await withHarness({}, async (h) => {
+    await provider.send(SESSION_ID, "first");
+    const { event } = h.report();
+    const start = userStart("first", ANCHOR_TS);
+    const next = userStart("next", ANCHOR_TS + 1);
+    event(start);
+    event({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "ok" },
+    });
+    event(next);
+    await persistTurn(h, [
+      start.message,
+      { role: "assistant", content: "ok", timestamp: ANCHOR_TS + 2 },
+      next.message,
+      failure("429 SECRET", ANCHOR_TS + 3),
+    ]);
+    event({ type: "agent_settled", aborted: false });
+    assert.deepEqual(
+      await withDeadline(Array.fromAsync(provider.stream(SESSION_ID))),
+      [
+        { type: "delta", text: "ok" },
+        { type: "error", message: "Provider rate limit reached." },
+      ],
+    );
+  });
+});
+
 test("signed stream skips retrying agent_end and does not mark a later success as failed", async () => {
   await withHarness({}, async (h) => {
     await provider.send(SESSION_ID, "try");
@@ -1231,6 +1477,8 @@ test("wrong job, wrong session, wrong id and ambiguous session are refused witho
         () => provider.models(OTHER_SESSION_ID),
         () => provider.setModel(OTHER_SESSION_ID, MODEL),
         () => provider.send(OTHER_SESSION_ID, "x"),
+        () => provider.queue(OTHER_SESSION_ID),
+        () => provider.enqueue(OTHER_SESSION_ID, "steer", "x"),
         () => provider.stream(OTHER_SESSION_ID).next(),
         () => provider.decisions(OTHER_SESSION_ID),
         () => provider.answer(OTHER_SESSION_ID, "x", { kind: "cancel" }),
@@ -1277,6 +1525,8 @@ test("wrong job, wrong session, wrong id and ambiguous session are refused witho
       );
       for (const call of [
         () => provider.decisions(SESSION_ID),
+        () => provider.queue(SESSION_ID),
+        () => provider.enqueue(SESSION_ID, "followUp", "x"),
         () => provider.answer(SESSION_ID, "x", { kind: "cancel" }),
         () => provider.abort(SESSION_ID),
       ]) {
@@ -1399,7 +1649,8 @@ test("same Pi UUID on two signed nodes has stable distinct opaque ids and indepe
         type: "message_update",
         assistantMessageEvent: { type: "text_delta", delta: "B" },
       });
-      b.report().event({ type: "agent_end" });
+      b.report().event({ type: "agent_end", willRetry: false });
+      b.report().event({ type: "agent_settled", aborted: false });
       const stream = provider.stream(second.id);
       assert.deepEqual(await withDeadline(stream.next()), {
         value: { type: "delta", text: "B" },
@@ -1452,6 +1703,11 @@ test("an ambiguous or replaced running job never inherits an opaque conversation
     const [replacement] = await provider.list();
     assert.notEqual(replacement.id, old.id);
     await assert.rejects(provider.history(old.id));
+    await assert.rejects(provider.queue(old.id), /pinned job is not running/);
+    await assert.rejects(
+      provider.enqueue(old.id, "steer", "x"),
+      /pinned job is not running/,
+    );
     await assert.rejects(provider.abort(old.id));
     assert.deepEqual(h.commands, []);
     await provider.abort(replacement.id);

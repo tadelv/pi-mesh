@@ -8,7 +8,7 @@ import {
   type Logger,
 } from "@pi-mesh/shared";
 import type { PiRpcCommand, PiRpcEvent, PiRpcResponse } from "./rpc.js";
-import type { PresencePrincipalKind } from "./presence.js";
+import type { PresencePrincipal, PresencePrincipalKind } from "./presence.js";
 import {
   DecisionStore,
   type DialogRequest,
@@ -34,6 +34,8 @@ const DEFAULT_UNACKNOWLEDGED_TTL_MS = 30_000;
 const DEFAULT_MAX_RETAINED_OUTPUT_LINES = 200;
 const MAX_LIVE_EVENTS = 256;
 const MAX_LIVE_BYTES = 64 * 1024;
+const MAX_QUEUE_MESSAGES = 64;
+const MAX_QUEUE_BYTES = 64 * 1024;
 /** Bytes, not just lines: one stderr chunk can be tens of KB. */
 const DEFAULT_MAX_RETAINED_OUTPUT_BYTES = 32_768;
 /**
@@ -57,6 +59,26 @@ const DEFAULT_PEER_START_WINDOW_MS = 60_000;
 const DEFAULT_STOP_TIMEOUT_MS = 5_000;
 
 type StopPromise = Promise<void>;
+type QueueMessages = { steering: string[]; followUp: string[] };
+
+// A bad replacement invalidates the previous snapshot, even at the same
+// count. Never retain unknown fields or silently truncate pending work.
+function queueMessages({
+  steering,
+  followUp,
+}: PiRpcEvent): QueueMessages | null {
+  if (
+    !Array.isArray(steering) ||
+    !Array.isArray(followUp) ||
+    steering.length + followUp.length > MAX_QUEUE_MESSAGES ||
+    !steering.every((text) => typeof text === "string") ||
+    !followUp.every((text) => typeof text === "string") ||
+    Buffer.byteLength(JSON.stringify({ steering, followUp })) > MAX_QUEUE_BYTES
+  ) {
+    return null;
+  }
+  return { steering: [...steering], followUp: [...followUp] };
+}
 
 /**
  * `starting` is deliberately absent: the record cannot be observed in that
@@ -306,6 +328,7 @@ export class JobManager {
   private readonly retainedOutput = new Map<string, string[]>();
   private readonly retainedOutputBytes = new Map<string, number>();
   private readonly liveEvents = new Map<string, LiveStreamEvent[]>();
+  private readonly queues = new Map<string, QueueMessages | null>();
   private readonly liveSubscribers = new Map<string, Set<LiveJobStream>>();
   private readonly peerStarts = new Map<string, number[]>();
   /** Bounded volatile pending decisions and delegation policies (ADR 0026). */
@@ -441,6 +464,17 @@ export class JobManager {
       event: (event) => {
         const record = current.record;
         if (record === undefined) return;
+        // ADR 0028: pending input never enters the public replay or tail.
+        if (event.type === "queue_update") {
+          if (
+            record.state === "running" &&
+            record.originKind === "control" &&
+            this.jobs.has(record.id)
+          ) {
+            this.queues.set(record.id, queueMessages(event));
+          }
+          return;
+        }
         this.publishLiveEvent(record.id, event);
       },
       dialog: (request) => {
@@ -554,6 +588,7 @@ export class JobManager {
     this.retainedOutput.delete(id);
     this.retainedOutputBytes.delete(id);
     this.liveEvents.delete(id);
+    this.queues.delete(id);
     this.closeLiveStreams(id);
     this.liveSubscribers.delete(id);
   }
@@ -652,6 +687,66 @@ export class JobManager {
     return handle.command(command);
   }
 
+  /** ADR 0028: Pi reports only a count in get_state, not the queue text. */
+  async queueSnapshot(
+    id: string,
+    principal: PresencePrincipal,
+  ): Promise<QueueMessages & { busy: boolean }> {
+    const job = this.jobs.get(id);
+    if (job === undefined) {
+      throw new PiMeshError(ErrorCode.UnknownJob, "Unknown job");
+    }
+    if (
+      principal.kind !== "control" ||
+      job.originKind !== "control" ||
+      job.peerId !== principal.id
+    ) {
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "Queue access requires the job's paired owner",
+      );
+    }
+    if (job.state !== "running") {
+      throw new PiMeshError(ErrorCode.JobNotRunning, "Job is not running");
+    }
+    const previous = this.queues.get(id);
+    const response = await this.send(id, { type: "get_state" });
+    if (job.state !== "running" || this.jobs.get(id) !== job) {
+      throw new PiMeshError(ErrorCode.JobNotRunning, "Job is not running");
+    }
+    const state = asObject(response.data);
+    const latest = this.queues.get(id);
+    // Only a fresh zero count can confirm empty before the first event.
+    const messages =
+      latest === undefined ? { steering: [], followUp: [] } : latest;
+    if (
+      response.type !== "response" ||
+      response.command !== "get_state" ||
+      response.success !== true ||
+      !job.sessionId ||
+      state?.sessionId !== job.sessionId ||
+      typeof state.isStreaming !== "boolean" ||
+      messages === null ||
+      state.pendingMessageCount !==
+        messages.steering.length + messages.followUp.length
+    ) {
+      // A stale snapshot must not become credible again just because its
+      // count recurs. Don't discard an event that raced the state read.
+      if (latest !== undefined && latest === previous) {
+        this.queues.set(id, null);
+      }
+      throw new PiMeshError(
+        -32603,
+        "Pi queue snapshot unavailable or inconsistent",
+      );
+    }
+    return {
+      busy: state.isStreaming,
+      steering: [...messages.steering],
+      followUp: [...messages.followUp],
+    };
+  }
+
   async stop(id: string): Promise<JobRecord> {
     const record = this.jobs.get(id);
     if (record === undefined) {
@@ -665,6 +760,7 @@ export class JobManager {
     }
 
     record.state = "stopping";
+    this.queues.delete(id);
     this.clearDeliveryTimer(id);
     this.closeLiveStreams(id);
     // Retire pending decisions and try one cancel while Pi's stdin is still
@@ -734,6 +830,7 @@ export class JobManager {
     status: { code: number | null; signal: string | null },
   ): void {
     record.state = "exited";
+    this.queues.delete(record.id);
     record.exit = { code: status.code, signal: status.signal, at: this.now() };
     this.clearDeliveryTimer(record.id);
     this.closeLiveStreams(record.id);

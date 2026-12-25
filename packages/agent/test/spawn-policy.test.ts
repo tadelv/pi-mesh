@@ -147,6 +147,8 @@ async function executionServer(
     "session.decisions",
     "session.decision.respond",
     "session.decisions.configure",
+    "session.queue",
+    "session.enqueue",
     "workspace.list",
     "workspace.create",
   ] as const) {
@@ -471,7 +473,7 @@ describe("capability honesty and the gate", () => {
     ] as const) {
       expect(served).not.toContain(skill);
     }
-    expect(servedSkills(true, true)).toHaveLength(18);
+    expect(servedSkills(true, true)).toHaveLength(20);
     expect(servedSkills(true, true)).toContain("process.list");
   });
 

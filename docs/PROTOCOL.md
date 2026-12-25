@@ -64,6 +64,8 @@ Each skill also declares its **exposure**:
 | `session.status` | peer (ungated; read, job manager required) | `{ job_id }` | `{ model?, thinkingLevel?, tokens?, cost?, contextUsage? }` from `get_state` + `get_session_stats` |
 | `process.list` | peer (ungated; job manager required) | `{}` | `{ jobs: [{ job_id, session_id (nullable), pid (nullable), project, cwd, state, started_at, exit? }] }`. Remote agent peers see only jobs whose `session_id` has an active `session.presence` lease; a paired control origin keeps visibility of jobs whose recorded `originKind` is `control` and stored `peerId` exactly equals its authenticated control id (ADR 0024). A matching label with peer origin kind is never promoted. `session.abort`/`process.stop` are not filtered |
 | `session.steer` | **gated on the spawn policy** | `{ job_id (mesh id, not PID), message (≤4096 UTF-8 bytes) }` | Pi RPC response; refused with `-32102` when closed; for a remote known job whose Pi session lease is inactive/unregistered/expired, refused with `-32100` unless the caller is the job's verified paired-control origin with the current grant (active leases retain collaboration) |
+| `session.queue` | **gated**, confidential, paired job owner only | `{ job_id }` | `{ busy: boolean, steering: string[], followUp: string[] }` |
+| `session.enqueue` | **gated**, confidential, paired job owner only | `{ job_id, mode: "steer" \| "followUp", message }` | `{ disposition: "queued" \| "started" \| "handled" }` |
 | `session.resume` | **gated on the spawn policy** | `{ session_id, acknowledge_concurrent_writers: true }` | `{ job_id, pid, session_id }`; refused with `-32102` when closed |
 | `session.abort` | peer (ungated) | `{ job_id (mesh id, not PID) }` | Pi RPC response |
 | `workspace.list` | **gated**, paired control, confidential transport, explicit workspace | `{}` or `{ path }` | `{ directories: [{ name, path }] }` (configured roots or immediate child directories) |
@@ -157,6 +159,41 @@ Steering is gated with spawning because injected prompts cause tool
 execution. Stopping is not gated: `session.abort` and `process.stop` are
 allowed to any member, since reducing activity cannot be the more dangerous
 operation.
+
+### Owner queue (`session.queue`, `session.enqueue`, ADR 0028)
+
+Both skills require a job manager (`-32004` without one), the usual execution
+policy (`-32102` when denied), a confidential connection (TLS or actual
+loopback, `-32110` otherwise), and the authenticated paired control that
+created the job (exact `originKind` and `peerId`, `-32100` otherwise). An
+active presence lease or a decision grant is insufficient. Neither skill
+requires interactive dialogs. An unknown job is `-32103`, a stopping or exited
+job `-32107`. Inputs are exact: a nonblank mesh `job_id` (at most 256 UTF-8
+bytes), and for enqueue only, a case-sensitive `mode` and nonblank `message`
+(at most 4096 UTF-8 bytes). Invalid or extra fields are `-32602`.
+
+`session.queue` reads Pi's `get_state` on each call. `busy` is
+`data.isStreaming`, the condition Pi checks to queue a prompt, not process
+liveness. Text comes from the latest complete `queue_update` on that job's
+own RPC pipe, preserving order and duplicates. Only this pair of arrays is
+retained in memory until replacement, stop or exit (64 messages total, 64 KiB
+UTF-8 JSON for the pair). The session id must match the one learned at startup
+and `data.pendingMessageCount` must equal the combined length. Before the
+first event only a confirmed zero means empty. Missing, malformed, oversized
+or inconsistent evidence fails closed (`-32603`), never a truncated list.
+No pending queue is published in inventory, transcript replay or live events.
+Ordinary messages that Pi consumes still have normal transcript visibility.
+
+`session.enqueue` makes the same fresh check and refuses `-32113` without a
+prompt if not busy. Otherwise it sends **one** Pi `prompt` with the original
+text and `streamingBehavior` equal to `mode`: `steer` interrupts at Pi's next
+steering opportunity, `followUp` waits for the current work to finish. Only
+Pi's actual `data.disposition` is returned: `queued` is not proof of delivery,
+`started` means a turn started instead (the busy check races settlement), and
+`handled` means Pi handled the input separately, e.g. through an extension.
+An invalid acknowledgement (`-32603`) or lost reply leaves the outcome
+unknown: do not automatically retry or fall back to `session.steer`. There is
+no cancellation skill: Pi's `clear_queue` would remove unrelated inputs too.
 
 ### Workspace selection and empty interactive start (ADR 0027)
 
@@ -770,7 +807,8 @@ replay: they carry neither a stable identifier nor a timestamp and cannot be
 resumed, so they could not participate in replay.
 
 `session.stream` uses a live source when its id belongs to a locally running
-job. Live frames are the raw Pi RPC event with `source: "live"`; they do not
+job. Pending `queue_update` events are excluded (ADR 0028). Live frames
+are the raw Pi RPC event with `source: "live"`; they do not
 carry `entryId` and make no resumption promise. A subscriber attaching during
 a turn receives a bounded replay of recent live events (at most 256 events or
 64 KiB, whichever is reached first), followed by the live tail. Events older
@@ -971,9 +1009,10 @@ once a transport exists to carry it.
 | `-32107` | `PI_MESH_JOB_NOT_RUNNING` | The named job is tracked but not running |
 | `-32108` | `PI_MESH_UNKNOWN_RUN` | Unknown run id (no retained artifact claims it) |
 | `-32109` | `PI_MESH_RUN_CONTROL_UNAVAILABLE` | Run control unavailable: no inbox, closed inbox, an unrecognised **per-run** shape, a terminal steer, or an installed version outside the pin |
-| `-32110` | `PI_MESH_CONFIDENTIAL_REQUIRED` | Interactive decisions, workspace selection/creation and empty interactive start require a confidential transport (TLS or loopback) |
+| `-32110` | `PI_MESH_CONFIDENTIAL_REQUIRED` | Owner queue operations, interactive decisions, workspace selection/creation and empty interactive start require a confidential transport (TLS or loopback) |
 | `-32111` | `PI_MESH_DECISION_UNKNOWN` | Decision handle unknown, expired, retired, or bound to a different job |
 | `-32112` | `PI_MESH_DECISION_ALREADY_RESOLVED` | Decision handle already answered/cancelled (race or duplicate answer) |
+| `-32113` | `PI_MESH_SESSION_NOT_BUSY` | `session.enqueue` found Pi was not streaming and sent no prompt |
 
 The two run-control refusals are deliberately different. `-32004` is the
 machine-level requirement refusal: no recognised run layout exists at all,

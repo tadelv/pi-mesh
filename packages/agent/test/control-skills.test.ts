@@ -571,7 +571,7 @@ describe("process and session control skills", () => {
     // mesh.handoff delegates to the local process.spawn, so it needs the manager
     // too - the indirection that made this wrong twice.
     expect(servedSkills(false, true)).toEqual([...ALWAYS_SERVED_SKILLS]);
-    expect(servedSkills(true, true)).toHaveLength(18);
+    expect(servedSkills(true, true)).toHaveLength(20);
     expect(servedSkills(true, true)).toContain("session.steer");
   });
 
@@ -607,6 +607,8 @@ describe("process and session control skills", () => {
     const inputs: Record<string, unknown> = {
       "process.spawn": { project: "p", prompt: "hi" },
       "session.steer": { job_id: "j", message: "hi" },
+      "session.queue": { job_id: "j" },
+      "session.enqueue": { job_id: "j", mode: "steer", message: "hi" },
       "session.set_model": { job_id: "j", provider: "p", model_id: "m" },
       "session.resume": { session_id: "123e4567-e89b-42d3-a456-426614174101" },
       "mesh.handoff": {

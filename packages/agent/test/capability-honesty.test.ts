@@ -29,6 +29,8 @@ const EXECUTION_SKILLS = [
   "workspace.list",
   "workspace.create",
   "session.steer",
+  "session.queue",
+  "session.enqueue",
   "session.set_model",
   "session.resume",
   "mesh.handoff",

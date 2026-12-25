@@ -140,8 +140,8 @@ export interface AgentServerOptions extends SkillRegistryOptions {
   spawnPolicy?: SpawnPolicy;
   jobs?: JobManager;
   /**
-   * Confidential transport for decisions and workspace operations (ADRs
-   * 0026/0027). Defaults to ADR 0014's rule (TLS-terminated here, or actual
+   * Confidential transport for decisions, workspace and queue operations (ADRs
+   * 0026–0028). Defaults to ADR 0014's rule (TLS-terminated here, or actual
    * loopback); injectable only so a test can produce a non-confidential caller.
    */
   confidential?: (request: IncomingMessage) => boolean;
@@ -191,6 +191,7 @@ function reasonFor(code: number): string | undefined {
   // even if its tests pass.
   if (code === -32108) return "PI_MESH_UNKNOWN_RUN";
   if (code === -32109) return "PI_MESH_RUN_CONTROL_UNAVAILABLE";
+  if (code === -32113) return "PI_MESH_SESSION_NOT_BUSY";
   if (code === PI_MESH_CONFIDENTIAL_REQUIRED) {
     return "PI_MESH_CONFIDENTIAL_REQUIRED";
   }
@@ -935,7 +936,7 @@ export class HttpAgentServer implements AgentServer {
         }
       }
       this.gateExecution(call.skill, principal.id);
-      // ADRs 0026/0027: TLS or actual loopback before any handler runs.
+      // ADRs 0026–0028: TLS or actual loopback before any handler runs.
       const emptyStart =
         call.skill === "process.spawn" &&
         typeof call.input === "object" &&
@@ -955,7 +956,9 @@ export class HttpAgentServer implements AgentServer {
       // Reject caller-supplied metadata before the trusted markers overwrite it.
       if (
         (call.skill === "workspace.list" ||
-          call.skill === "workspace.create") &&
+          call.skill === "workspace.create" ||
+          call.skill === "session.queue" ||
+          call.skill === "session.enqueue") &&
         Object.keys(objectParams(call.input)).some((key) => key.startsWith("_"))
       ) {
         throw new PiMeshError(-32602, `${call.skill} rejects reserved fields`);
@@ -1219,6 +1222,8 @@ export class HttpAgentServer implements AgentServer {
 }
 
 const CONFIDENTIAL_SKILLS: readonly string[] = [
+  "session.queue",
+  "session.enqueue",
   "workspace.list",
   "workspace.create",
   "session.decisions",

@@ -143,6 +143,8 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
   "workspace.list": { exposure: "gated", requires: "workspace" },
   "workspace.create": { exposure: "gated", requires: "workspace" },
   "session.steer": { exposure: "gated", requires: "jobs" },
+  "session.queue": { exposure: "gated", requires: "jobs" },
+  "session.enqueue": { exposure: "gated", requires: "jobs" },
   "session.resume": { exposure: "gated", requires: "jobs" },
   "session.set_model": { exposure: "gated", requires: "jobs" },
   "mesh.handoff": { exposure: "gated", requires: "jobs" },
@@ -1639,7 +1641,7 @@ export function createSkillRegistry(
     });
   });
 
-  // ADRs 0026/0027: gated at dispatch, with a confidential channel and a
+  // ADRs 0026–0028: gated at dispatch, with a confidential channel and a
   // paired principal. Only metadata injected by the server is implicit.
   const assertInputKeys = (
     input: SkillInput,
@@ -1657,6 +1659,78 @@ export function createSkillRegistry(
       }
     }
   };
+  // ADR 0028: neither collaboration leases nor decision delegates are owners.
+  for (const skill of ["session.queue", "session.enqueue"] as const) {
+    skills.registerExecution(skill, async (input) => {
+      assertSkillRequirement(skill, availability);
+      const jobs = options.jobs;
+      if (jobs === undefined) {
+        throw new PiMeshError(-32004, `${skill} requires a job manager`);
+      }
+      const principal = requireControlPrincipal(input, skill);
+      assertInputKeys(
+        input,
+        skill === "session.queue" ? ["job_id"] : ["job_id", "mode", "message"],
+        skill,
+      );
+      const jobId = requiredString(input, "job_id");
+      if (!jobId.trim() || Buffer.byteLength(jobId) > 256) {
+        throw new PiMeshError(
+          -32602,
+          `${skill} requires a non-blank job_id of at most 256 UTF-8 bytes`,
+        );
+      }
+      let prompt;
+      if (skill === "session.enqueue") {
+        const mode = input.mode;
+        if (mode !== "steer" && mode !== "followUp") {
+          throw new PiMeshError(
+            -32602,
+            "session.enqueue mode must be steer or followUp",
+          );
+        }
+        const message = requiredString(input, "message");
+        if (!message.trim() || Buffer.byteLength(message) > 4096) {
+          throw new PiMeshError(
+            -32602,
+            "session.enqueue requires a non-blank message of at most 4096 UTF-8 bytes",
+          );
+        }
+        prompt = { type: "prompt", message, streamingBehavior: mode };
+      }
+      const snapshot = await jobs.queueSnapshot(jobId, principal);
+      if (prompt === undefined) return snapshot;
+      if (!snapshot.busy) {
+        throw new PiMeshError(
+          -32113,
+          "session.enqueue refused: Pi is not busy",
+        );
+      }
+      // A turn can settle during preflight. Only Pi can say what happened;
+      // never retry an uncertain prompt or infer delivery from a queue event.
+      if (jobs.get(jobId)?.state !== "running") {
+        throw new PiMeshError(ErrorCode.JobNotRunning, "Job is not running");
+      }
+      const response = await jobs.send(jobId, prompt);
+      const disposition = (
+        response.data as { disposition?: unknown } | undefined
+      )?.disposition;
+      if (
+        response.type !== "response" ||
+        response.command !== "prompt" ||
+        response.success !== true ||
+        (disposition !== "queued" &&
+          disposition !== "started" &&
+          disposition !== "handled")
+      ) {
+        throw new PiMeshError(
+          -32603,
+          "Pi prompt outcome unknown; do not retry",
+        );
+      }
+      return { disposition };
+    });
+  }
   const decisionNodeId = (input: SkillInput): string => {
     if (typeof input._localPeerId === "string" && input._localPeerId !== "") {
       return input._localPeerId;

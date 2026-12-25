@@ -7,6 +7,8 @@ export type Skill =
   | "session.read"
   | "session.stream"
   | "session.steer"
+  | "session.queue"
+  | "session.enqueue"
   | "session.resume"
   | "session.models"
   | "session.set_model"

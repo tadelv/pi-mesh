@@ -52,6 +52,8 @@ const JOB_SKILLS = [
 const EXECUTION_SKILLS = [
   "process.spawn",
   "session.steer",
+  "session.queue",
+  "session.enqueue",
   "session.resume",
   "session.set_model",
   "mesh.handoff",
@@ -218,7 +220,10 @@ function inputFor(skill: string): Record<string, unknown> {
     case "session.abort":
     case "session.commands":
     case "session.status":
+    case "session.queue":
       return { job_id: "missing" };
+    case "session.enqueue":
+      return { job_id: "missing", mode: "steer", message: "hi" };
     // project is the operator's real home directory: it always resolves
     // inside the default workspace root on any machine, so the accident
     // guard passes deterministically and the stub JobManager decides.
@@ -270,6 +275,8 @@ const FULL_CODES: Record<string, number | "ok"> = {
   "session.commands": -32103,
   "session.status": -32103,
   "session.steer": -32103,
+  "session.queue": -32100,
+  "session.enqueue": -32100,
   "session.set_model": -32103,
   "process.spawn": -32105,
   "session.resume": -32602,

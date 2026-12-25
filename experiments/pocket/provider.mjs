@@ -596,7 +596,9 @@ const provider = {
               yield { type: "delta", text: update.delta };
             }
           }
-        } else if (type === "turn_end" || type === "agent_settled") {
+        } else if (type === "agent_end" || type === "agent_settled") {
+          // A single prompt can span several turns. A tool call ends one
+          // turn before Pi starts the next one to interpret the result.
           yield { type: "end" };
           return;
         }
@@ -613,7 +615,9 @@ const provider = {
           "live session stream ended without the sent user message anchor (missing or unmatched)",
         );
       }
-      throw new ProviderError("live session stream closed before turn_end");
+      throw new ProviderError(
+        "live session stream closed before the agent finished",
+      );
     } finally {
       await frames.return?.().catch(() => undefined);
     }

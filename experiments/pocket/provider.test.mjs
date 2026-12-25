@@ -438,7 +438,7 @@ async function withDeadline(promise, ms = 2_000) {
   }
 }
 
-test("stream filters live text_delta and ends once per turn, ignoring non-text events", async () => {
+test("stream survives intermediate tool turn_end and returns final text before settling", async () => {
   await withHarness({}, async (harness) => {
     const steerText = "steer from pocket";
     await provider.send(SESSION_ID, steerText);
@@ -457,6 +457,8 @@ test("stream filters live text_delta and ends once per turn, ignoring non-text e
       type: "message_update",
       assistantMessageEvent: { type: "toolcall_start", toolName: "bash" },
     });
+    report.event({ type: "turn_end", message: { stopReason: "toolUse" } });
+    report.event({ type: "turn_start" });
     report.event({
       type: "message_update",
       assistantMessageEvent: { type: "text_delta", delta: "live-1" },

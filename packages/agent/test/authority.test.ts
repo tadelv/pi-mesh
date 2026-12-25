@@ -30,20 +30,26 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
+  rename,
   rm,
+  stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createAgentServer,
   createPiSpawner,
   createSkillRegistry,
   JobManager,
   parseSpawnPolicy,
+  resolvePiBinary,
+  sessionDirectory,
   SessionPresence,
   signedHeaders,
 } from "../src/index.js";
@@ -178,6 +184,9 @@ process.stdin.on("end", () => process.exit(0));
 async function startHarness(options: {
   policyValue?: string;
   withJobs?: boolean;
+  confidential?: boolean;
+  implicitWorkspace?: boolean;
+  realPi?: string;
 }): Promise<Harness> {
   const parent = await realpath(
     await mkdtemp(join(tmpdir(), "pi-mesh-authority-")),
@@ -197,9 +206,9 @@ async function startHarness(options: {
     ? new JobManager({
         spawnJob: createPiSpawner({
           workspaceRoot: root,
-          piBinary: binary,
+          piBinary: options.realPi ?? binary,
           sessionsRoot,
-          readinessTimeoutMs: 2_000,
+          readinessTimeoutMs: options.realPi ? 15_000 : 2_000,
           logger,
         }),
         unacknowledgedTtlMs: 5_000,
@@ -215,7 +224,7 @@ async function startHarness(options: {
   const skillRegistry = createSkillRegistry({
     ...(jobs === undefined ? {} : { jobs }),
     presence,
-    workspaceRoot: root,
+    workspaceRoot: options.implicitWorkspace ? "" : root,
     runsTmp: root,
     sessionsRoot,
   });
@@ -227,6 +236,7 @@ async function startHarness(options: {
     sessionsRoot,
     runsTmp: root,
     skillRegistry,
+    ...(options.confidential === false ? { confidential: () => false } : {}),
     presence,
     ...(jobs === undefined ? {} : { jobs }),
     controlCredentials: [
@@ -370,6 +380,337 @@ function expectDenied(
   expect(response.error?.code, clause).toBe(-32102);
   expect(response.error?.data?.details?.[0]?.reason, clause).toBe(reason);
 }
+
+describe("M3 signed workspace selection", () => {
+  const emptyJob = (cwd: string) => ({
+    project: "empty",
+    cwd,
+    interactive: true,
+  });
+
+  it("promptless interactive start returns the live identity without a turn; first steer reaches that job once", async () => {
+    const h = await startHarness({ policyValue: CONTROL_ALLOW_ID });
+    const call = (skill: string, input: Record<string, unknown>) =>
+      post(h.port, controlAllow, sendMessage(skill, input));
+    try {
+      const spawned = await call("process.spawn", emptyJob(h.project));
+      expect(
+        spawned.error,
+        "paired promptless interactive spawn",
+      ).toBeUndefined();
+      const job = h.jobs!.list()[0]!;
+      expect(job).toMatchObject({
+        cwd: h.project,
+        state: "running",
+        interactive: true,
+        sessionId: SESSION_ID,
+        acknowledged: true,
+      });
+      expect(skillResult(spawned)).toEqual({
+        job_id: job.id,
+        pid: job.pid,
+        session_id: SESSION_ID,
+      });
+      expect(await acceptedPrompts(h.project), "no implicit prompt").toEqual(
+        [],
+      );
+      const first = await call("session.steer", {
+        job_id: job.id,
+        message: "first turn",
+      });
+      expect(first.error).toBeUndefined();
+      expect(await acceptedPrompts(h.project)).toEqual(["first turn"]);
+      expect(h.jobs!.list()).toHaveLength(1);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("promptless spawn requires the gate, paired origin, explicit workspace and confidential transport; blank is not omitted", async () => {
+    for (const [options, signer, extra, code] of [
+      [{ policyValue: CONTROL_ALLOW_ID }, controlDeny, {}, -32102],
+      [
+        { policyValue: "*" },
+        swarmCaller,
+        { _principalKind: "control" },
+        -32100,
+      ],
+      [{ policyValue: "*", confidential: false }, controlAllow, {}, -32110],
+      [{ policyValue: "*", implicitWorkspace: true }, controlAllow, {}, -32004],
+      [{ policyValue: "*" }, controlAllow, { interactive: false }, -32602],
+      [{ policyValue: "*" }, controlAllow, { prompt: " " }, -32602],
+      [{ policyValue: "*" }, controlAllow, { prompt: null }, -32602],
+    ] as const) {
+      const h = await startHarness(options);
+      try {
+        const response = await post(
+          h.port,
+          signer,
+          sendMessage("process.spawn", { ...emptyJob(h.project), ...extra }),
+        );
+        expect(response.error?.code, `promptless refusal ${code}`).toBe(code);
+        expect(h.jobs!.list()).toHaveLength(0);
+      } finally {
+        await h.stop();
+      }
+    }
+  });
+
+  let realPi: string | undefined;
+  try {
+    realPi = resolvePiBinary();
+  } catch {
+    // CI has no installed Pi. The signed fixture clauses above still run.
+  }
+  it.skipIf(!realPi)(
+    "real Pi: promptless job has a stable live session id but no transcript before the first turn",
+    async () => {
+      const h = await startHarness({
+        policyValue: CONTROL_ALLOW_ID,
+        realPi: realPi!,
+      });
+      vi.stubEnv("PI_CODING_AGENT_DIR", join(h.root, "isolated-agent"));
+      try {
+        const spawned = await post(
+          h.port,
+          controlAllow,
+          sendMessage("process.spawn", emptyJob(h.project)),
+        );
+        expect(spawned.error, "real Pi promptless spawn").toBeUndefined();
+        const { job_id, session_id } = skillResult(spawned) as {
+          job_id: string;
+          session_id: string;
+        };
+        expect(session_id).toMatch(/^[a-f0-9-]{36}$/);
+        const state = await h.jobs!.send(job_id, { type: "get_state" });
+        expect(state.data).toMatchObject({
+          sessionId: session_id,
+          isStreaming: false,
+        });
+        const { sessionFile } = state.data as { sessionFile: string };
+        expect(sessionFile).toContain(
+          sessionDirectory(h.project, h.sessionsRoot),
+        );
+        expect(sessionFile).toContain(session_id);
+        await expect(
+          stat(sessionFile),
+          "no durable entry before a turn",
+        ).rejects.toMatchObject({ code: "ENOENT" });
+        expect(
+          (await h.jobs!.send(job_id, { type: "get_messages" })).data,
+        ).toEqual({ messages: [] });
+      } finally {
+        vi.unstubAllEnvs();
+        await h.stop();
+      }
+    },
+    20_000,
+  );
+
+  it("lists only directories, creates exactly one, then launches explicitly in the returned cwd", async () => {
+    const h = await startHarness({ policyValue: CONTROL_ALLOW_ID });
+    const call = (skill: string, input: Record<string, unknown>) =>
+      post(h.port, controlAllow, sendMessage(skill, input));
+    try {
+      await writeFile(join(h.root, "file"), "preserve");
+      await symlink(h.project, join(h.root, "alias"));
+      expect(
+        skillResult(await call("workspace.list", {})),
+        "explicit roots",
+      ).toEqual({
+        directories: [{ name: "workspace", path: h.root }],
+      });
+      expect(
+        skillResult(await call("workspace.list", { path: h.root })),
+      ).toEqual({
+        directories: [{ name: "project", path: h.project }],
+      });
+      const name = "new project \ufffd";
+      const path = join(h.project, name);
+      const created = await call("workspace.create", {
+        parent: h.project,
+        name,
+      });
+      expect(skillResult(created)).toEqual({ directory: { name, path } });
+      expect(
+        skillResult(await call("workspace.list", { path: h.project })),
+        "valid UTF-8 names round-trip through create and list",
+      ).toEqual({ directories: [{ name, path }] });
+      expect(await readdir(path)).toEqual([]);
+      expect(h.jobs!.list(), "mkdir does not launch Pi").toHaveLength(0);
+      const launched = await call(
+        "process.spawn",
+        spawnInput("start here", path),
+      );
+      expect(launched.error).toBeUndefined();
+      expect(
+        await acceptedPrompts(path),
+        "fixture wrote in the chosen cwd",
+      ).toEqual(["start here"]);
+      expect(h.jobs!.list()).toHaveLength(1);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("rejects raw traversal even when normalization would stay in the workspace; peer spawn remains allowed", async () => {
+    const h = await startHarness({ policyValue: "*" });
+    try {
+      for (const cwd of ["project/../project", `${h.project}/../project`]) {
+        expectDenied(
+          await post(
+            h.port,
+            swarmCaller,
+            sendMessage("process.spawn", spawnInput("no", cwd)),
+          ),
+          `raw traversal ${cwd}`,
+        );
+      }
+      expect(h.jobs!.list()).toHaveLength(0);
+      const ok = await post(
+        h.port,
+        swarmCaller,
+        sendMessage("process.spawn", spawnInput("peer", h.project)),
+      );
+      expect(ok.error).toBeUndefined();
+      expect(await acceptedPrompts(h.project)).toEqual(["peer"]);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("checks the gate, paired origin, confidentiality and explicit root before either operation", async () => {
+    for (const [options, signer, code] of [
+      [{ policyValue: CONTROL_ALLOW_ID }, controlDeny, -32102],
+      [{ policyValue: "*" }, swarmCaller, -32100],
+      [{ policyValue: "*", confidential: false }, controlAllow, -32110],
+      [{ policyValue: "*", implicitWorkspace: true }, controlAllow, -32004],
+    ] as const) {
+      const h = await startHarness(options);
+      try {
+        for (const [skill, input] of [
+          ["workspace.list", {}],
+          ["workspace.create", { parent: h.project, name: "denied" }],
+        ] as const) {
+          const response = await post(
+            h.port,
+            signer,
+            sendMessage(skill, input),
+          );
+          expect(response.error?.code, `${skill} refusal ${code}`).toBe(code);
+        }
+        expect(await readdir(h.project)).toEqual([]);
+      } finally {
+        await h.stop();
+      }
+    }
+  });
+
+  it("refuses escapes, link components, malformed requests and all existing-name collisions", async () => {
+    const h = await startHarness({ policyValue: "*" });
+    const call = (skill: string, input: Record<string, unknown>) =>
+      post(h.port, controlAllow, sendMessage(skill, input));
+    try {
+      await symlink(h.sessionsRoot, join(h.root, "escape"));
+      await symlink(h.project, join(h.root, "internal"));
+      await writeFile(join(h.root, "file"), "preserve");
+      for (const path of [
+        h.sessionsRoot,
+        `${h.project}/..`,
+        join(h.root, "escape"),
+        join(h.root, "internal"),
+        join(h.root, "file"),
+      ]) {
+        expectDenied(await call("workspace.list", { path }), `list ${path}`);
+        expectDenied(
+          await call("workspace.create", { parent: path, name: "bad" }),
+          `create ${path}`,
+        );
+      }
+      for (const name of [
+        "",
+        " ",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "bad\0name",
+        "project",
+        "file",
+        "escape",
+      ]) {
+        expect(
+          (await call("workspace.create", { parent: h.root, name })).error
+            ?.code,
+          `name ${name}`,
+        ).toBe(-32602);
+      }
+      for (const input of [
+        { path: "project" },
+        { path: null },
+        { root: h.root },
+        { _principalKind: "control" },
+      ]) {
+        expect(
+          (await call("workspace.list", input)).error?.code,
+          `invalid workspace.list ${JSON.stringify(input)}`,
+        ).toBe(-32602);
+      }
+      expect(await readFile(join(h.root, "file"), "utf8")).toBe("preserve");
+      expect(await readdir(h.project)).toEqual([]);
+      expect(await readdir(h.sessionsRoot)).toEqual([]);
+      expectDenied(
+        await call("process.spawn", spawnInput("no", join(h.root, "escape"))),
+        "spawn escape",
+      );
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("refuses a replacement directory at the startup root even for a saved spawn path", async () => {
+    const h = await startHarness({ policyValue: "*" });
+    try {
+      await rename(h.root, `${h.root}-old`);
+      await mkdir(h.project, { recursive: true });
+      for (const [skill, input] of [
+        ["process.spawn", spawnInput("no", h.project)],
+        ["workspace.list", {}],
+        ["workspace.list", { path: h.project }],
+        ["workspace.create", { parent: h.project, name: "no" }],
+      ] as const) {
+        expectDenied(
+          await post(h.port, controlAllow, sendMessage(skill, input)),
+          `${skill} startup identity`,
+        );
+      }
+      expect(await readdir(h.project)).toEqual([]);
+      expect(h.jobs!.list()).toHaveLength(0);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("refuses directory overflow instead of presenting a partial listing as complete", async () => {
+    const h = await startHarness({ policyValue: "*" });
+    try {
+      await Promise.all(
+        Array.from({ length: 257 }, (_, i) =>
+          mkdir(join(h.project, String(i))),
+        ),
+      );
+      const response = await post(
+        h.port,
+        controlAllow,
+        sendMessage("workspace.list", { path: h.project }),
+      );
+      expect(response.error?.code).toBe(-32603);
+      expect(response.error?.message).toMatch(/limit/);
+    } finally {
+      await h.stop();
+    }
+  });
+});
 
 describe("M1.2 execution authority", () => {
   it("a listed paired control executes spawn, handoff and steer; an unlisted paired control and an unlisted swarm peer are refused by code with no job and no turn", async () => {

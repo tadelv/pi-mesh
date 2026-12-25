@@ -275,12 +275,11 @@ async function start(
     // The listener and advertisement must use the same identity and port. A
     // peer learns both from mDNS and signs requests addressed to that identity.
     const identity = io.identity ?? (await loadOrCreateIdentity());
-    let workspaceRoot: string | undefined;
     if (spawnPolicy.enabled) {
-      workspaceRoot = resolveWorkspaceRoot();
+      // Both the spawner and registry pin the original configuration. Passing
+      // the resolved fallback here would advertise home as an explicit root.
       jobs = new JobManager({
         spawnJob: createPiSpawner({
-          workspaceRoot,
           piBinary: resolvePiBinary(),
           ...(io.sessionsRoot === undefined
             ? {}
@@ -304,7 +303,7 @@ async function start(
           ? {}
           : { sessionsRoot: io.sessionsRoot }),
         ...(jobs === undefined ? {} : { jobs }),
-        ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+        ...(spawnPolicy.enabled ? {} : { workspaceRoot: "" }),
         spawnPolicy,
         ...(intercomAvailable ? { intercom: { available: true } } : {}),
       });
@@ -316,18 +315,7 @@ async function start(
           version: process.env.PI_MESH_VERSION ?? "0.0.0",
           agentVersion: process.env.PI_MESH_AGENT_VERSION ?? "0.0.0",
           port: listening.port,
-          capabilities: servedSkills(
-            jobs !== undefined,
-            spawnPolicy.enabled,
-            hasRecognisedRunLayout(defaultRunsTmp()),
-            // The same sessions root the server above serves: card, caps and
-            // dispatch agree by construction (ADR 0022), and a machine whose
-            // session layout is unrecognised advertises no mesh.watch.
-            hasRecognisedSessionLayout(
-              io.sessionsRoot ?? defaultSessionsRoot(),
-            ),
-            intercomAvailable,
-          ),
+          capabilities: server.agentCard().skills.map((skill) => skill.id),
         },
         {
           profile,
@@ -797,6 +785,8 @@ async function doctor(io: CliIO): Promise<number> {
         // machine would serve, and an intercom answer is a socket fact, not
         // a constructed resource. Bounded and never throws.
         await probeIntercomBroker(),
+        workspaceRoot !== undefined &&
+          Boolean(process.env.PI_MESH_WORKSPACE?.trim()),
       ),
       piBinary: piBinary ?? null,
       workspaceRoot: workspaceRoot ?? null,

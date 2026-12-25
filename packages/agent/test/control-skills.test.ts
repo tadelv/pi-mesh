@@ -599,7 +599,10 @@ describe("process and session control skills", () => {
     // and a laptop that runs Pi with subagents would otherwise recognise a
     // layout and serve the run skills instead of refusing them.
     const emptyTmp = await mkdtemp(join(tmpdir(), "pi-mesh-t12-runs-"));
-    const skills = createSkillRegistry({ runsTmp: emptyTmp });
+    const skills = createSkillRegistry({
+      runsTmp: emptyTmp,
+      workspaceRoot: "",
+    });
     const local = "11111111-1111-4111-8111-111111111111";
     const inputs: Record<string, unknown> = {
       "process.spawn": { project: "p", prompt: "hi" },
@@ -623,8 +626,12 @@ describe("process and session control skills", () => {
         answer: { kind: "cancel" },
       },
       "session.decisions.configure": { action: "list" },
+      "workspace.list": {},
+      "workspace.create": { parent: emptyTmp, name: "new" },
     };
     const reasons: Record<string, string> = {
+      "workspace.list": "requires an explicit workspace",
+      "workspace.create": "requires an explicit workspace",
       "intercom.send": "requires the local intercom broker",
       "run.stop": "requires a recognised run layout",
       "run.steer": "requires a recognised run layout",

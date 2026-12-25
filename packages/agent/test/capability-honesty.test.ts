@@ -26,6 +26,8 @@ const PI_BINARY = fileURLToPath(
 );
 const EXECUTION_SKILLS = [
   "process.spawn",
+  "workspace.list",
+  "workspace.create",
   "session.steer",
   "session.set_model",
   "session.resume",
@@ -133,7 +135,10 @@ async function unusedLoopbackPort(): Promise<number> {
   return address.port;
 }
 
-async function observe(gate: string | undefined): Promise<Observation> {
+async function observe(
+  gate: string | undefined,
+  explicitWorkspace = true,
+): Promise<Observation> {
   const port = await unusedLoopbackPort();
   const bonjour = new PublishedBonjour();
   const oldPort = process.env.PI_MESH_PORT;
@@ -152,7 +157,8 @@ async function observe(gate: string | undefined): Promise<Observation> {
     join(tmpdir(), "pi-mesh-caps-agent-"),
   );
   process.env.PI_MESH_PORT = String(port);
-  process.env.PI_MESH_WORKSPACE = process.cwd();
+  if (explicitWorkspace) process.env.PI_MESH_WORKSPACE = process.cwd();
+  else delete process.env.PI_MESH_WORKSPACE;
   process.env.PI_MESH_PI_BINARY = PI_BINARY;
   // Pin the runs scan root to an empty dir: the expected skill sets below
   // assume no recognised run layout, and the real temp dir may hold
@@ -272,7 +278,15 @@ describe("M2-8 capability honesty", () => {
     expect(disabled.capsSkills.length).toBeGreaterThan(0);
   });
 
-  it("clause 6: ENABLED advertises all nineteen served skills", () => {
+  it("does not advertise the implicit home as a workspace", async () => {
+    const implicit = await observe("*", false);
+    expect(implicit.cardSkills).toEqual(
+      GATE_OPEN_SKILLS.filter((skill) => !skill.startsWith("workspace.")),
+    );
+    expect(implicit.capsSkills).toEqual(implicit.cardSkills);
+  });
+
+  it("clause 6: ENABLED advertises all served skills", () => {
     expect(enabled.cardSkills).toEqual(GATE_OPEN_SKILLS);
     expect(enabled.capsSkills).toEqual(GATE_OPEN_SKILLS);
   });

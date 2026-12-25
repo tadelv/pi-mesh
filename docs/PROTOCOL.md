@@ -66,7 +66,9 @@ Each skill also declares its **exposure**:
 | `session.steer` | **gated on the spawn policy** | `{ job_id (mesh id, not PID), message (≤4096 UTF-8 bytes) }` | Pi RPC response; refused with `-32102` when closed; for a remote known job whose Pi session lease is inactive/unregistered/expired, refused with `-32100` unless the caller is the job's verified paired-control origin with the current grant (active leases retain collaboration) |
 | `session.resume` | **gated on the spawn policy** | `{ session_id, acknowledge_concurrent_writers: true }` | `{ job_id, pid, session_id }`; refused with `-32102` when closed |
 | `session.abort` | peer (ungated) | `{ job_id (mesh id, not PID) }` | Pi RPC response |
-| `process.spawn` | **gated on the spawn policy** | `{ project, cwd?, prompt, model?, interactive? }` | `{ job_id, pid, session_id }`; `interactive: true` is the explicit M2 opt-in for pending Pi dialogs, accepted only for a paired control origin (`-32100` for a swarm peer origin); omitted/false keeps immediate cancellation |
+| `workspace.list` | **gated**, paired control, confidential transport, explicit workspace | `{}` or `{ path }` | `{ directories: [{ name, path }] }` (configured roots or immediate child directories) |
+| `workspace.create` | **gated**, paired control, confidential transport, explicit workspace | `{ parent, name }` | `{ directory: { name, path } }`; creates one new directory, never starts Pi |
+| `process.spawn` | **gated on the spawn policy** | `{ project, cwd?, prompt?, model?, interactive? }` | `{ job_id, pid, session_id }`; `interactive: true` is the explicit M2 opt-in for pending Pi dialogs, accepted only for a paired control origin (`-32100` for a swarm peer origin); omitted/false keeps immediate cancellation. Only the confidential interactive workspace start below may omit `prompt` |
 | `process.stop` | peer (ungated) | `{ job_id (mesh id, not PID) }` | `{ job_id, state, pid }` |
 | `mesh.handoff` | **gated on the spawn policy** | `HandoffPayload` | `{ task_id, session_id, job_id }` on acceptance; `{ task: Task }` when rejected; refused with `-32102` when closed |
 | `run.list` | peer (ungated; read, recognised run layout required) | `{}` | `{ runs: [RunEntry], coverage, evaluated_at }` |
@@ -90,8 +92,8 @@ precedence `PI_MESH_ALLOW_SPAWN` fallback). Some details of the shapes above
 are load-bearing:
 
 - `session.resume` accepts a session UUID, never a path, and requires `acknowledge_concurrent_writers: true` (omitted/false: `-32602`) so direct mesh callers explicitly acknowledge the corruption risk before any spawn. The agent resolves exactly one saved file, validates it under its configured sessions root and validates the header cwd inside its workspace, then starts a managed RPC process with Pi's `--session <file>` option. It sends no prompt. A known running/starting job and concurrent resume request for that session are refused. The acknowledgement cannot detect a separately launched Pi TUI or prove it exited; see ADR 0019's required operator warning.
-- `process.spawn` takes a required, non-blank `prompt` that starts the first
-turn. It takes **no `argv`**. The server constructs the command line; a remote
+- `process.spawn` normally requires a non-blank `prompt` that starts the first
+turn. The sole exception is the empty interactive start below. It takes **no `argv`**. The server constructs the command line; a remote
 caller chooses a project, not a program. Peer-chosen argv could change the
 session directory or which extensions load. Model selection is the bounded
 exception: `process.spawn`'s optional `model: { provider, model_id }` and
@@ -155,6 +157,45 @@ Steering is gated with spawning because injected prompts cause tool
 execution. Stopping is not gated: `session.abort` and `process.stop` are
 allowed to any member, since reducing activity cannot be the more dangerous
 operation.
+
+### Workspace selection and empty interactive start (ADR 0027)
+
+`workspace.list` and `workspace.create` require the same execution grant as
+`process.spawn` (`-32102` when closed), a paired control principal (`-32100`
+for an allowed swarm peer), and a confidential connection (TLS or actual
+loopback, `-32110` otherwise). They are advertised only with the gate open and
+an explicit nonblank `PI_MESH_WORKSPACE`. The implicit home fallback for
+ordinary spawn is never exposed by these skills (`-32004` if unconfigured).
+
+- `workspace.list {}` lists the single configured root. With `{ path }`, it
+  lists immediate directories sorted by name, not files, symlinks or entries
+  whose names are not valid UTF-8. The limit is 256 directories and 4096
+  scanned entries. Exceeding either
+  returns `-32603`, never a partial list. Each registry permits four concurrent
+  filesystem helpers; a fifth request needing one returns `-32603`.
+- `workspace.create { parent, name }` makes one directory (mode `0700` subject
+  to umask). `name` is one nonblank UTF-8 component of at most 255 bytes,
+  not `.` or `..`, with no slash, backslash or control characters. Any existing
+  entry including a dangling link is a collision (`-32602`); no overwrite,
+  recursive creation, implicit Pi job or retry. Re-list after an uncertain reply.
+- Inputs and outputs use absolute canonical directory paths on the chosen
+  **agent**, not the client (maximum input path 4096 UTF-8 bytes). Malformed
+  input and extra fields are `-32602`. Traversal, symlink components, paths
+  outside the root, non-directories and a missing, redirected or replaced
+  startup root are refused (`-32102`). Configuration changes require restart.
+  A favourite, recent path or previous listing is not a grant. Launch checks
+  the root identity and containment again and rejects raw `..` before path
+  normalization, including for relative spawn cwd and handoff projects.
+- To start a job **without a first turn**, use `process.spawn` with
+  `interactive: true` and **omit** `prompt`, e.g.
+  `{ project: "demo", cwd: "/work/demo", interactive: true }`.
+  This exception requires the same gate,
+  paired control, confidentiality and explicit workspace as selection. Blank
+  or null prompts remain invalid (`-32602`). Ordinary prompted peer spawn
+  keeps its existing grants. The reply contains the live Pi `session_id`
+  learned from `get_state`; no prompt is sent. There may be no session file
+  or `session.list` row until a turn persists. Use the returned `job_id` for
+  the first `session.steer`, not a second spawn.
 
 ### Session presence (`session.presence`, local-only)
 
@@ -930,7 +971,7 @@ once a transport exists to carry it.
 | `-32107` | `PI_MESH_JOB_NOT_RUNNING` | The named job is tracked but not running |
 | `-32108` | `PI_MESH_UNKNOWN_RUN` | Unknown run id (no retained artifact claims it) |
 | `-32109` | `PI_MESH_RUN_CONTROL_UNAVAILABLE` | Run control unavailable: no inbox, closed inbox, an unrecognised **per-run** shape, a terminal steer, or an installed version outside the pin |
-| `-32110` | `PI_MESH_CONFIDENTIAL_REQUIRED` | Interactive decision skills require a confidential transport (TLS or loopback) |
+| `-32110` | `PI_MESH_CONFIDENTIAL_REQUIRED` | Interactive decisions, workspace selection/creation and empty interactive start require a confidential transport (TLS or loopback) |
 | `-32111` | `PI_MESH_DECISION_UNKNOWN` | Decision handle unknown, expired, retired, or bound to a different job |
 | `-32112` | `PI_MESH_DECISION_ALREADY_RESOLVED` | Decision handle already answered/cancelled (race or duplicate answer) |
 

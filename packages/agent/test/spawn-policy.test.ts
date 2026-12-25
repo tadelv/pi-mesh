@@ -147,6 +147,8 @@ async function executionServer(
     "session.decisions",
     "session.decision.respond",
     "session.decisions.configure",
+    "workspace.list",
+    "workspace.create",
   ] as const) {
     skills.registerExecution(skill, async (input) => {
       calls.push(input);

@@ -6,7 +6,7 @@ import {
   type PeerSummary,
   type Skill,
 } from "@pi-mesh/protocol";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { basename, isAbsolute, relative, sep } from "node:path";
 import { realpath, stat } from "node:fs/promises";
 import { ErrorCode, PiMeshError } from "@pi-mesh/shared";
 import { IntercomClient, type IntercomOptions } from "./intercom.js";
@@ -31,7 +31,7 @@ import { SessionStore, type SessionStoreOptions } from "./sessions.js";
 import { hasRecognisedSessionLayout } from "./sessions.js";
 import { JobStartTimeoutError, type JobManager } from "./jobs.js";
 import { ModelCatalog, hasExactModel } from "./model-catalog.js";
-import { assertInsideWorkspace, resolveWorkspaceRoot } from "./spawner.js";
+import { pinWorkspace } from "./workspace.js";
 import { defaultSessionsRoot, isPlainUuid } from "./sessions.js";
 import {
   jobVisibleToPrincipal,
@@ -102,12 +102,10 @@ export interface SkillRegistryOptions extends SessionStoreOptions {
 export type SkillExposure = "peer" | "gated";
 
 /**
- * What a skill needs on this machine to run: nothing, a managed
- * JobManager, a recognised pi-subagents run layout, or a recognised
- * session layout.
+ * The local requirement, independent of the caller's execution grant.
  */
 export type SkillRequirement =
-  "none" | "jobs" | "run-layout" | "sessions" | "intercom";
+  "none" | "jobs" | "run-layout" | "sessions" | "intercom" | "workspace";
 
 export interface SkillClassification {
   exposure: SkillExposure;
@@ -142,6 +140,8 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
   "session.commands": { exposure: "peer", requires: "jobs" },
   "session.status": { exposure: "peer", requires: "jobs" },
   "process.spawn": { exposure: "gated", requires: "jobs" },
+  "workspace.list": { exposure: "gated", requires: "workspace" },
+  "workspace.create": { exposure: "gated", requires: "workspace" },
   "session.steer": { exposure: "gated", requires: "jobs" },
   "session.resume": { exposure: "gated", requires: "jobs" },
   "session.set_model": { exposure: "gated", requires: "jobs" },
@@ -229,6 +229,7 @@ export interface SkillAvailability {
   runsAvailable: boolean;
   sessionsAvailable: boolean;
   intercomAvailable: boolean;
+  workspaceAvailable?: boolean;
 }
 
 /**
@@ -242,6 +243,9 @@ export function assertSkillRequirement(
   availability: SkillAvailability,
 ): void {
   const requires = SKILL_CLASSIFICATION[skill].requires;
+  if (requires === "workspace" && !availability.workspaceAvailable) {
+    throw new PiMeshError(-32004, `${skill} requires an explicit workspace`);
+  }
   if (requires === "jobs" && !availability.jobsAvailable) {
     throw new PiMeshError(-32004, `${skill} requires a job manager`);
   }
@@ -310,6 +314,8 @@ function peerSummaries(registry: PeerRegistry): PeerSummary[] {
 }
 
 export class SkillRegistry {
+  constructor(readonly workspaceAvailable = false) {}
+
   private readonly handlers = new Map<Skill, SkillHandler>();
   private readonly closers: (() => Promise<void> | void)[] = [];
   /**
@@ -448,12 +454,27 @@ function principalFromInput(input: SkillInput): PresencePrincipal | undefined {
   );
 }
 
+function requireControlPrincipal(
+  input: SkillInput,
+  skill: string,
+): PresencePrincipal {
+  const principal = principalFromInput(input);
+  if (principal?.kind !== "control") {
+    throw new PiMeshError(
+      ErrorCode.Unauthorized,
+      `${skill} is restricted to an authenticated paired control principal`,
+    );
+  }
+  return principal;
+}
+
 export function createSkillRegistry(
   options: SkillRegistryOptions = {},
 ): SkillRegistry {
   const sessions = new SessionStore(options);
   const registry = options.registry ?? new PeerRegistry();
-  const skills = new SkillRegistry();
+  const workspace = pinWorkspace(options.workspaceRoot);
+  const skills = new SkillRegistry(workspace.explicit);
   // Volatile session-presence leases (ADR 0024, M1.3 slice 2). Shared by the
   // local-only `session.presence` skill and by M1.3 slice 3 visibility
   // filtering (intercom/job views); the server passes the same instance so
@@ -478,6 +499,7 @@ export function createSkillRegistry(
   const runsTmp = options.runsTmp ?? defaultRunsTmp();
   const availability: SkillAvailability = {
     jobsAvailable: options.jobs !== undefined,
+    workspaceAvailable: workspace.explicit,
     runsAvailable: hasRecognisedRunLayout(runsTmp),
     sessionsAvailable: hasRecognisedSessionLayout(
       options.sessionsRoot ?? defaultSessionsRoot(),
@@ -531,7 +553,17 @@ export function createSkillRegistry(
       throw new PiMeshError(-32602, "process.spawn cwd must be a string");
     }
     const prompt = input.prompt;
-    if (typeof prompt !== "string" || prompt.trim().length === 0) {
+    if (prompt === undefined && input.interactive === true) {
+      // ADR 0027: no invented first turn. Like workspace selection this
+      // requires a confidential channel (checked at dispatch) and an explicit root.
+      requireControlPrincipal(input, "process.spawn");
+      if (!workspace.explicit) {
+        throw new PiMeshError(
+          -32004,
+          "promptless process.spawn requires an explicit workspace",
+        );
+      }
+    } else if (typeof prompt !== "string" || prompt.trim().length === 0) {
       throw new PiMeshError(
         -32602,
         "process.spawn requires a non-blank prompt",
@@ -544,28 +576,9 @@ export function createSkillRegistry(
     if (jobs === undefined) {
       throw new PiMeshError(-32004, "process.spawn requires a job manager");
     }
-    let root: string;
-    try {
-      root = resolveWorkspaceRoot(options.workspaceRoot);
-    } catch (error) {
-      throw new PiMeshError(
-        ErrorCode.SpawnDenied,
-        `process.spawn refused: workspace root is unusable (${error instanceof Error ? error.message : String(error)})`,
-      );
-    }
     let cwd: string;
     try {
-      // A relative cwd resolves against the workspace ROOT, never against the
-      // agent's incidental process.cwd(): `realpathSync("sub")` would resolve
-      // against whatever directory the daemon was started in, so a legitimate
-      // request would be refused - or worse, silently point somewhere
-      // unrelated. The root is an accident guard and project selector, not a
-      // sandbox; `..` is still caught by the realpath check inside.
-      const requested = input.cwd ?? root;
-      cwd = assertInsideWorkspace(
-        root,
-        isAbsolute(requested) ? requested : join(root, requested),
-      );
+      cwd = workspace.cwd(input.cwd);
     } catch (error) {
       throw new PiMeshError(
         ErrorCode.SpawnDenied,
@@ -666,6 +679,12 @@ export function createSkillRegistry(
         "process.spawn failed: Pi did not report a session id",
       );
     }
+    const result = {
+      job_id: record.id,
+      pid: record.pid,
+      session_id: record.sessionId,
+    };
+    if (prompt === undefined) return result;
     try {
       // Pi answers when the prompt is accepted, not when its turn finishes;
       // events continue streaming asynchronously so the peer can steer it.
@@ -691,11 +710,7 @@ export function createSkillRegistry(
         { cause: error },
       );
     }
-    return {
-      job_id: record.id,
-      pid: record.pid,
-      session_id: record.sessionId,
-    };
+    return result;
   });
 
   const resumingSessions = new Set<string>();
@@ -725,11 +740,9 @@ export function createSkillRegistry(
       );
     }
     const found = matches[0]!;
-    let root: string;
     let sessionFile: string;
     let cwd: string;
     try {
-      root = resolveWorkspaceRoot(options.workspaceRoot);
       const sessionsRoot = await realpath(
         options.sessionsRoot ?? defaultSessionsRoot(),
       );
@@ -747,7 +760,7 @@ export function createSkillRegistry(
       if (!isAbsolute(found.parsed.header?.cwd ?? "")) {
         throw new Error("session cwd is not an absolute path");
       }
-      cwd = assertInsideWorkspace(root, found.parsed.header!.cwd);
+      cwd = workspace.cwd(found.parsed.header!.cwd);
     } catch (error) {
       throw new PiMeshError(
         ErrorCode.SpawnDenied,
@@ -1626,12 +1639,9 @@ export function createSkillRegistry(
     });
   });
 
-  // ADR 0026 (M2): interactive job decisions. These handlers are behind the
-  // same one execution gate as every execution skill (the server also refuses
-  // non-confidential transports before dispatch); there is deliberately no
-  // second gate here beyond owner/delegate authorization, which is the
-  // decision-specific rule and lives with the volatile decision store.
-  const decisionKeys = (
+  // ADRs 0026/0027: gated at dispatch, with a confidential channel and a
+  // paired principal. Only metadata injected by the server is implicit.
+  const assertInputKeys = (
     input: SkillInput,
     allowed: readonly string[],
     skill: string,
@@ -1653,25 +1663,31 @@ export function createSkillRegistry(
     }
     return options.jobs?.decisions.currentNodeId() ?? "";
   };
-  const requireControlPrincipal = (
-    input: SkillInput,
-    skill: string,
-  ): PresencePrincipal => {
-    const principal = principalFromInput(input);
-    if (principal === undefined || principal.kind !== "control") {
-      throw new PiMeshError(
-        ErrorCode.Unauthorized,
-        `${skill} is restricted to an authenticated paired control principal`,
+  // ADR 0027: browsing is as privileged as creation. Neither needs a job
+  // manager, and neither grants a later spawn without fresh validation.
+  for (const skill of ["workspace.list", "workspace.create"] as const) {
+    skills.registerExecution(skill, async (input) => {
+      assertSkillRequirement(skill, availability);
+      requireControlPrincipal(input, skill);
+      if (skill === "workspace.list") {
+        assertInputKeys(input, ["path"], skill);
+        return workspace.directories(
+          "path" in input ? requiredString(input, "path") : undefined,
+        );
+      }
+      assertInputKeys(input, ["parent", "name"], skill);
+      return workspace.directories(
+        requiredString(input, "parent"),
+        requiredString(input, "name"),
       );
-    }
-    return principal;
-  };
+    });
+  }
   skills.registerExecution("session.decisions", async (input) => {
     assertSkillRequirement("session.decisions", availability);
     if (options.jobs === undefined) {
       throw new PiMeshError(-32004, "session.decisions requires a job manager");
     }
-    decisionKeys(input, ["job_id"], "session.decisions");
+    assertInputKeys(input, ["job_id"], "session.decisions");
     const principal = requireControlPrincipal(input, "session.decisions");
     const jobId = input.job_id;
     if (
@@ -1709,7 +1725,7 @@ export function createSkillRegistry(
         "session.decision.respond requires a job manager",
       );
     }
-    decisionKeys(
+    assertInputKeys(
       input,
       ["handle", "answer", "job_id"],
       "session.decision.respond",
@@ -1735,7 +1751,7 @@ export function createSkillRegistry(
         "session.decisions.configure requires a job manager",
       );
     }
-    decisionKeys(
+    assertInputKeys(
       input,
       [
         "action",
@@ -1818,6 +1834,7 @@ export function servedSkills(
   runsAvailable = false,
   sessionsAvailable = false,
   intercomAvailable = false,
+  workspaceAvailable = false,
 ): Skill[] {
   const serves = (skill: Skill): boolean => {
     const entry = SKILL_CLASSIFICATION[skill]!;
@@ -1830,6 +1847,7 @@ export function servedSkills(
     if (entry.requires === "run-layout" && !runsAvailable) return false;
     if (entry.requires === "sessions" && !sessionsAvailable) return false;
     if (entry.requires === "intercom" && !intercomAvailable) return false;
+    if (entry.requires === "workspace" && !workspaceAvailable) return false;
     return true;
   };
   return (Object.keys(SKILL_CLASSIFICATION) as Skill[]).filter(serves);

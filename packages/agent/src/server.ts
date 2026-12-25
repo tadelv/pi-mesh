@@ -140,8 +140,8 @@ export interface AgentServerOptions extends SkillRegistryOptions {
   spawnPolicy?: SpawnPolicy;
   jobs?: JobManager;
   /**
-   * M2 (ADR 0026): what counts as a confidential transport for interactive
-   * decisions. Defaults to ADR 0014's rule (TLS-terminated here, or actual
+   * Confidential transport for decisions and workspace operations (ADRs
+   * 0026/0027). Defaults to ADR 0014's rule (TLS-terminated here, or actual
    * loopback); injectable only so a test can produce a non-confidential caller.
    */
   confidential?: (request: IncomingMessage) => boolean;
@@ -539,6 +539,7 @@ export class HttpAgentServer implements AgentServer {
         this.runsAvailable,
         this.sessionsAvailable,
         this.intercomAvailable,
+        this.skills.workspaceAvailable,
       ).map(skillInfo),
       signatures: [],
       iconUrl: "",
@@ -934,16 +935,30 @@ export class HttpAgentServer implements AgentServer {
         }
       }
       this.gateExecution(call.skill, principal.id);
-      // ADR 0026: interactive decision skills require a confidential channel
-      // (TLS or actual loopback) before any handler runs.
+      // ADRs 0026/0027: TLS or actual loopback before any handler runs.
+      const emptyStart =
+        call.skill === "process.spawn" &&
+        typeof call.input === "object" &&
+        call.input !== null &&
+        "interactive" in call.input &&
+        call.input.interactive === true &&
+        !("prompt" in call.input);
       if (
-        DECISION_SKILLS.includes(call.skill) &&
+        (emptyStart || CONFIDENTIAL_SKILLS.includes(call.skill)) &&
         !this.confidential(incoming)
       ) {
         throw new PiMeshError(
           PI_MESH_CONFIDENTIAL_REQUIRED,
           `${call.skill} requires a confidential transport (TLS or loopback)`,
         );
+      }
+      // Reject caller-supplied metadata before the trusted markers overwrite it.
+      if (
+        (call.skill === "workspace.list" ||
+          call.skill === "workspace.create") &&
+        Object.keys(objectParams(call.input)).some((key) => key.startsWith("_"))
+      ) {
+        throw new PiMeshError(-32602, `${call.skill} rejects reserved fields`);
       }
       const inputWithPeer =
         typeof call.input === "object" &&
@@ -1203,7 +1218,9 @@ export class HttpAgentServer implements AgentServer {
   }
 }
 
-const DECISION_SKILLS: readonly string[] = [
+const CONFIDENTIAL_SKILLS: readonly string[] = [
+  "workspace.list",
+  "workspace.create",
   "session.decisions",
   "session.decision.respond",
   "session.decisions.configure",

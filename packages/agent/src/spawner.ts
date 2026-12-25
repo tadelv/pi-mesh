@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
-import { homedir } from "node:os";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { pinWorkspace } from "./workspace.js";
 import { type Logger } from "@pi-mesh/shared";
 import { PiRpcClient } from "./rpc.js";
 import { buildSpawnEnv } from "./spawn-env.js";
@@ -57,46 +57,7 @@ export function resolvePiBinary(
   );
 }
 
-export function resolveWorkspaceRoot(
-  explicit?: string,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const configured = explicit ?? env.PI_MESH_WORKSPACE ?? homedir();
-  if (configured.trim() === "") {
-    return resolveWorkspaceRoot(homedir(), env);
-  }
-  if (!isAbsolute(configured)) {
-    throw new Error(
-      `PI_MESH_WORKSPACE must be an absolute directory: ${configured}`,
-    );
-  }
-  try {
-    const root = realpathSync(configured);
-    if (!statSync(root).isDirectory()) throw new Error("not a directory");
-    return root;
-  } catch (error) {
-    throw new Error(
-      `PI_MESH_WORKSPACE is not a usable directory: ${configured}`,
-      {
-        cause: error,
-      },
-    );
-  }
-}
-
-export function assertInsideWorkspace(root: string, candidate: string): string {
-  const realRoot = realpathSync(root);
-  const realCandidate = realpathSync(candidate);
-  if (
-    realCandidate !== realRoot &&
-    !realCandidate.startsWith(`${realRoot}${sep}`)
-  ) {
-    throw new Error(
-      `cwd is outside the configured workspace: ${candidate} (workspace ${realRoot})`,
-    );
-  }
-  return realCandidate;
-}
+export { assertInsideWorkspace, resolveWorkspaceRoot } from "./workspace.js";
 
 export interface PiSpawnerOptions {
   workspaceRoot?: string;
@@ -107,8 +68,7 @@ export interface PiSpawnerOptions {
 }
 
 export function createPiSpawner(options: PiSpawnerOptions): JobSpawner {
-  const workspaceRoot = resolveWorkspaceRoot(options.workspaceRoot);
-  const root = assertInsideWorkspace(workspaceRoot, workspaceRoot);
+  const workspace = pinWorkspace(options.workspaceRoot);
   // Binary resolution is separate so a configured but missing binary fails as
   // a SpawnFailed job rather than preventing the manager from starting.
   let piBinary = options.piBinary;
@@ -124,7 +84,7 @@ export function createPiSpawner(options: PiSpawnerOptions): JobSpawner {
   }
 
   return (spec, report) => {
-    const cwd = assertInsideWorkspace(root, spec.cwd || root);
+    const cwd = workspace.cwd(spec.cwd || undefined);
     const environment = buildSpawnEnv(process.env);
     const rpc = new PiRpcClient({
       piBinary,

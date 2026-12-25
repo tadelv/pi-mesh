@@ -13,6 +13,8 @@ export type Skill =
   | "session.commands"
   | "session.status"
   | "session.abort"
+  | "workspace.list"
+  | "workspace.create"
   | "process.spawn"
   | "process.list"
   | "process.stop"

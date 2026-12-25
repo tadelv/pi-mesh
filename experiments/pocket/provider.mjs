@@ -12,6 +12,8 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { userInfo } from "node:os";
 import { isIP } from "node:net";
 import {
+  AgentSkillError,
+  AgentUnreachableError,
   callAgent,
   streamAgent,
 } from "../../packages/control-plane/dist/client.js";
@@ -31,7 +33,7 @@ const HISTORY_MAX_TEXT_CHARS = 4_000;
 const MAX_STEER_TEXT_BYTES = 4_096;
 const MAX_ID_CHARS = 256;
 
-const SESSION_ID_PATTERN =
+const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 class ProviderError extends Error {
@@ -194,7 +196,7 @@ async function readConfig(env = process.env) {
     required(env, "POCKET_MESH_SESSION_ID"),
     "POCKET_MESH_SESSION_ID",
   );
-  if (!SESSION_ID_PATTERN.test(sessionId)) {
+  if (!UUID_PATTERN.test(sessionId)) {
     throw new ProviderError("POCKET_MESH_SESSION_ID must be a plain UUID");
   }
   const authPath = isolatedAuthPath(env);
@@ -220,7 +222,8 @@ function targetOf(config) {
 }
 
 function callOptions(config) {
-  return { controlId: config.controlId };
+  // Never forward signed requests or sensitive answers off the pinned origin.
+  return { controlId: config.controlId, redirect: "error" };
 }
 
 function assertConversationId(id, config) {
@@ -287,6 +290,117 @@ async function verifyLiveJob(config) {
     );
   }
   return job;
+}
+
+async function liveConfig(id) {
+  const config = await readConfig();
+  assertConversationId(id, config);
+  await verifyLiveJob(config);
+  return config;
+}
+
+function isOwnerDecision(item, config) {
+  return (
+    isObject(item) &&
+    item.job_id === config.jobId &&
+    item.authority === "owner" &&
+    item.answerable === true &&
+    typeof item.handle === "string" &&
+    UUID_PATTERN.test(item.handle) &&
+    typeof item.title === "string" &&
+    Date.parse(item.expires_at) > Date.now() &&
+    ["select", "input", "confirm"].includes(item.method) &&
+    (item.method !== "select" ||
+      (Array.isArray(item.options) &&
+        item.options.every((option) => typeof option === "string")))
+  );
+}
+
+// A delegate can see another owner's receipts, and an owner can see a
+// delegate's. Neither belongs in Pocket. Project only receipt metadata.
+function visibleReceipt(raw, config) {
+  if (
+    !isObject(raw) ||
+    raw.job_id !== config.jobId ||
+    typeof raw.handle !== "string" ||
+    !UUID_PATTERN.test(raw.handle) ||
+    raw.grant_id !== null ||
+    raw.pi_acknowledged !== false ||
+    typeof raw.at !== "string" ||
+    !Number.isFinite(Date.parse(raw.at))
+  )
+    return;
+  const { handle, job_id, authority, outcome, actor, at } = raw;
+  const owner =
+    authority === "owner" &&
+    actor?.kind === "control" &&
+    actor.id === config.controlId &&
+    ["answered", "cancelled", "write_uncertain"].includes(outcome);
+  const retired =
+    authority === null &&
+    actor === null &&
+    [
+      "expired",
+      "aborted",
+      "stopped",
+      "exited",
+      "overflow",
+      "unsupported",
+      "write_uncertain",
+    ].includes(outcome);
+  if (!owner && !retired) return;
+  return {
+    handle,
+    job_id,
+    outcome,
+    actor: owner ? { kind: "control", id: config.controlId } : null,
+    authority,
+    grant_id: null,
+    at,
+    pi_acknowledged: false,
+  };
+}
+
+async function decisionSnapshot(config) {
+  const result = await callAgent(
+    targetOf(config),
+    "session.decisions",
+    { job_id: config.jobId },
+    callOptions(config),
+  );
+  if (!Array.isArray(result?.decisions) || !Array.isArray(result.receipts)) {
+    throw new ProviderError("session.decisions returned a malformed result");
+  }
+  return {
+    decisions: result.decisions.filter((item) => isOwnerDecision(item, config)),
+    receipts: result.receipts
+      .map((item) => visibleReceipt(item, config))
+      .filter(Boolean),
+  };
+}
+
+function typedAnswer(item, answer) {
+  if (isObject(answer) && Object.hasOwn(answer, "kind")) {
+    const { kind, value } = answer;
+    const keys = Object.keys(answer);
+    if (kind === "cancel" && keys.length === 1) return { kind };
+    if (
+      keys.length === 2 &&
+      keys.includes("value") &&
+      ((item.method === "select" &&
+        kind === "choice" &&
+        item.options.includes(value)) ||
+        (item.method === "input" &&
+          kind === "text" &&
+          typeof value === "string" &&
+          Buffer.byteLength(value, "utf8") <= 4096) ||
+        (item.method === "confirm" &&
+          kind === "confirm" &&
+          typeof value === "boolean"))
+    )
+      return { kind, value };
+  }
+  throw new ProviderError("invalid decision answer for this dialog");
 }
 
 function textFromContent(content) {
@@ -436,6 +550,64 @@ const provider = {
       if (parsed !== undefined) messages.push(parsed);
     }
     return messages.slice(-HISTORY_MAX_MESSAGES);
+  },
+
+  async decisions(id) {
+    return decisionSnapshot(await liveConfig(id));
+  },
+
+  async answer(id, handle, answer) {
+    const config = await liveConfig(id);
+    const { decisions } = await decisionSnapshot(config);
+    const matches = decisions.filter((item) => item.handle === handle);
+    if (matches.length !== 1) {
+      throw new ProviderError("expected exactly one pending owner decision");
+    }
+    const input = {
+      job_id: config.jobId,
+      handle,
+      answer: typedAnswer(matches[0], answer),
+    };
+    try {
+      const result = await callAgent(
+        targetOf(config),
+        "session.decision.respond",
+        input,
+        callOptions(config),
+      );
+      const receipt = visibleReceipt(result?.receipt, config);
+      if (receipt?.handle === handle && receipt.authority === "owner")
+        return { receipt };
+    } catch (error) {
+      if (error instanceof AgentSkillError) {
+        throw new AgentSkillError(
+          error.code,
+          `decision answer refused (${error.code})`,
+        );
+      }
+      if (!(error instanceof AgentUnreachableError)) throw error;
+    }
+    // Missing or invalid ACK: read once with the same credential and job,
+    // even if the job has since exited. Never repeat the write.
+    const snapshot = await decisionSnapshot(config).catch(() => undefined);
+    const receipts = snapshot?.receipts.filter(
+      (item) => item.handle === handle,
+    );
+    if (receipts?.length === 1) return { receipt: receipts[0] };
+    throw new ProviderError("decision outcome unknown; do not retry");
+  },
+
+  async abort(id) {
+    const config = await liveConfig(id);
+    const response = await callAgent(
+      targetOf(config),
+      "session.abort",
+      { job_id: config.jobId },
+      callOptions(config),
+    );
+    if (response?.success !== true) {
+      throw new ProviderError("session.abort was not acknowledged");
+    }
   },
 
   async send(id, text) {

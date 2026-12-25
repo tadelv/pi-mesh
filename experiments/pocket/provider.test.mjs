@@ -174,6 +174,7 @@ async function setup(options = {}) {
   );
 
   const commands = [];
+  const answers = [];
   const reports = [];
   let spawnCount = 0;
   const state = { failNextCommand: false };
@@ -202,6 +203,10 @@ async function setup(options = {}) {
           }
           return { success: true, accepted: true };
         },
+        answerDialog(id, response) {
+          answers.push({ id, response });
+          return !options.failWrite;
+        },
         close: async () => report.exited({ code: 0, signal: null }),
       };
     },
@@ -209,6 +214,7 @@ async function setup(options = {}) {
     logger,
   });
   const presence = new SessionPresence();
+  if (options.otherOwner) presence.register(SESSION_ID, "fixture");
   const skillRegistry = createSkillRegistry({
     jobs,
     presence,
@@ -227,18 +233,24 @@ async function setup(options = {}) {
         credential: CONTROL_KEY.toString("base64"),
         pairedAt: new Date().toISOString(),
       },
+      {
+        controlId: "other-owner",
+        credential: Buffer.alloc(32, 8).toString("base64"),
+        pairedAt: new Date().toISOString(),
+      },
     ],
     jobs,
     skillRegistry,
     presence,
     sessionsRoot,
     runsTmp: root,
-    spawnPolicy: parseSpawnPolicy(CONTROL_ID, ""),
+    spawnPolicy: parseSpawnPolicy(options.closed ? "" : CONTROL_ID, ""),
   });
   const address = await server.start();
   const record = await jobs.startReady({
-    peerId: CONTROL_ID,
+    peerId: options.otherOwner ? "other-owner" : CONTROL_ID,
     originKind: "control",
+    interactive: options.interactive === true,
     project,
     cwd,
     name: "fixture-job",
@@ -298,6 +310,7 @@ async function setup(options = {}) {
     port: address.port,
     record,
     commands,
+    answers,
     reports,
     report,
     state,
@@ -402,6 +415,261 @@ test("send calls session.steer exactly once and does not retry or spawn", async 
     });
     assert.equal(harness.spawnCount(), 1);
   });
+});
+
+// Observe the signed requests, but still let the real loopback agent verify and
+// execute them. Drop an ACK only after consuming the response from the agent.
+function observeCalls(t, loseAck = false) {
+  const calls = [];
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { skill, input } = JSON.parse(init.body).params.message.parts[0].data;
+    calls.push({ skill, job: input.job_id, redirect: init.redirect });
+    const response = await fetch(url, init);
+    if (loseAck && skill === "session.decision.respond") {
+      await response.arrayBuffer();
+      throw new Error("lost ACK: PRIVATE_TEXT");
+    }
+    return response;
+  });
+  return calls;
+}
+
+test("owner reconnects and answers exact choice, input, false and cancel on the original pipe", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({ interactive: true }, async (h) => {
+    const { dialog } = h.report();
+    dialog({
+      id: 1,
+      method: "select",
+      title: "<untrusted>",
+      options: ["A", " B "],
+    });
+    dialog({ id: 2, method: "input", title: "Text", placeholder: "hint" });
+    dialog({ id: 3, method: "confirm", title: "Proceed?", message: "Check" });
+    dialog({ id: 4, method: "confirm", title: "Cancel?" });
+    const snapshot = await provider.decisions(SESSION_ID);
+    assert.deepEqual(await provider.decisions(SESSION_ID), snapshot);
+    const { decisions } = snapshot;
+    assert.deepEqual(
+      decisions.map((d) => d.title),
+      ["<untrusted>", "Text", "Proceed?", "Cancel?"],
+    );
+    assert.equal(decisions[1].placeholder, "hint");
+    assert.equal(decisions[2].message, "Check");
+    for (const [index, answer] of [
+      [0, { kind: "choice", value: "B" }],
+      [1, { kind: "text", value: "é".repeat(2049) }],
+      [2, { kind: "confirm", value: "false" }],
+      [2, { kind: "text", value: "PRIVATE_TEXT" }],
+      [2, { kind: "confirm", value: true, extra: true }],
+      [3, { kind: "cancel", value: false }],
+    ]) {
+      await assert.rejects(
+        provider.answer(SESSION_ID, decisions[index].handle, answer),
+        /invalid decision answer/i,
+      );
+    }
+    assert.equal(
+      calls.some((c) => c.skill === "session.decision.respond"),
+      false,
+    );
+    const receipts = [];
+    for (const [i, answer] of [
+      { kind: "choice", value: " B " },
+      { kind: "text", value: " PRIVATE_TEXT " },
+      { kind: "confirm", value: false },
+      { kind: "cancel" },
+    ].entries()) {
+      const { handle } = decisions[i];
+      const { receipt } = await provider.answer(SESSION_ID, handle, answer);
+      assert.deepEqual(receipt, {
+        handle,
+        job_id: h.record.id,
+        actor: { kind: "control", id: CONTROL_ID },
+        authority: "owner",
+        grant_id: null,
+        at: receipt.at,
+        pi_acknowledged: false,
+        outcome: i === 3 ? "cancelled" : "answered",
+      });
+      receipts.push(receipt);
+    }
+    await assert.rejects(
+      provider.answer(SESSION_ID, decisions[0].handle, { kind: "cancel" }),
+      /pending owner/i,
+    );
+    assert.deepEqual(await provider.decisions(SESSION_ID), {
+      decisions: [],
+      receipts,
+    });
+    assert.deepEqual(h.answers, [
+      { id: 1, response: { value: " B " } },
+      { id: 2, response: { value: " PRIVATE_TEXT " } },
+      { id: 3, response: { confirmed: false } },
+      { id: 4, response: { cancelled: true } },
+    ]);
+    assert.equal(
+      calls.filter((c) => c.skill === "session.decision.respond").length,
+      4,
+    );
+    for (const call of calls) {
+      if (call.skill !== "process.list") assert.equal(call.job, h.record.id);
+      assert.equal(call.redirect, "error");
+    }
+    assert.deepEqual(h.commands, []);
+    assert.equal(h.spawnCount(), 1);
+  });
+});
+
+test("even an answerable paired delegate cannot view or answer through Pocket", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({ interactive: true, otherOwner: true }, async (h) => {
+    h.report().dialog({ id: 1, method: "confirm", title: "Private" });
+    const owner = { kind: "control", id: "other-owner" };
+    const filter = { jobId: h.record.id, nodeId: AGENT_ID };
+    const [{ handle }] = h.jobs.decisions.list(owner, filter).decisions;
+    h.jobs.decisions.configure(owner, {
+      action: "set_standing",
+      grant: {
+        delegate_id: CONTROL_ID,
+        job_id: h.record.id,
+        handle,
+        decisions: ["confirm"],
+        allow_cancel: false,
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    });
+    const delegate = { kind: "control", id: CONTROL_ID };
+    const [view] = h.jobs.decisions.list(delegate, filter).decisions;
+    assert.equal(view.authority, "delegate");
+    assert.equal(view.answerable, true);
+    assert.deepEqual(await provider.decisions(SESSION_ID), {
+      decisions: [],
+      receipts: [],
+    });
+    const answer = { kind: "confirm", value: true };
+    await assert.rejects(
+      provider.answer(SESSION_ID, handle, answer),
+      /pending owner/i,
+    );
+    assert.deepEqual(h.answers, []);
+    assert.equal(
+      calls.some((c) => c.skill === "session.decision.respond"),
+      false,
+    );
+    await h.jobs.decisions.respond(delegate, { ...filter, handle, answer });
+    assert.equal(
+      h.jobs.decisions.list(delegate, filter).receipts[0].authority,
+      "delegate",
+    );
+    assert.deepEqual((await provider.decisions(SESSION_ID)).receipts, []);
+  });
+});
+
+test("lost ACK reconciles once by pinned job, handle and owner; never retries or claims Pi consumption", async (t) => {
+  const calls = observeCalls(t, true);
+  await withHarness({ interactive: true }, async (h) => {
+    const store = h.jobs.decisions;
+    const list = store.list.bind(store);
+    for (const id of [1, 2]) {
+      h.report().dialog({ id, method: "input", title: "Name?" });
+      const [{ handle }] = (await provider.decisions(SESSION_ID)).decisions;
+      if (id === 2) {
+        // Keep the first real receipt and inject lookalikes for the lost one.
+        store.list = (...args) => {
+          const result = list(...args);
+          const r = result.receipts[0];
+          result.receipts = [
+            r,
+            { ...r, handle, job_id: "wrong" },
+            { ...r, handle, actor: { kind: "control", id: "other-owner" } },
+            { ...r, handle, authority: "delegate", grant_id: "g" },
+            { ...r, handle, actor: null, authority: null },
+          ];
+          return result;
+        };
+      }
+      calls.length = 0;
+      const answer = provider.answer(SESSION_ID, handle, {
+        kind: "text",
+        value: "PRIVATE_TEXT",
+      });
+      if (id === 1) {
+        const { receipt } = await answer;
+        assert.equal(receipt.handle, handle);
+        assert.equal(receipt.outcome, "answered");
+        assert.equal(receipt.pi_acknowledged, false);
+      } else {
+        await assert.rejects(answer, (error) => {
+          assert.match(error.message, /outcome unknown/i);
+          assert.doesNotMatch(error.message, /PRIVATE_TEXT/);
+          return true;
+        });
+      }
+      assert.deepEqual(
+        calls.map((c) => c.skill),
+        [
+          "process.list",
+          "session.decisions",
+          "session.decision.respond",
+          "session.decisions",
+        ],
+      );
+      assert.equal(h.answers.length, id);
+    }
+  });
+});
+
+test("write_uncertain is final; a coded race refusal is not a lost ACK", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({ interactive: true, failWrite: true }, async (h) => {
+    h.report().dialog({ id: 1, method: "confirm", title: "Proceed?" });
+    const [{ handle }] = (await provider.decisions(SESSION_ID)).decisions;
+    const store = h.jobs.decisions;
+    const stale = store.list.bind(store);
+    const snapshot = stale(
+      { kind: "control", id: CONTROL_ID },
+      { jobId: h.record.id, nodeId: AGENT_ID },
+    );
+    const { receipt } = await provider.answer(SESSION_ID, handle, {
+      kind: "cancel",
+    });
+    assert.equal(receipt.outcome, "write_uncertain");
+    assert.equal(calls.at(-1).skill, "session.decision.respond");
+    store.list = () => snapshot;
+    await assert.rejects(
+      provider.answer(SESSION_ID, handle, { kind: "confirm", value: true }),
+      { code: -32112 },
+    );
+    assert.equal(calls.at(-1).skill, "session.decision.respond");
+    assert.equal(h.answers.length, 1);
+  });
+});
+
+test("abort retires pending handles and reaches Pi even when decisions are gated off", async (t) => {
+  const calls = observeCalls(t);
+  for (const closed of [false, true]) {
+    await withHarness({ interactive: true, closed }, async (h) => {
+      h.report().dialog({ id: 1, method: "confirm", title: "Proceed?" });
+      if (closed)
+        await assert.rejects(provider.decisions(SESSION_ID), { code: -32102 });
+      calls.length = 0;
+      await provider.abort(SESSION_ID);
+      assert.deepEqual(
+        calls.map((c) => c.skill),
+        ["process.list", "session.abort"],
+      );
+      assert.deepEqual(h.commands, [{ type: "abort" }]);
+      assert.deepEqual(h.answers, [{ id: 1, response: { cancelled: true } }]);
+      if (!closed) {
+        const { decisions, receipts } = await provider.decisions(SESSION_ID);
+        assert.deepEqual(decisions, []);
+        assert.equal(receipts[0].actor, null);
+        assert.equal(receipts[0].outcome, "aborted");
+      }
+    });
+  }
 });
 
 // Fixture durable tail from richSessionEntries is 1_767_225_605_000.
@@ -651,6 +919,9 @@ test("wrong job, wrong session, wrong id and ambiguous session are refused witho
         () => provider.history(OTHER_SESSION_ID),
         () => provider.send(OTHER_SESSION_ID, "x"),
         () => provider.stream(OTHER_SESSION_ID).next(),
+        () => provider.decisions(OTHER_SESSION_ID),
+        () => provider.answer(OTHER_SESSION_ID, "x", { kind: "cancel" }),
+        () => provider.abort(OTHER_SESSION_ID),
       ]) {
         await assert.rejects(call, /conversation id/);
       }
@@ -691,6 +962,13 @@ test("wrong job, wrong session, wrong id and ambiguous session are refused witho
         () => provider.stream(SESSION_ID).next(),
         /different or ambiguous|ambiguous/i,
       );
+      for (const call of [
+        () => provider.decisions(SESSION_ID),
+        () => provider.answer(SESSION_ID, "x", { kind: "cancel" }),
+        () => provider.abort(SESSION_ID),
+      ]) {
+        await assert.rejects(call, /ambiguous/i);
+      }
       assert.equal(harness.commands.length, 0);
       assert.equal(validJobId.length > 0, true);
     } finally {

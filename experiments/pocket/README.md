@@ -6,7 +6,7 @@
 
 A real Pi job started before Pocket. The native Sessions list and conversation displayed its earlier reply. Chromium observed incremental assistant text, and the Galaxy Note10 Lite sent `M3-NOTE10-OK` through the native composer over USB forwarding. After restarting Pocket the phone received `M3-RECONNECTED`. Signed agent history confirmed both answers; the same single job, session and Pi PID remained running. The first prototype replayed a prior answer; the stream boundary below and authoritative end-of-turn refresh address that failure.
 
-This does not prove upstream acceptance, production pairing, steering during a busy turn, restart mid-stream, M2 prompts in Pocket, or cross-host deployment. Stop currently cancels the subscription, not the remote job. Text and timestamp matching are replay filters, not proof of authorship. Test with only one writer. Apollo/Portainer is a possible future host, not a deployment target for this loopback proof.
+This does not prove upstream acceptance, production pairing, steering during a busy turn, restart mid-stream, M2 prompts in Pocket, or cross-host deployment. Stop in that Pocket build cancels the subscription, not the remote job. The provider now exposes explicit abort and decision methods; the original demonstration did not exercise them. Text and timestamp matching are replay filters, not proof of authorship. Test with only one writer. Apollo/Portainer is a possible future host, not a deployment target for this loopback proof.
 
 Server-only ESM provider for ONE existing mesh job, loaded by the Pocket server.
 It never runs in a browser and never returns credentials. Relative imports of
@@ -30,6 +30,25 @@ Default export object:
   (`session.read`) as an in-memory per-session send anchor, then calls
   `session.steer` exactly once for the pinned `job_id`; no retry, no fallback,
   no spawn. A failed steer clears the anchor.
+- `decisions(id)` -> `{ decisions, receipts }` — reads `session.decisions` for
+  the pinned job. Only pending, answerable **owner** items are shown. Receipts
+  show this paired owner's actions or daemon retirements, never a delegate's
+  actions. Re-read on reconnect: Pocket stores no pending state or answers.
+- `answer(id, handle, answer)` -> `{ receipt }` — rechecks the live job and
+  owner view before one `session.decision.respond`. Use `{ kind: "choice",
+  value }` for an exact advertised select option, `{ kind: "text", value }`
+  for input (≤4096 UTF-8 bytes), `{ kind: "confirm", value: true | false }`
+  for explicit confirmation, or `{ kind: "cancel" }` for any dialog. No chat
+  conversion, default approval, delegation or grant management. Display the
+  pinned node, job and exact question as untrusted text; do not log answers.
+  A missing or malformed acknowledgement triggers one receipt read for the
+  same job and handle, never another write. No matching receipt means unknown
+  outcome. A receipt records what happened to the handle, not which device
+  won a race or whether Pi consumed the answer (`pi_acknowledged: false`).
+  Never replay an unknown outcome or `write_uncertain`.
+- `abort(id)` -> `void` — checks the pinned live job and calls `session.abort`
+  once, independently of the decisions gate. This interrupts the current
+  work and retires pending dialogs; it does not stop the Pi process.
 - `stream(id, signal)` -> async generator of `{ type: "delta", text }` and one
   `{ type: "end" }` per turn — authenticated `session.stream` via `streamAgent`,
   filtering only `source: "live"` `message_update` / `text_delta` events.
@@ -70,6 +89,13 @@ replace `POCKET_MESH_HOME` with an explicit absolute credentials-file path
   (`--allow-execution <controlId>` or `PI_MESH_ALLOW_SPAWN`), and expose
   `process.list`, `session.read`, `session.stream`, `session.steer` on its
   existing listener.
+- For questions, start the job outside Pocket with `process.spawn` and
+  `interactive: true` using that same paired control. `session.decisions` and
+  `session.decision.respond` require the execution grant and loopback here.
+  A presence lease alone does not grant decision authority. `session.abort`
+  remains available with execution disabled. Pocket must separately restrict
+  viewer access; the provider authenticates one control, not individual users.
+  See [ADR 0026](../../docs/adr/0026-interactive-job-decisions.md).
 - No fallback path exists: unreachable agent, non-live replay, ambiguous
   session, wrong job/session, missing credential or closed execution gate all
   fail loudly.
@@ -83,5 +109,5 @@ node --test provider.test.mjs
 
 The test harness starts the real built `HttpAgentServer` on loopback with a
 fixture `JobManager`/job handle, real signed control-credential auth, a fixture
-session JSONL under an isolated temp HOME, and asserts list/history/send/stream
-and every refusal clause.
+session JSONL under an isolated temp HOME, and exercises list/history/send/stream,
+owner decisions, delegate filtering, lost acknowledgements and ungated abort.

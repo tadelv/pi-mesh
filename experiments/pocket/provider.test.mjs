@@ -179,7 +179,7 @@ async function setup(options = {}) {
   const answers = [];
   const reports = [];
   let spawnCount = 0;
-  const state = { failNextCommand: false, sessionId: SESSION_ID };
+  const state = { failNextCommand: false, sessionId: SESSION_ID, models: [] };
   const jobs = new JobManager({
     spawnJob: (spec, report) => {
       spawnCount += 1;
@@ -203,7 +203,27 @@ async function setup(options = {}) {
             state.failNextCommand = false;
             throw new Error("fixture steer failure");
           }
-          return { success: true, accepted: true };
+          if (command.type === "get_state")
+            return { success: true, data: { model: state.model } };
+          if (command.type === "get_session_stats")
+            return { success: true, data: { cost: 1 } };
+          if (command.type === "get_available_models")
+            return { success: true, data: { models: state.models } };
+          if (command.type === "set_model") {
+            const model = state.models.find(
+              (m) =>
+                m.provider === command.provider && m.id === command.modelId,
+            );
+            if (!model) throw new Error("Model not found");
+            if (!options.ignoreSet)
+              state.model = { ...model, name: "Read back" };
+            return { success: true, data: model };
+          }
+          if (command.type === "prompt" && state.promptError)
+            return { success: false, error: state.promptError };
+          if (command.type === "prompt" || command.type === "abort")
+            return { success: true, accepted: true };
+          throw new Error("Unexpected Pi command");
         },
         answerDialog(id, response) {
           answers.push({ id, response });
@@ -431,6 +451,92 @@ function observeCalls(t, loseAck = false) {
   });
   return calls;
 }
+
+const MODEL = { provider: "second", id: "exact/v1" };
+
+test("signed model list and change use only the selected job, project safe fields and read back fresh status", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (a) => {
+    await withHarness(SECOND_NODE, async (b) => {
+      useNodes(a.node, b.node);
+      const [, { id }] = await provider.list();
+      assert.deepEqual(await provider.models(id), {
+        current: null,
+        models: [],
+      });
+      const first = { provider: "first", id: MODEL.id, name: "One" };
+      b.state.model = { ...first, headers: { authorization: "SECRET" } };
+      b.state.models = [b.state.model, { ...MODEL, apiKey: "SECRET" }];
+      calls.length = 0;
+      assert.deepEqual(await provider.models(id), {
+        current: first,
+        models: [first, MODEL],
+      });
+      assert.deepEqual(await provider.setModel(id, MODEL), {
+        current: { ...MODEL, name: "Read back" },
+      });
+      const job = { job_id: b.record.id };
+      assert.deepEqual(
+        calls.map(({ skill, input }) => [skill, input]),
+        [
+          ["process.list", {}],
+          ["session.status", job],
+          ["session.models", job],
+          ["process.list", {}],
+          ["session.models", job],
+          [
+            "session.set_model",
+            { ...job, provider: MODEL.provider, model_id: MODEL.id },
+          ],
+          ["session.status", job],
+        ],
+      );
+      assert.deepEqual(a.commands, []);
+      assert.equal(b.spawnCount(), 1);
+      b.state.models = [first];
+      calls.length = 0;
+      for (const choice of [
+        MODEL,
+        { ...first, id: "exact" },
+        { ...first, id: "exact/v1 " },
+      ]) {
+        await assert.rejects(provider.setModel(id, choice), /catalog/i);
+      }
+      assert.equal(
+        calls.some((c) => c.skill === "session.set_model"),
+        false,
+      );
+    });
+  });
+});
+
+test("model changes never retry after a closed gate, lost ACK or mismatched status", async (t) => {
+  for (const options of [
+    { closed: true },
+    { ignoreSet: true },
+    { lost: true },
+  ]) {
+    const calls = observeCalls(t, options.lost && "session.set_model");
+    await withHarness(options, async (h) => {
+      h.state.models = [MODEL];
+      h.state.model = { ...MODEL, provider: "other" };
+      await assert.rejects(
+        provider.setModel(SESSION_ID, MODEL),
+        options.closed ? { code: -32102 } : /unknown.*do not retry/i,
+      );
+      assert.equal(
+        calls.filter((c) => c.skill === "session.set_model").length,
+        1,
+      );
+      assert.equal(
+        h.commands.filter((c) => c.type === "set_model").length,
+        options.closed ? 0 : 1,
+      );
+      assert.equal(h.spawnCount(), 1);
+    });
+    t.mock.restoreAll();
+  }
+});
 
 test("owner reconnects and answers exact choice, input, false and cancel on the original pipe", async (t) => {
   const calls = observeCalls(t);
@@ -703,6 +809,214 @@ async function withDeadline(promise, ms = 2_000) {
   }
 }
 
+function failure(errorMessage, timestamp = ANCHOR_TS + 1) {
+  return {
+    role: "assistant",
+    stopReason: "error",
+    errorMessage,
+    timestamp,
+    content: [{ type: "text", text: "SECRET failed content" }],
+  };
+}
+
+async function persistTurn(h, messages) {
+  const lines = messages.map((message, i) =>
+    JSON.stringify(
+      messageEntry(
+        `t${i}`,
+        i === 0 ? "m5" : `t${i - 1}`,
+        new Date(message.timestamp).toISOString(),
+        message,
+      ),
+    ),
+  );
+  await writeSession(
+    h.sessionsRoot,
+    h.cwd,
+    SESSION_ID,
+    richSessionEntries(h.cwd) + lines.join("\n") + "\n",
+  );
+}
+
+test("durable history keeps only final errors per prompt, never raw provider details or failed content", async () => {
+  await withHarness({}, async (h) => {
+    await persistTurn(h, [
+      failure("429 SECRET"),
+      {
+        role: "assistant",
+        timestamp: ANCHOR_TS + 2,
+        content: "recovered",
+        stopReason: "stop",
+      },
+      userStart("next", ANCHOR_TS + 3).message,
+      failure("getaddrinfo ENOTFOUND SECRET.private.example", ANCHOR_TS + 4),
+      {
+        ...failure("401 Unauthorized: Bearer SECRET", ANCHOR_TS + 5),
+        content: [],
+      },
+      userStart("again", ANCHOR_TS + 6).message,
+      failure("SECRET prompt with no known cause", ANCHOR_TS + 7),
+    ]);
+    assert.deepEqual((await provider.history(SESSION_ID)).slice(3), [
+      { role: "assistant", timestamp: ANCHOR_TS + 2, text: "recovered" },
+      { role: "user", timestamp: ANCHOR_TS + 3, text: "next" },
+      {
+        role: "assistant",
+        timestamp: ANCHOR_TS + 5,
+        text: "",
+        error: "Provider authentication failed.",
+      },
+      { role: "user", timestamp: ANCHOR_TS + 6, text: "again" },
+      {
+        role: "assistant",
+        timestamp: ANCHOR_TS + 7,
+        text: "",
+        error: "Model request failed.",
+      },
+    ]);
+  });
+});
+
+test("signed stream skips retrying agent_end and does not mark a later success as failed", async () => {
+  await withHarness({}, async (h) => {
+    await provider.send(SESSION_ID, "try");
+    const { event } = h.report();
+    event(userStart("try", ANCHOR_TS));
+    const message = failure("429 SECRET");
+    event({ type: "message_end", message });
+    event({ type: "turn_end", message });
+    event({ type: "agent_end", messages: [message], willRetry: true });
+    event({ type: "auto_retry_start", errorMessage: message.errorMessage });
+    event({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "ok" },
+    });
+    event({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "stop", content: "ok" },
+    });
+    event({ type: "auto_retry_end", success: true });
+    event({ type: "agent_settled" });
+    assert.deepEqual(
+      await withDeadline(Array.fromAsync(provider.stream(SESSION_ID))),
+      [{ type: "delta", text: "ok" }, { type: "end" }],
+    );
+  });
+});
+
+test("an omitted retry attempt is not final while waiting, and a durable recovery survives a sparse live tail", async () => {
+  await withHarness({}, async (h) => {
+    await provider.send(SESSION_ID, "recover");
+    const start = userStart("recover", ANCHOR_TS);
+    const failed = failure("429 SECRET");
+    const { event } = h.report();
+    event(start);
+    event({ type: "agent_end", messages: [failed], willRetry: true });
+    event({ type: "auto_retry_start", errorMessage: failed.errorMessage });
+    const iso = new Date(ANCHOR_TS).toISOString();
+    const lines = [
+      messageEntry("u", "m5", iso, start.message),
+      messageEntry("a", "u", iso, failed),
+      {
+        type: "context_edit",
+        id: "edit",
+        parentId: "a",
+        timestamp: iso,
+        targetId: "a",
+        replacement: null,
+      },
+    ];
+    const persist = () =>
+      writeSession(
+        h.sessionsRoot,
+        h.cwd,
+        SESSION_ID,
+        richSessionEntries(h.cwd) +
+          lines.map((line) => JSON.stringify(line)).join("\n") +
+          "\n",
+      );
+    await persist();
+    assert.equal(
+      (await provider.history(SESSION_ID)).at(-1).text,
+      "recover",
+      "omitted attempt is not final",
+    );
+    lines.push(
+      messageEntry("b", "edit", iso, {
+        role: "assistant",
+        timestamp: ANCHOR_TS + 2,
+        content: "recovered",
+        stopReason: "stop",
+      }),
+    );
+    await persist();
+    event({ type: "auto_retry_end", success: true });
+    event({ type: "agent_settled" });
+    assert.deepEqual(
+      await withDeadline(Array.fromAsync(provider.stream(SESSION_ID))),
+      [{ type: "delta", text: "recovered" }, { type: "end" }],
+    );
+  });
+});
+
+test("signed stream reports one safe final error and history retains the same failure on refresh", async () => {
+  for (const [detail, expected, source] of [
+    [
+      "getaddrinfo ENOTFOUND api.openai.com SECRET prompt",
+      "DNS lookup failed for api.openai.com.",
+      "message_end",
+    ],
+    [
+      "getaddrinfo EAI_AGAIN SECRET.example.org",
+      "DNS lookup failed for the model provider.",
+      "agent_end",
+    ],
+    ["HTTP 429 PRIVATE_PROMPT", "Provider rate limit reached.", "turn_end"],
+    ["invalid API key: SECRET", "Provider authentication failed.", "durable"],
+  ]) {
+    await withHarness({}, async (h) => {
+      await provider.send(SESSION_ID, "try");
+      const start = userStart("try", ANCHOR_TS);
+      const message = failure(detail);
+      const { event } = h.report();
+      event(start);
+      if (source === "agent_end")
+        event({ type: source, messages: [message], willRetry: false });
+      else if (source !== "durable") event({ type: source, message });
+      event({ type: "agent_settled" });
+      if (source === "durable") await persistTurn(h, [start.message, message]);
+      assert.deepEqual(
+        await withDeadline(Array.fromAsync(provider.stream(SESSION_ID))),
+        [{ type: "error", message: expected }],
+        source,
+      );
+      if (source !== "durable") await persistTurn(h, [start.message, message]);
+      assert.deepEqual((await provider.history(SESSION_ID)).at(-1), {
+        role: "assistant",
+        text: "",
+        timestamp: message.timestamp,
+        error: expected,
+      });
+    });
+  }
+});
+
+test("an empty settlement never silently succeeds or replays an earlier answer; rejected prompts are sanitized", async () => {
+  await withHarness({}, async (h) => {
+    await provider.send(SESSION_ID, "empty");
+    h.report().event(userStart("empty", ANCHOR_TS));
+    h.report().event({ type: "agent_settled" });
+    assert.deepEqual(
+      await withDeadline(Array.fromAsync(provider.stream(SESSION_ID))),
+      [{ type: "error", message: "No assistant text was received." }],
+    );
+    h.state.promptError = "401 Unauthorized: Bearer SECRET prompt";
+    await assert.rejects(provider.send(SESSION_ID, "private"), {
+      message: "Provider authentication failed.",
+    });
+  });
+});
+
 test("stream survives intermediate tool turn_end and returns final text before settling", async () => {
   await withHarness({}, async (harness) => {
     const steerText = "steer from pocket";
@@ -914,6 +1228,8 @@ test("wrong job, wrong session, wrong id and ambiguous session are refused witho
       // Wrong conversation id, before any network call.
       for (const call of [
         () => provider.history(OTHER_SESSION_ID),
+        () => provider.models(OTHER_SESSION_ID),
+        () => provider.setModel(OTHER_SESSION_ID, MODEL),
         () => provider.send(OTHER_SESSION_ID, "x"),
         () => provider.stream(OTHER_SESSION_ID).next(),
         () => provider.decisions(OTHER_SESSION_ID),
@@ -1079,8 +1395,16 @@ test("same Pi UUID on two signed nodes has stable distinct opaque ids and indepe
       assert.deepEqual(a.answers, []);
       await provider.send(second.id, "only B");
       b.report().event(userStart("only B", ANCHOR_TS + 500_000));
+      b.report().event({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "B" },
+      });
       b.report().event({ type: "agent_end" });
       const stream = provider.stream(second.id);
+      assert.deepEqual(await withDeadline(stream.next()), {
+        value: { type: "delta", text: "B" },
+        done: false,
+      });
       assert.deepEqual(await withDeadline(stream.next()), {
         value: { type: "end" },
         done: false,

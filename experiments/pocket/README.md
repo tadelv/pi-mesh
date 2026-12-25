@@ -23,9 +23,24 @@ Default export object:
 
 - `list()` -> `[{ id, title, cwd }]` — one pinned session in legacy mode;
   unambiguous running jobs across the configured nodes in multi-node mode.
-- `history(id)` -> `[{ role: "user"|"assistant", text, timestamp }]` — unix ms;
-  durable `session.read` entries bounded to 200 user/assistant text messages,
-  4000 chars per message. Tool results, thinking, system and non-text parts are
+- `models(id)` -> `{ current: Model | null, models: Model[] }`, where `Model`
+  is `{ provider, id, name? }`. Reads `session.status` and `session.models`
+  for the same live `job_id`, never the pre-spawn catalog. No model headers,
+  credentials, endpoints or other Pi configuration are returned.
+- `setModel(id, { provider, id })` -> `{ current: Model }` — requires an exact
+  pair from that job's fresh catalog. Calls gated `session.set_model` once,
+  then confirms the pair with a fresh `session.status` on that job. A lost
+  acknowledgement or unconfirmed status means unknown outcome: re-read
+  `models` rather than replaying the write. Choosing a provider affects where
+  prompts are sent and billed ([ADR 0017](../../docs/adr/0017-model-and-command-surface.md)).
+- `history(id)` -> `[{ role: "user"|"assistant", text, timestamp, error? }]` — unix ms;
+  durable `session.read` entries bounded to 200 user/assistant messages,
+  4000 chars per message. A final assistant `stopReason: "error"` is shown as
+  `{ role: "assistant", text: "", timestamp, error: string }`. Later attempts
+  before the next user message supersede failed attempts. Error labels use
+  fixed categories (including DNS, rate limit and authentication), never raw
+  diagnostics or failed message content. Only known public provider hosts can
+  appear in DNS labels. Tool results, thinking, system and non-text parts are
   excluded. A live job can report a UUID before Pi creates its transcript.
   Only `-32101` with `Unknown session id: <that UUID>` is treated as empty
   history and an empty pre-send tail. This cannot distinguish a missing or
@@ -54,9 +69,13 @@ Default export object:
   once, independently of the decisions gate. This interrupts the current
   work and retires pending dialogs; it does not stop the Pi process.
 - `stream(id, signal)` -> async generator of `{ type: "delta", text }` and one
-  `{ type: "end" }` per turn — authenticated `session.stream` via `streamAgent`,
-  filtering only `source: "live"` `message_update` / `text_delta` events.
-  Durable `source: "file"` replay and wrong-job/session events are refused.
+  terminal `{ type: "end" }` or `{ type: "error", message }`. Refresh history
+  after **either** terminal event. Signed `session.stream` text deltas are live;
+  `agent_end` with `willRetry: true` is not terminal. A final failure uses the
+  same safe label as history. If no text streamed, the provider checks the
+  final assistant message, then the exact anchored turn in `session.read`;
+  a still-empty result reports an error instead of silently succeeding.
+  Durable `source: "file"` stream replay and wrong-job/session events are refused.
   The job's live ring replays older turns, so no delta or `end` is emitted until
   a live user `message_start` matches the sent text AND carries a Pi timestamp
   strictly after the pre-send durable tail (both timestamps come from Pi, so no
@@ -182,5 +201,6 @@ Rebuild the agent after changing its skills. The tests use real loopback
 `HttpAgentServer` instances, signed control credentials, temporary workspaces
 and `JobManager` with a fixture Pi job handle. They verify the exact browse,
 create and promptless start requests, fresh job confirmation, first send,
-closed gates and lost acknowledgements alongside multi-node chat, streams,
+closed gates and lost acknowledgements alongside multi-node chat, job-bound
+model selection and readback, retries, sanitized terminal errors, streams,
 owner decisions, delegate filtering and ungated abort.

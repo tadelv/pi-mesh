@@ -525,6 +525,71 @@ function typedAnswer(item, answer) {
   throw new ProviderError("invalid decision answer for this dialog");
 }
 
+// Provider diagnostics can embed request bodies, credentials and arbitrary
+// hostnames. Return fixed labels only, including for known public endpoints.
+function failureReason(detail) {
+  const text = typeof detail === "string" ? detail : "";
+  if (/\b(?:ENOTFOUND|EAI_AGAIN|getaddrinfo|DNS)\b/i.test(text)) {
+    const host =
+      /\b(?:ENOTFOUND|EAI_AGAIN)\s+(api\.openai\.com|chatgpt\.com|api\.anthropic\.com|openrouter\.ai|generativelanguage\.googleapis\.com)(?=\s|$)/i.exec(
+        text,
+      )?.[1];
+    return `DNS lookup failed for ${host?.toLowerCase() ?? "the model provider"}.`;
+  }
+  if (/\b429\b|rate[ _-]?limit|too many requests/i.test(text))
+    return "Provider rate limit reached.";
+  if (
+    /\b(?:401|403)\b|unauthori[sz]ed|authentication|api[ _-]?key|invalid[ _-]?token/i.test(
+      text,
+    )
+  )
+    return "Provider authentication failed.";
+  if (/\bETIMEDOUT\b|timed? out|timeout/i.test(text))
+    return "Model request timed out.";
+  return "Model request failed.";
+}
+
+function modelInfo(model) {
+  if (
+    !isObject(model) ||
+    typeof model.provider !== "string" ||
+    !model.provider.trim() ||
+    typeof model.id !== "string" ||
+    !model.id.trim()
+  )
+    throw new ProviderError("expected a model provider and id");
+  const { provider, id, name } = model;
+  return typeof name === "string" ? { provider, id, name } : { provider, id };
+}
+
+async function readModelSkill(config, skill) {
+  try {
+    return await callAgent(
+      targetOf(config),
+      skill,
+      { job_id: config.jobId },
+      callOptions(config),
+    );
+  } catch (error) {
+    if (error instanceof AgentSkillError)
+      throw new AgentSkillError(error.code, `${skill} failed (${error.code})`);
+    throw new ProviderError(`${skill} unavailable`);
+  }
+}
+
+async function currentModel(config) {
+  const status = await readModelSkill(config, "session.status");
+  if (!isObject(status)) throw new ProviderError("malformed session.status");
+  return status.model == null ? null : modelInfo(status.model);
+}
+
+async function modelCatalog(config) {
+  const result = await readModelSkill(config, "session.models");
+  if (!Array.isArray(result?.models))
+    throw new ProviderError("malformed model catalog");
+  return result.models.map(modelInfo);
+}
+
 function textFromContent(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return undefined;
@@ -566,8 +631,9 @@ function boundedHistoryEntry(entry) {
   if (!isObject(message)) return undefined;
   const role = message.role;
   if (role !== "user" && role !== "assistant") return undefined;
-  const text = textFromContent(message.content);
-  if (typeof text !== "string" || text.trim().length === 0) return undefined;
+  const failed = role === "assistant" && message.stopReason === "error";
+  const text = failed ? "" : textFromContent(message.content);
+  if (!failed && !text?.trim()) return undefined;
   const timestamp =
     messageTimestamp(data, message) ?? messageTimestamp(entry, message);
   if (timestamp === undefined) {
@@ -575,6 +641,13 @@ function boundedHistoryEntry(entry) {
       "session.read returned a user/assistant message without a valid timestamp",
     );
   }
+  if (failed)
+    return {
+      role,
+      text,
+      timestamp,
+      error: failureReason(message.errorMessage),
+    };
   return {
     role,
     text:
@@ -583,6 +656,32 @@ function boundedHistoryEntry(entry) {
         : text,
     timestamp,
   };
+}
+
+// Pi appends failed attempts too. Only the last assistant attempt before
+// the next user message (or the durable tail) can report a failed turn.
+function historyMessages(entries) {
+  const messages = [];
+  let pending;
+  for (const raw of entries) {
+    // Pi omits a retrying attempt from model context before the next reply.
+    if (
+      pending &&
+      raw?.type === "context_edit" &&
+      raw.data?.replacement === null &&
+      raw.data.targetId === pending.entryId
+    )
+      pending = undefined;
+    const role = raw?.type === "message" && raw.data?.message?.role;
+    if (role !== "user" && role !== "assistant") continue;
+    if (role === "user" && pending) messages.push(pending.message);
+    pending = undefined;
+    const parsed = boundedHistoryEntry(raw);
+    if (parsed?.error) pending = { entryId: raw.entryId, message: parsed };
+    else if (parsed) messages.push(parsed);
+  }
+  if (pending) messages.push(pending.message);
+  return messages;
 }
 
 function liveMessageTimestamp(message) {
@@ -647,6 +746,27 @@ async function latestDurableTimestamp(config) {
   return latest;
 }
 
+// An empty live settlement may still have a durable reply. Match the full
+// prompt and Pi timestamp, never a truncated history row or an older answer.
+async function durableReply(config, text, timestamp) {
+  const entries = await durableEntries(config);
+  let reply;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry?.type !== "message") continue;
+    const message = entry.data?.message;
+    if (message?.role === "assistant") reply ??= message;
+    if (message?.role === "user") {
+      if (
+        boundedHistoryEntry(entry)?.timestamp === timestamp &&
+        textFromContent(message.content) === text
+      )
+        return reply;
+      break;
+    }
+  }
+}
+
 function anchorKey(config) {
   return digest([
     config.peerId,
@@ -690,7 +810,14 @@ async function writeOnce(config, skill, input, confirm) {
       callOptions(config),
     );
   } catch (error) {
-    if (error instanceof AgentSkillError) throw error;
+    if (error instanceof AgentSkillError) {
+      if (skill === "session.set_model")
+        throw new AgentSkillError(
+          error.code,
+          `${skill} refused (${error.code})`,
+        );
+      throw error;
+    }
     throw new ProviderError(`${skill} outcome unknown; do not retry`);
   }
   try {
@@ -778,12 +905,37 @@ const provider = {
 
   async history(id) {
     const config = await liveConfig(id);
-    const messages = [];
-    for (const raw of await durableEntries(config)) {
-      const parsed = boundedHistoryEntry(raw);
-      if (parsed !== undefined) messages.push(parsed);
-    }
-    return messages.slice(-HISTORY_MAX_MESSAGES);
+    return historyMessages(await durableEntries(config)).slice(
+      -HISTORY_MAX_MESSAGES,
+    );
+  },
+
+  async models(id) {
+    const config = await liveConfig(id);
+    return {
+      current: await currentModel(config),
+      models: await modelCatalog(config),
+    };
+  },
+
+  async setModel(id, choice) {
+    const config = await liveConfig(id);
+    const { provider, id: model_id } = modelInfo(choice);
+    const matches = (model) =>
+      model?.provider === provider && model.id === model_id;
+    if (!(await modelCatalog(config)).some(matches))
+      throw new ProviderError("model is not in this job's catalog");
+    return writeOnce(
+      config,
+      "session.set_model",
+      { job_id: config.jobId, provider, model_id },
+      async () => {
+        const current = await currentModel(config);
+        if (!matches(current))
+          throw new ProviderError("model change not confirmed");
+        return { current };
+      },
+    );
   },
 
   async decisions(id) {
@@ -870,15 +1022,17 @@ const provider = {
         callOptions(config),
       );
       if (isObject(response) && response.success === false) {
-        const detail =
-          typeof response.error === "string"
-            ? response.error
-            : "session.steer reported failure";
-        throw new ProviderError(detail);
+        throw new ProviderError(failureReason(response.error));
       }
     } catch (error) {
       if (sendAnchors.get(key) === anchor) sendAnchors.delete(key);
-      throw error;
+      if (error instanceof AgentSkillError)
+        throw new AgentSkillError(
+          error.code,
+          `session.steer refused (${error.code}): ${failureReason(error.message)}`,
+        );
+      if (error instanceof ProviderError) throw error;
+      throw new ProviderError("session.steer outcome unknown; do not retry");
     }
   },
 
@@ -894,8 +1048,10 @@ const provider = {
       signal,
     );
     const anchor = sendAnchors.get(anchorKey(config));
-    let anchored = false;
+    let anchorTimestamp;
     let sawMessage = false;
+    let sawText = false;
+    let finalMessage;
     try {
       for await (const frame of frames) {
         if (signal?.aborted) return;
@@ -944,7 +1100,7 @@ const provider = {
           );
         }
         const type = value.type;
-        if (!anchored) {
+        if (anchorTimestamp === undefined) {
           // The job ring replays older turns before the current one. Only a
           // user message_start with the exact sent text AND a Pi timestamp
           // strictly after the pre-send durable tail opens the turn.
@@ -967,7 +1123,7 @@ const provider = {
               }
               const text = textFromContent(message.content);
               if (afterBaseline && text === anchor.text) {
-                anchored = true;
+                anchorTimestamp = timestamp;
                 continue;
               }
               if (afterBaseline) {
@@ -995,12 +1151,64 @@ const provider = {
             typeof update.delta === "string"
           ) {
             if (update.delta.length > 0) {
+              finalMessage = undefined;
+              if (update.delta.trim()) sawText = true;
               yield { type: "delta", text: update.delta };
             }
+          } else if (update?.type === "error") {
+            finalMessage = update.error;
           }
+        } else if (type === "message_end" || type === "turn_end") {
+          if (value.message?.role === "assistant") finalMessage = value.message;
+        } else if (
+          type === "auto_retry_start" ||
+          (type === "agent_end" && value.willRetry === true)
+        ) {
+          finalMessage = undefined;
+          sawText = false;
+        } else if (type === "auto_retry_end" && value.success === false) {
+          finalMessage = {
+            stopReason: "error",
+            errorMessage: value.finalError,
+          };
         } else if (type === "agent_end" || type === "agent_settled") {
-          // A single prompt can span several turns. A tool call ends one
-          // turn before Pi starts the next one to interpret the result.
+          // Pi can emit multiple agent_end events for one prompt. A retry
+          // is not a terminal failure, and a tool turn is not the final reply.
+          if (Array.isArray(value.messages)) {
+            finalMessage =
+              value.messages.findLast((m) => m?.role === "assistant") ??
+              finalMessage;
+          }
+          if (
+            !sawText &&
+            finalMessage?.stopReason !== "error" &&
+            !textFromContent(finalMessage?.content)?.trim()
+          ) {
+            finalMessage = await durableReply(
+              config,
+              anchor.text,
+              anchorTimestamp,
+            );
+            if (signal?.aborted) return;
+          }
+          if (finalMessage?.stopReason === "error") {
+            yield {
+              type: "error",
+              message: failureReason(finalMessage.errorMessage),
+            };
+            return;
+          }
+          if (!sawText) {
+            const text = textFromContent(finalMessage?.content);
+            if (!text?.trim()) {
+              yield {
+                type: "error",
+                message: "No assistant text was received.",
+              };
+              return;
+            }
+            yield { type: "delta", text };
+          }
           yield { type: "end" };
           return;
         }
@@ -1012,7 +1220,7 @@ const provider = {
           "session.stream ended without a live message frame",
         );
       }
-      if (!anchored) {
+      if (anchorTimestamp === undefined) {
         throw new ProviderError(
           "live session stream ended without the sent user message anchor (missing or unmatched)",
         );

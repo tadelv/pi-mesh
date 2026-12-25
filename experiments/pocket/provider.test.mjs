@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -130,6 +131,7 @@ async function writeSession(sessionsRoot, cwd, id, content) {
 async function setup(options = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "mesh-pocket-")));
   const agentId = options.agentId ?? AGENT_ID;
+  const controlId = options.controlId ?? CONTROL_ID;
   const key = options.key ?? CONTROL_KEY;
   const homeDir = join(root, "home");
   const credentialsPath = join(homeDir, ".pi-mesh", "control-credentials.json");
@@ -145,7 +147,7 @@ async function setup(options = {}) {
       JSON.stringify({
         credentials: [
           {
-            controlId: CONTROL_ID,
+            controlId,
             credential: credential.toString("base64"),
             pairedAt: new Date().toISOString(),
           },
@@ -260,7 +262,7 @@ async function setup(options = {}) {
     identity: { peerId: agentId, name: "adapter-agent" },
     controlCredentials: [
       {
-        controlId: CONTROL_ID,
+        controlId,
         credential: key.toString("base64"),
         pairedAt: new Date().toISOString(),
       },
@@ -275,11 +277,11 @@ async function setup(options = {}) {
     presence,
     sessionsRoot,
     runsTmp: root,
-    spawnPolicy: parseSpawnPolicy(options.closed ? "" : CONTROL_ID, ""),
+    spawnPolicy: parseSpawnPolicy(options.closed ? "" : controlId, ""),
   });
   const address = await server.start();
   const record = await jobs.startReady({
-    peerId: options.otherOwner ? "other-owner" : CONTROL_ID,
+    peerId: options.otherOwner ? "other-owner" : controlId,
     originKind: "control",
     interactive: options.interactive === true,
     project,
@@ -334,7 +336,7 @@ async function setup(options = {}) {
       name: options.name ?? "First node",
       host: "127.0.0.1",
       port: address.port,
-      controlId: CONTROL_ID,
+      controlId,
       credentialsPath,
     },
     port: address.port,
@@ -948,16 +950,17 @@ function assistantStart(timestamp) {
   };
 }
 
-async function withDeadline(promise, ms = 2_000) {
+async function withDeadline(
+  promise,
+  ms = 2_000,
+  message = "provider.stream hung waiting for an event",
+) {
   let timer;
   try {
     return await Promise.race([
       promise,
       new Promise((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error("provider.stream hung waiting for an event")),
-          ms,
-        );
+        timer = setTimeout(() => reject(new Error(message)), ms);
       }),
     ]);
   } finally {
@@ -1546,6 +1549,7 @@ function useNodes(...nodes) {
 
 const SECOND_NODE = {
   agentId: "22222222-2222-4222-8222-222222222222",
+  controlId: "55555555-5555-4555-8555-555555555555",
   key: Buffer.alloc(32, 4),
   name: "Second node",
   interactive: true,
@@ -1596,11 +1600,19 @@ test("multi-node opt-in rejects invalid pins rather than falling back to the leg
     await assert.rejects(provider.abort(SESSION_ID), /conversation id/i);
     assert.deepEqual(calls, []);
     assert.deepEqual(await provider.workspaces(), {
-      nodes: [{ id: AGENT_ID, name: h.node.name }],
+      nodes: [{ id: AGENT_ID, name: h.node.name, online: true }],
     });
     assert.equal((await provider.list()).length, 1);
     await h.writeCredentials(Buffer.alloc(32, 2));
-    await assert.rejects(provider.list());
+    assert.deepEqual(await provider.workspaces(), {
+      nodes: [{ id: AGENT_ID, name: h.node.name, online: false }],
+    });
+    await assert.rejects(provider.list(), /no mesh node available/i);
+    await writeFile(h.credentialsPath, "PRIVATE_MALFORMED_CREDENTIAL");
+    await assert.rejects(provider.list(), /no mesh node available/i);
+    await assert.rejects(provider.directories(AGENT_ID), {
+      message: "unable to load isolated control credentials",
+    });
   });
 });
 
@@ -1616,7 +1628,7 @@ test("same Pi UUID on two signed nodes has stable distinct opaque ids and indepe
       assert.equal(first.cwd, a.cwd);
       assert.equal(second.cwd, b.cwd);
       assert.match(second.title, /Second node/);
-      for (const raw of [SESSION_ID, b.record.id, b.node.id, CONTROL_ID])
+      for (const raw of [SESSION_ID, b.record.id, b.node.id, b.node.controlId])
         assert.ok(!second.id.includes(raw));
       useNodes(b.node, a.node);
       assert.deepEqual(
@@ -1672,11 +1684,151 @@ test("same Pi UUID on two signed nodes has stable distinct opaque ids and indepe
       );
       await b.server.stop();
       assert.deepEqual(await provider.list(), [first]);
+      assert.deepEqual((await provider.workspaces()).nodes, [
+        { id: b.node.id, name: b.node.name, online: false },
+        { id: a.node.id, name: a.node.name, online: true },
+      ]);
+      calls.length = 0;
       await assert.rejects(provider.send(second.id, "no fallback"));
+      assert.deepEqual(
+        calls.map((c) => c.skill),
+        ["process.list"],
+      );
+      await provider.send(first.id, "still online");
+      assert.deepEqual(
+        a.commands.map((c) => c.message),
+        ["still online"],
+      );
+
+      // A replacement port forward is not a new job or a new conversation.
+      const { port } = await b.server.start();
+      const recovered = { ...b.node, port, name: "Restored" };
+      useNodes(a.node, recovered);
+      assert.deepEqual((await provider.workspaces()).nodes[1], {
+        id: b.node.id,
+        name: "Restored",
+        online: true,
+      });
+      assert.deepEqual(
+        (await provider.list()).map((r) => r.id),
+        [first.id, second.id],
+      );
+      await provider.send(second.id, "reconnected");
+      assert.deepEqual(
+        b.commands.filter((c) => c.type === "prompt").map((c) => c.message),
+        ["only B", "reconnected"],
+      );
       useNodes(a.node);
       await assert.rejects(provider.abort(second.id), /conversation id/i);
-      assert.deepEqual(a.commands, []);
+      assert.equal(a.commands.length, 1);
     });
+  });
+});
+
+test("a stalled forward is bounded for both listings and never blocks another signed conversation", async () => {
+  await withHarness({}, async (a) => {
+    await withHarness(SECOND_NODE, async (b) => {
+      useNodes(b.node, a.node);
+      const [second, first] = await provider.list();
+      const pending = Promise.withResolvers();
+      const probes = [];
+      const stalled = createServer(async (req) => {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        probes.push(JSON.parse(body).params.message.parts[0].data);
+        pending.resolve();
+        // A dead tunnel can still accept local connections without replying.
+      });
+      await new Promise((resolve) => stalled.listen(0, "127.0.0.1", resolve));
+      try {
+        useNodes({ ...b.node, port: stalled.address().port }, a.node);
+        let listed = false;
+        const listings = Promise.all([
+          provider.list(),
+          provider.workspaces(),
+        ]).then((result) => {
+          listed = true;
+          return result;
+        });
+        await withDeadline(
+          pending.promise,
+          2_000,
+          "listing must probe the configured forward",
+        );
+        await provider.send(first.id, "still responsive");
+        assert.equal(
+          listed,
+          false,
+          "healthy send must not wait for stalled listings",
+        );
+        assert.deepEqual(
+          a.commands.map((c) => c.message),
+          ["still responsive"],
+        );
+        assert.deepEqual(
+          await withDeadline(
+            listings,
+            2_000,
+            "a stalled forward held healthy listings past the budget",
+          ),
+          [
+            [first],
+            {
+              nodes: [
+                { id: b.node.id, name: b.node.name, online: false },
+                { id: a.node.id, name: a.node.name, online: true },
+              ],
+            },
+          ],
+        );
+        assert.deepEqual(
+          probes,
+          Array(2).fill({ skill: "process.list", input: {} }),
+        );
+        // A forward aimed at a different signed agent cannot inherit B's authority.
+        useNodes({ ...b.node, port: a.port }, a.node);
+        await assert.rejects(provider.send(second.id, "wrong forward"));
+        assert.equal(a.commands.length, 1);
+        assert.deepEqual(b.commands, []);
+      } finally {
+        stalled.closeAllConnections();
+        await new Promise((resolve) => stalled.close(resolve));
+      }
+    });
+  });
+});
+
+test("list limits fan-out to four parallel signed probes and still reaches later nodes", async (t) => {
+  await withHarness({}, async (h) => {
+    useNodes(h.node);
+    const [expected] = await provider.list();
+    const fetch = globalThis.fetch;
+    let inFlight = 0;
+    let peak = 0;
+    let requests = 0;
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      requests++;
+      peak = Math.max(peak, ++inFlight);
+      try {
+        const response = await fetch(url, init);
+        // Simulate overlapping slow forwards, without bypassing signature checks.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return response;
+      } finally {
+        inFlight--;
+      }
+    });
+    useNodes(
+      ...Array.from({ length: 5 }, (_, i) => ({ ...h.node, id: `other-${i}` })),
+      h.node,
+    );
+    const listing = provider.list();
+    assert.deepEqual(
+      await withDeadline(listing, 4_000, "probe workers did not drain"),
+      [expected],
+    );
+    assert.equal(requests, 6);
+    assert.equal(peak, 4, "bounded parallel probes per listing");
   });
 });
 

@@ -104,8 +104,11 @@ Default export object:
 
 ### Workspace methods (multi-node only)
 
-- `workspaces()` -> `{ nodes: [{ id, name }] }` lists configured destinations,
-  not a reachability check. Pass the exact node `id` to the methods below.
+- `workspaces()` -> `{ nodes: [{ id, name, online?: boolean }] }` lists all
+  configured destinations in order, even when none is reachable. This provider
+  sets `online` from a fresh signed `process.list`: an empty listing counts as
+  online; a timeout, unavailable credential or refused listing does not. This
+  is a snapshot, not an execution grant. Pass the exact node `id` below.
 - `directories(node, path?)` -> `{ directories: [{ name, path }] }` calls
   `workspace.list` with `{}` for roots or `{ path }` for one directory level.
 - `createDirectory(node, parent, name)` -> `{ directory: { name, path } }`
@@ -145,7 +148,7 @@ Set `POCKET_MESH_NODES` in the **server** environment to a nonempty JSON array:
     "name": "Node B",
     "host": "127.0.0.1",
     "port": 7331,
-    "controlId": "44444444-4444-4444-8444-444444444444",
+    "controlId": "55555555-5555-4555-8555-555555555555",
     "credentialsPath": "/tmp/pocket-test-b/.pi-mesh/control-credentials.json"
   }
 ]
@@ -164,9 +167,31 @@ through a presence lease. Pocket must restrict access to trusted viewers. All
 chat operations, including decisions, recheck the selected live job. Session
 ids are opaque, deterministic lookup keys scoped to agent, control, job and Pi
 session, not credentials. They survive a Pocket restart or reordering the
-nodes, not replacing the job. Listings query nodes concurrently, omit failed
-nodes when another responds, and fail if none responds. A conversation contacts
-only its configured node and never falls back to another node or local Pi.
+nodes, changing a label or moving a forward, not replacing the job.
+
+`list()` and `workspaces()` each probe up to four nodes concurrently with a
+one-second network timeout per multi-node `process.list`. `list()` omits
+unavailable nodes and fails if none responds successfully. Neither method
+caches jobs. A conversation checks only its configured node, without waiting
+for inventory or falling back to another node or local Pi. After a disconnect,
+restore the forward and refresh. Never replay a write whose outcome is unknown.
+
+### Loopback SSH forwards
+
+Pair each disposable agent independently and use its own isolated credential
+file **on the Pocket server**. Keep the agent peer id and paired control id
+from that pairing; neither the SSH host nor the local port identifies a job.
+For example, with each agent listening on its own `127.0.0.1:7330`, run these
+in separate terminals on the Pocket server using verified SSH host keys:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7330:127.0.0.1:7330 node-a
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7331:127.0.0.1:7330 node-b
+```
+
+Use the **local** ports in `POCKET_MESH_NODES` as above. Keep both ends on
+loopback; do not expose the listeners or forward a production credential store.
+SSH secures the link, not the Pocket user interface or a compromised endpoint.
 
 ## Legacy pinned environment (omit `POCKET_MESH_NODES`)
 
@@ -224,7 +249,8 @@ Rebuild the agent after changing its skills. The tests use real loopback
 `HttpAgentServer` instances, signed control credentials, temporary workspaces
 and `JobManager` with a fixture Pi job handle. They verify the exact browse,
 create and promptless start requests, fresh job confirmation, first send,
-closed gates and lost acknowledgements alongside multi-node chat, job-bound
+closed gates and lost acknowledgements alongside multi-node chat, bounded
+probes, disconnect and recovery, misdirected forwards, job-bound
 model selection and readback, owner queue snapshots and enqueue dispositions,
 automatic follow-ups through settlement and durable refresh, retries, sanitized
 terminal errors, owner decisions, delegate filtering and ungated abort.

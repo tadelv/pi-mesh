@@ -32,6 +32,8 @@ const HISTORY_MAX_MESSAGES = 200;
 const HISTORY_MAX_TEXT_CHARS = 4_000;
 const MAX_STEER_TEXT_BYTES = 4_096;
 const MAX_ID_CHARS = 256;
+const NODE_LIST_CONCURRENCY = 4;
+const NODE_LIST_TIMEOUT_MS = 1_000;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -151,12 +153,9 @@ async function selectControlCredential(env, authPath) {
   let entries;
   try {
     entries = await loadControlCredentials({ path: authPath });
-  } catch (error) {
-    throw new ProviderError(
-      `unable to load isolated control credentials: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
+  } catch {
+    // File and JSON errors can include the path or credential contents.
+    throw new ProviderError("unable to load isolated control credentials");
   }
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new ProviderError(
@@ -306,12 +305,10 @@ function assertConversationId(id, config) {
  * running, and the sole running job claiming that session.
  */
 async function listJobs(config) {
-  const result = await callAgent(
-    targetOf(config),
-    "process.list",
-    {},
-    callOptions(config),
-  );
+  const options = callOptions(config);
+  // A local SSH forward can accept the connection but never return a reply.
+  if (config.scope) options.timeoutMs = NODE_LIST_TIMEOUT_MS;
+  const result = await callAgent(targetOf(config), "process.list", {}, options);
   if (!isObject(result) || !Array.isArray(result.jobs)) {
     throw new ProviderError("process.list returned a malformed job listing");
   }
@@ -419,6 +416,27 @@ async function nodeSessions(node) {
         jobs.filter((j) => j?.job_id === job.job_id).length === 1,
     )
     .map((job) => sessionInfo(config, job));
+}
+
+// Bound each inventory independently. A conversation never queues behind it:
+// liveConfig always rechecks just its own node, never these display results.
+async function nodeInventory() {
+  const nodes = workspaceNodes();
+  const pending = nodes.entries();
+  const results = [];
+  async function worker() {
+    for (const [index, node] of pending) {
+      const { peerId: id, name } = node;
+      try {
+        const sessions = await nodeSessions(node);
+        results[index] = { id, name, online: true, sessions };
+      } catch {
+        results[index] = { id, name, online: false, sessions: [] };
+      }
+    }
+  }
+  await Promise.all(nodes.slice(0, NODE_LIST_CONCURRENCY).map(worker));
+  return results;
 }
 
 function isOwnerDecision(item, config) {
@@ -849,7 +867,11 @@ async function writeOnce(config, skill, input, confirm) {
 const provider = {
   async workspaces() {
     return {
-      nodes: workspaceNodes().map(({ peerId, name }) => ({ id: peerId, name })),
+      nodes: (await nodeInventory()).map(({ id, name, online }) => ({
+        id,
+        name,
+        online,
+      })),
     };
   },
 
@@ -910,12 +932,10 @@ const provider = {
 
   async list() {
     if (process.env.POCKET_MESH_NODES !== undefined) {
-      const results = await Promise.allSettled(
-        workspaceNodes().map(nodeSessions),
-      );
-      const online = results.filter((r) => r.status === "fulfilled");
-      if (!online.length) throw results[0].reason;
-      return online.flatMap((r) => r.value);
+      const results = await nodeInventory();
+      if (!results.some((node) => node.online))
+        throw new ProviderError("no mesh node available");
+      return results.flatMap((node) => node.sessions);
     }
     const config = await readConfig();
     return [sessionInfo(config, verifyLiveJob(config, await listJobs(config)))];

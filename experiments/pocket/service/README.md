@@ -10,14 +10,15 @@ own separately secured loopback transport. Do not expose this port on a LAN.
 node experiments/pocket/service/agent.mjs /absolute/path/to/agent.json
 ```
 
-Prepare these paths first. Example `agent.json` (all fields required, no
-extras; substitute your own UUIDv4 identities and unused port):
+Prepare these paths first. Example `agent.json` (only `maxJobs` is optional;
+no extras; substitute your own UUIDv4 identities and unused port):
 
 ```json
 {
   "name": "Node A",
   "peerId": "11111111-1111-4111-8111-111111111111",
   "port": 7471,
+  "maxJobs": 10,
   "workspaceRoot": "/srv/projects",
   "sessionsRoot": "/srv/pocket-a/sessions",
   "piBinary": "/opt/bin/pi",
@@ -53,10 +54,21 @@ extras; substitute your own UUIDv4 identities and unused port):
   grants **code execution as the service user**. Workspace checks select
   projects, not a sandbox. The ordinary local card and handshake remain public.
 
-Wait for `Pocket agent ready on 127.0.0.1:<port>`. Up to two managed jobs can
-run concurrently. Send SIGTERM or SIGINT for listener and job shutdown. Avoid
-SIGKILL: detached child processes can survive it. No job map survives restart.
+Wait for `Pocket agent ready on 127.0.0.1:<port>`. `maxJobs` is an integer
+from 1 through 64, default **10** (previously fixed at 2). It caps concurrent
+jobs on this node, including idle and stopping jobs. The separate per-peer
+start limit of six in 60 seconds still applies. Restart to change the cap.
+Send SIGTERM or SIGINT for listener and job shutdown. Avoid SIGKILL: detached
+child processes can survive it. No job map survives restart.
+
+**Archive** is reversible hiding in Pocket, not a way to free capacity. Use
+**Stop** (`process.stop`) to release a slot when the job exits. Pi keeps saved
+history. A job stopped before its first turn was saved cannot be resumed.
+Resume opens the saved conversation under a new interactive job id; close any
+other writer first to avoid corrupting history. See [ADR 0029](../../../docs/adr/0029-pocket-session-lifecycle.md).
 
 Run `node --test experiments/pocket/service/agent.test.mjs` after building.
 Tests use the built signed control client and a temporary Pi RPC fixture; they
-need no real Pi credentials, deployment or discovery.
+need no real Pi credentials, deployment or discovery. Set
+`POCKET_TEST_FULL_CAPACITY=1` to exercise all ten default slots and refusal
+of the eleventh job; this waits one minute for the start-rate window.

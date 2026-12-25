@@ -103,6 +103,7 @@ test("refuses unsafe startup before listening, without disclosing configuration 
   for (const change of [
     { host: "0.0.0.0" },
     { port: 0 },
+    ...[0, -1, 65, 1.5, "10", null, true].map((maxJobs) => ({ maxJobs })),
     { controlId: "*" },
     { stateDir: undefined },
     { workspaceRoot: "relative" },
@@ -110,7 +111,7 @@ test("refuses unsafe startup before listening, without disclosing configuration 
     { credentialsPath: `${file}.missing` },
   ]) {
     save(file, { ...config, ...change });
-    refuse(`reject ${Object.keys(change)[0]}`);
+    refuse(`reject ${JSON.stringify(change)}`);
   }
   save(file, config);
   chmodSync(config.credentialsPath, 0o640);
@@ -133,35 +134,101 @@ test("refuses unsafe startup before listening, without disclosing configuration 
   refuse("credential symlink rejected");
 });
 
+async function startService(t, maxJobs) {
+  const { file, env, config, entry } = await fixture(t);
+  if (maxJobs !== undefined) save(file, { ...config, maxJobs });
+  const { port, peerId, controlId } = config;
+  const child = spawn(process.execPath, [runner, file], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = once(child, "close");
+  let output = "";
+  for (const pipe of [child.stdout, child.stderr])
+    pipe.on("data", (data) => {
+      output += data;
+    });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill("SIGTERM");
+    await closed;
+  });
+  await Promise.race([once(child.stdout, "data"), closed]);
+  assert.equal(
+    output,
+    `Pocket agent ready on ${host}:${port}\n`,
+    `startup with maxJobs ${maxJobs ?? "omitted"}`,
+  );
+  const target = { host, port, peerId, credential: entry.credential };
+  const options = { controlId, redirect: "error" };
+  const call = (skill, input = {}) => callAgent(target, skill, input, options);
+  return {
+    child,
+    closed,
+    output: () => output,
+    call,
+    config,
+    entry,
+    target,
+    options,
+  };
+}
+
+for (const maxJobs of [undefined, 1, 64]) {
+  test(
+    `signed spawn capacity with maxJobs ${maxJobs ?? "omitted"}`,
+    { timeout: 85000 },
+    async (t) => {
+      const { call, config } = await startService(t, maxJobs);
+      const start = () =>
+        call("process.spawn", {
+          project: "capacity",
+          cwd: config.workspaceRoot,
+          interactive: true,
+        });
+      const first = await start();
+      if (maxJobs === 1) {
+        await assert.rejects(
+          start(),
+          { code: -32104 },
+          "configured capacity blocks a second job",
+        );
+        await call("process.stop", { job_id: first.job_id });
+        assert.notEqual(
+          (await start()).job_id,
+          first.job_id,
+          "stop frees the slot",
+        );
+        return;
+      }
+      const full =
+        maxJobs === undefined && process.env.POCKET_TEST_FULL_CAPACITY === "1";
+      const count = full ? 10 : 3;
+      for (let i = 1; i < count; i++) {
+        // Split 5+5 so even the eleventh attempt is within the six-start rate limit.
+        if (i === 5) await new Promise((resolve) => setTimeout(resolve, 61000));
+        await start();
+      }
+      assert.equal((await call("process.list")).jobs.length, count);
+      if (full) {
+        await assert.rejects(start(), {
+          code: -32104,
+          message: "Maximum concurrent jobs exceeded",
+        });
+      }
+    },
+  );
+}
+
 test(
   "signed loopback browse, exact control gate, fixture spawn and SIGTERM",
   { timeout: 20000 },
   async (t) => {
-    const { file, env, config, entry } = await fixture(t);
-    const { port, peerId, controlId, workspaceRoot, stateDir } = config;
+    const { child, closed, output, call, config, entry, target, options } =
+      await startService(t);
+    const { port, controlId, workspaceRoot, stateDir } = config;
     const cwd = join(workspaceRoot, "one");
     mkdirSync(cwd);
-    const child = spawn(process.execPath, [runner, file], {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const closed = once(child, "close");
-    let output = "";
-    for (const pipe of [child.stdout, child.stderr])
-      pipe.on("data", (data) => {
-        output += data;
-      });
-    t.after(async () => {
-      if (child.exitCode === null && child.signalCode === null)
-        child.kill("SIGTERM");
-      await closed;
-    });
-    await Promise.race([once(child.stdout, "data"), closed]);
-    assert.equal(output, `Pocket agent ready on ${host}:${port}\n`);
-    const target = { host, port, peerId, credential: entry.credential };
-    const options = { controlId, redirect: "error" };
-    const call = (skill, input = {}) =>
-      callAgent(target, skill, input, options);
     assert.deepEqual(await call("mesh.peers"), { peers: [] });
     assert.deepEqual(await call("workspace.list"), {
       directories: [{ name: "workspace", path: workspaceRoot }],
@@ -237,6 +304,6 @@ test(
     child.kill("SIGTERM");
     assert.deepEqual(await closed, [0, null]);
     assert.equal(readFileSync(join(cwd, "ended"), "utf8"), String(job.pid));
-    assert.equal(output, `Pocket agent ready on ${host}:${port}\n`);
+    assert.equal(output(), `Pocket agent ready on ${host}:${port}\n`);
   },
 );

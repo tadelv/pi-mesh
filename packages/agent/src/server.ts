@@ -936,16 +936,16 @@ export class HttpAgentServer implements AgentServer {
         }
       }
       this.gateExecution(call.skill, principal.id);
-      // ADRs 0026–0028: TLS or actual loopback before any handler runs.
-      const emptyStart =
-        call.skill === "process.spawn" &&
+      // ADRs 0026–0029: TLS or actual loopback before any handler runs.
+      const interactiveStart =
         typeof call.input === "object" &&
         call.input !== null &&
         "interactive" in call.input &&
         call.input.interactive === true &&
-        !("prompt" in call.input);
+        (call.skill === "session.resume" ||
+          (call.skill === "process.spawn" && !("prompt" in call.input)));
       if (
-        (emptyStart || CONFIDENTIAL_SKILLS.includes(call.skill)) &&
+        (interactiveStart || CONFIDENTIAL_SKILLS.includes(call.skill)) &&
         !this.confidential(incoming)
       ) {
         throw new PiMeshError(

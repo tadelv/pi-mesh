@@ -53,7 +53,13 @@ async function configure() {
   check(process.argv.length === 3);
   const file = privatePath(process.argv[2]);
   const config = JSON.parse(readFileSync(file, "utf8"));
-  check(Object.keys(config).length === fields.length);
+  if (!Object.hasOwn(config, "maxJobs")) config.maxJobs = 10;
+  check(Object.keys(config).length === fields.length + 1);
+  check(
+    Number.isInteger(config.maxJobs) &&
+      config.maxJobs >= 1 &&
+      config.maxJobs <= 64,
+  );
   for (const field of fields) {
     check(Object.hasOwn(config, field));
     const value = config[field];
@@ -115,7 +121,7 @@ async function serve(config) {
   const spawn = createPiSpawner({ ...paths, readinessTimeoutMs: 25_000 });
   let stopping = false;
   const jobs = new JobManager({
-    maxJobs: 2,
+    maxJobs: config.maxJobs,
     spawnJob(spec, report) {
       // An in-flight resume can finish its asynchronous lookup after shutdown.
       if (stopping) throw new Error("Pocket agent stopping");

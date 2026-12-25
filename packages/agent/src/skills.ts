@@ -732,6 +732,22 @@ export function createSkillRegistry(
         "session.resume requires acknowledge_concurrent_writers: true; a running external Pi TUI can corrupt the session file",
       );
     }
+    const interactive = input.interactive;
+    if (interactive !== undefined && typeof interactive !== "boolean") {
+      throw new PiMeshError(
+        -32602,
+        "session.resume interactive must be a boolean",
+      );
+    }
+    if (interactive) {
+      requireControlPrincipal(input, "session.resume");
+      if (!workspace.explicit) {
+        throw new PiMeshError(
+          -32004,
+          "interactive session.resume requires an explicit workspace",
+        );
+      }
+    }
     const matches = await sessions.findSessionPaths(sessionId);
     if (matches.length !== 1) {
       throw new PiMeshError(
@@ -742,6 +758,15 @@ export function createSkillRegistry(
       );
     }
     const found = matches[0]!;
+    if (
+      interactive &&
+      !found.parsed.entries.some((entry) => entry.type === "message")
+    ) {
+      throw new PiMeshError(
+        ErrorCode.UnknownSession,
+        "interactive session.resume requires a saved turn",
+      );
+    }
     let sessionFile: string;
     let cwd: string;
     try {
@@ -793,6 +818,7 @@ export function createSkillRegistry(
         cwd,
         name: "resume",
         sessionFile,
+        ...(interactive ? { interactive: true } : {}),
       });
       if (record.sessionId !== sessionId) {
         await jobs.stop(record.id).catch(() => undefined);

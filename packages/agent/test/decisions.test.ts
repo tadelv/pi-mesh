@@ -36,6 +36,7 @@ import {
   createSkillRegistry,
   JobManager,
   parseSpawnPolicy,
+  sessionDirectory,
   SessionPresence,
   signedHeaders,
   type JobReporter,
@@ -103,8 +104,11 @@ type RpcResponse = {
 
 function fixtureSource(): string {
   return `#!/usr/bin/env node
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+const resumeIndex = process.argv.indexOf("--session");
+const sessionFile = resumeIndex === -1 ? join(process.cwd(), "session.jsonl") : process.argv[resumeIndex + 1];
+const sessionId = resumeIndex === -1 ? ${JSON.stringify(SESSION_ID)} : JSON.parse(readFileSync(sessionFile, "utf8").split("\\n")[0]).id;
 let input = "";
 const write = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 const response = (id, value) => write({ type: "response", id, ...value });
@@ -129,8 +133,8 @@ process.stdin.on("data", (chunk) => {
           command: "get_state",
           success: true,
           data: {
-            sessionId: ${JSON.stringify(SESSION_ID)},
-            sessionFile: join(process.cwd(), "session.jsonl"),
+            sessionId,
+            sessionFile,
           },
         });
       } else if (command.type === "prompt") {
@@ -202,12 +206,17 @@ type Harness = {
   port: number;
   project: string;
   root: string;
+  sessionsRoot: string;
   credentialsPath: string;
   stop: () => Promise<void>;
 };
 
 async function startHarness(
-  options: { policyValue?: string; confidential?: boolean } = {},
+  options: {
+    policyValue?: string;
+    confidential?: boolean;
+    implicitWorkspace?: boolean;
+  } = {},
 ): Promise<Harness> {
   const parent = await realpath(
     await mkdtemp(join(tmpdir(), "pi-mesh-decisions-")),
@@ -243,7 +252,7 @@ async function startHarness(
   const skillRegistry = createSkillRegistry({
     jobs,
     presence,
-    workspaceRoot: root,
+    workspaceRoot: options.implicitWorkspace ? "" : root,
     runsTmp: root,
     sessionsRoot,
   });
@@ -267,6 +276,7 @@ async function startHarness(
     port: address.port,
     project,
     root,
+    sessionsRoot,
     credentialsPath,
     stop: async () => {
       await server.stop();
@@ -508,6 +518,148 @@ function classify(
     ...(jobId === undefined ? {} : { job_id: jobId }),
   });
 }
+
+describe("signed interactive resume", () => {
+  const input = {
+    session_id: SESSION_ID,
+    acknowledge_concurrent_writers: true,
+    interactive: true,
+  };
+
+  async function saveSession(h: Harness, withTurn = true) {
+    const dir = sessionDirectory(h.project, h.sessionsRoot);
+    await mkdir(dir, { recursive: true });
+    const file = join(dir, `${SESSION_ID}.jsonl`);
+    const timestamp = new Date().toISOString();
+    const header = {
+      type: "session",
+      version: 3,
+      id: SESSION_ID,
+      timestamp,
+      cwd: h.project,
+    };
+    const turn = {
+      type: "message",
+      id: "00000001",
+      parentId: null,
+      timestamp,
+      message: { role: "user", content: "first turn", timestamp: Date.now() },
+    };
+    await writeFile(
+      file,
+      `${JSON.stringify(header)}\n${withTurn ? JSON.stringify(turn) + "\n" : ""}`,
+    );
+    return file;
+  }
+
+  it("opens the saved file on a fresh owner job without prompting and holds its next dialog for the owner", async () => {
+    const h = await startHarness();
+    const call = (skill: string, args: Record<string, unknown>) =>
+      post(h.port, owner, sendMessage(skill, args));
+    try {
+      const original = await spawnInteractive(h, "first turn");
+      const file = await saveSession(h);
+      expect(
+        (await call("process.stop", { job_id: original })).error,
+      ).toBeUndefined();
+      const resumed = await call("session.resume", input);
+      expect(resumed.error).toBeUndefined();
+      const { job_id } = skillResult(resumed);
+      expect(job_id).not.toBe(original);
+      expect(skillResult(resumed)).toMatchObject({ session_id: SESSION_ID });
+      const job = h.jobs.list().find((item) => item.id === job_id)!;
+      expect(job).toMatchObject({
+        interactive: true,
+        originKind: "control",
+        peerId: OWNER_ID,
+        cwd: h.project,
+      });
+      expect(
+        job.argv.slice(
+          job.argv.indexOf("--session"),
+          job.argv.indexOf("--session") + 2,
+        ),
+      ).toEqual(["--session", file]);
+      expect(await ledger(h.project, "accepted-prompts.jsonl")).toEqual([
+        "first turn",
+      ]);
+      expect((await call("session.resume", input)).error?.code).toBe(-32107);
+      expect(
+        (await call("session.steer", { job_id, message: "ASK confirm" })).error,
+      ).toBeUndefined();
+      const decision = await waitDecision(h, owner, job_id);
+      expect(decision.authority).toBe("owner");
+      expect((await listDecisions(h, stranger)).decisions).toEqual([]);
+      const answer = await respond(
+        h,
+        owner,
+        decision.handle,
+        { kind: "confirm", value: true },
+        job_id,
+      );
+      expect(skillResult(answer).receipt.outcome).toBe("answered");
+      await waitFor(
+        async () =>
+          (await ledger(h.project, "responses.jsonl")).some((r) => r.confirmed),
+        "owner answer on resumed pipe",
+      );
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it.each([
+    ["execution grant", { policyValue: OWNER_ID }, stranger, {}, -32102],
+    ["paired control", {}, swarmCaller, { _principalKind: "control" }, -32100],
+    ["confidential connection", { confidential: false }, owner, {}, -32110],
+    ["explicit workspace", { implicitWorkspace: true }, owner, {}, -32004],
+    ["boolean opt-in", {}, owner, { interactive: "true" }, -32602],
+    [
+      "writer acknowledgement",
+      {},
+      owner,
+      { acknowledge_concurrent_writers: false },
+      -32602,
+    ],
+    ["saved turn", {}, owner, {}, -32101],
+  ] as const)(
+    "requires %s before starting a writer",
+    async (clause, options, signer, extra, code) => {
+      const h = await startHarness(options);
+      try {
+        await saveSession(h, clause !== "saved turn");
+        const response = await post(
+          h.port,
+          signer,
+          sendMessage("session.resume", { ...input, ...extra }),
+        );
+        expect(response.error?.code, clause).toBe(code);
+        expect(h.jobs.list()).toHaveLength(0);
+      } finally {
+        await h.stop();
+      }
+    },
+  );
+
+  it("keeps unattended swarm resume available without confidential transport", async () => {
+    const h = await startHarness({ confidential: false });
+    try {
+      await saveSession(h);
+      const resumed = await post(
+        h.port,
+        swarmCaller,
+        sendMessage("session.resume", { ...input, interactive: false }),
+      );
+      expect(resumed.error).toBeUndefined();
+      expect(h.jobs.list()[0]).toMatchObject({
+        interactive: false,
+        originKind: "peer",
+      });
+    } finally {
+      await h.stop();
+    }
+  });
+});
 
 describe("M2 interactive job decisions", () => {
   it("keeps default immediate cancellation, requires paired-control opt-in, answers real confirm/select/input once with owner attribution and no response text", async () => {

@@ -66,7 +66,7 @@ Each skill also declares its **exposure**:
 | `session.steer` | **gated on the spawn policy** | `{ job_id (mesh id, not PID), message (≤4096 UTF-8 bytes) }` | Pi RPC response; refused with `-32102` when closed; for a remote known job whose Pi session lease is inactive/unregistered/expired, refused with `-32100` unless the caller is the job's verified paired-control origin with the current grant (active leases retain collaboration) |
 | `session.queue` | **gated**, confidential, paired job owner only | `{ job_id }` | `{ busy: boolean, steering: string[], followUp: string[] }` |
 | `session.enqueue` | **gated**, confidential, paired job owner only | `{ job_id, mode: "steer" \| "followUp", message }` | `{ disposition: "queued" \| "started" \| "handled" }` |
-| `session.resume` | **gated on the spawn policy** | `{ session_id, acknowledge_concurrent_writers: true }` | `{ job_id, pid, session_id }`; refused with `-32102` when closed |
+| `session.resume` | **gated on the spawn policy** | `{ session_id, acknowledge_concurrent_writers: true, interactive? }` | `{ job_id, pid, session_id }`; refused with `-32102` when closed. `interactive: true` additionally requires a paired control, confidential transport and explicit workspace (ADR 0029) |
 | `session.abort` | peer (ungated) | `{ job_id (mesh id, not PID) }` | Pi RPC response |
 | `workspace.list` | **gated**, paired control, confidential transport, explicit workspace | `{}` or `{ path }` | `{ directories: [{ name, path }] }` (configured roots or immediate child directories) |
 | `workspace.create` | **gated**, paired control, confidential transport, explicit workspace | `{ parent, name }` | `{ directory: { name, path } }`; creates one new directory, never starts Pi |
@@ -234,6 +234,27 @@ ordinary spawn is never exposed by these skills (`-32004` if unconfigured).
   or `session.list` row until a turn persists. Use the returned `job_id` for
   the first `session.steer`, not a second spawn.
 
+### Interactive resume and Pocket lifecycle (ADR 0029)
+
+`session.resume` accepts an optional boolean `interactive` (other types:
+`-32602`). Omitted or false preserves unattended resume, including the usual
+swarm execution grants and immediate dialog cancellation. True requires the
+same execution grant, paired control (`-32100` otherwise), TLS or actual
+loopback (`-32110`) and explicit workspace (`-32004`) as an empty interactive
+start. Every attempt still needs `acknowledge_concurrent_writers: true`.
+A live id alone cannot resume a conversation. Interactive resume requires a
+unique saved session with a durable `message` entry (`-32101` if absent or
+ambiguous); it never creates a replacement conversation.
+
+The agent opens the verified file without a prompt, returns the **same Pi
+session id and a new mesh job id**, and records the authenticated caller as
+owner of that job. New dialogs use the normal decision flow below. Old
+handles, queues and job overrides do not transfer. Stop the job with
+`process.stop`; its slot is freed on exit, not by aborting a turn. Pi retains
+the saved transcript. Pocket archive/unarchive only hides or reveals a pinned
+session in Pocket's private ledger. Neither operation stops a job, frees a
+slot, deletes history or calls a new mesh skill.
+
 ### Session presence (`session.presence`, local-only)
 
 ADR 0024's registration operation. It is served on the existing agent listener
@@ -313,10 +334,10 @@ M2 (ADR 0026) keeps pending Pi dialogs in bounded volatile daemon memory, bound
 to the live job instance and Pi request id behind a daemon handle. They are
 never persisted, never written to the transcript, and never published on
 `session.stream` or `mesh.watch`: only the caller allowed to list them can see
-them. Every job started without `process.spawn` `interactive: true` keeps the
-unattended behaviour: every Pi dialog is cancelled immediately. Interactive
-mode requires an explicit `interactive: true` from an authenticated paired
-control origin; a swarm-key peer origin is refused with `-32100` and
+them. Jobs started without `interactive: true` on `process.spawn` or
+`session.resume` keep the unattended behaviour: every Pi dialog is cancelled
+immediately. Interactive mode requires an explicit `interactive: true` from
+an authenticated paired control origin; a swarm-key peer origin is refused with `-32100` and
 swarm-started jobs (including `mesh.handoff`) never wait for a human.
 
 All three skills are ordinary **gated** execution skills: they meet the one
@@ -1009,7 +1030,7 @@ once a transport exists to carry it.
 | `-32107` | `PI_MESH_JOB_NOT_RUNNING` | The named job is tracked but not running |
 | `-32108` | `PI_MESH_UNKNOWN_RUN` | Unknown run id (no retained artifact claims it) |
 | `-32109` | `PI_MESH_RUN_CONTROL_UNAVAILABLE` | Run control unavailable: no inbox, closed inbox, an unrecognised **per-run** shape, a terminal steer, or an installed version outside the pin |
-| `-32110` | `PI_MESH_CONFIDENTIAL_REQUIRED` | Owner queue operations, interactive decisions, workspace selection/creation and empty interactive start require a confidential transport (TLS or loopback) |
+| `-32110` | `PI_MESH_CONFIDENTIAL_REQUIRED` | Owner queue operations, interactive decisions, workspace selection/creation, empty interactive start and interactive resume require a confidential transport (TLS or loopback) |
 | `-32111` | `PI_MESH_DECISION_UNKNOWN` | Decision handle unknown, expired, retired, or bound to a different job |
 | `-32112` | `PI_MESH_DECISION_ALREADY_RESOLVED` | Decision handle already answered/cancelled (race or duplicate answer) |
 | `-32113` | `PI_MESH_SESSION_NOT_BUSY` | `session.enqueue` found Pi was not streaming and sent no prompt |

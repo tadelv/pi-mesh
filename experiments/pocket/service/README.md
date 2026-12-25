@@ -1,0 +1,62 @@
+# Dedicated Pocket loopback agent
+
+Run **one foreground process per node** from a built pi-mesh checkout (Node
+22.19+ on POSIX). This starts only the mesh HTTP agent, not Pocket, a control
+plane, mDNS or a pairing service. It never joins an existing swarm. It binds
+only `127.0.0.1`; there is no bind-address option. A remote node needs its
+own separately secured loopback transport. Do not expose this port on a LAN.
+
+```sh
+node experiments/pocket/service/agent.mjs /absolute/path/to/agent.json
+```
+
+Prepare these paths first. Example `agent.json` (all fields required, no
+extras; substitute your own UUIDv4 identities and unused port):
+
+```json
+{
+  "name": "Node A",
+  "peerId": "11111111-1111-4111-8111-111111111111",
+  "port": 7471,
+  "workspaceRoot": "/srv/projects",
+  "sessionsRoot": "/srv/pocket-a/sessions",
+  "piBinary": "/opt/bin/pi",
+  "credentialsPath": "/srv/pocket-a/control-credentials.json",
+  "controlId": "44444444-4444-4444-8444-444444444444",
+  "stateDir": "/srv/pocket-a/state"
+}
+```
+
+- Use dedicated, trusted paths. Config and credential files must be owned by
+  the runner, private (0600), regular and not links. Their immediate parents,
+  `stateDir` and `sessionsRoot` must be owner-private directories (0700).
+  Keep state, sessions and keys separate from the existing mesh and outside
+  the browsable workspace. As in the [Pocket provider](../README.md), the
+  credential must be **outside the account's real home**, even with a custom
+  `HOME`. Do not reuse the production credential store.
+- Supply an existing mesh credential file with exactly one matching entry:
+  `{"credentials":[{"controlId":"<exact controlId>","credential":"<canonical base64 of 32 random bytes>","pairedAt":"<ISO timestamp>"}]}`.
+  Provision a distinct credential per node privately, never in argv or the
+  config. The daemon generates only an unshared, in-memory swarm key on each
+  start. The built server reloads changed credentials; deleting the file
+  revokes subsequent signed calls. Keep it single-entry: extra pairings
+  added during runtime could access ordinary ungated skills, though only the
+  exact configured control ID gets the execution grant. Stop the service to
+  close existing streams and jobs before reprovisioning.
+- For Pocket's `POCKET_MESH_NODES`, use `id` = `peerId`, `host` = `127.0.0.1`,
+  the client-side port, `name`, `controlId` and the absolute path to the
+  corresponding private credential file on the **Pocket server**.
+- `piBinary` must be an absolute executable, optionally a trusted wrapper.
+  `HOME` is set to `stateDir` and `PI_CODING_AGENT_DIR` to `stateDir/agent`;
+  provision Pi there or configure the wrapper deliberately. Use a minimal
+  service environment: Pi inherits other non-mesh variables. The credential
+  grants **code execution as the service user**. Workspace checks select
+  projects, not a sandbox. The ordinary local card and handshake remain public.
+
+Wait for `Pocket agent ready on 127.0.0.1:<port>`. Up to two managed jobs can
+run concurrently. Send SIGTERM or SIGINT for listener and job shutdown. Avoid
+SIGKILL: detached child processes can survive it. No job map survives restart.
+
+Run `node --test experiments/pocket/service/agent.test.mjs` after building.
+Tests use the built signed control client and a temporary Pi RPC fixture; they
+need no real Pi credentials, deployment or discovery.

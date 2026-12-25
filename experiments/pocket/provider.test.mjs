@@ -1222,6 +1222,11 @@ test("signed stream reports one safe final error and history retains the same fa
     ],
     ["HTTP 429 PRIVATE_PROMPT", "Provider rate limit reached.", "turn_end"],
     ["invalid API key: SECRET", "Provider authentication failed.", "durable"],
+    [
+      '403: {"message":"Key limit exceeded (total limit). SECRET","metadata":{"limit_source":"openrouter_key_limit"}}',
+      "OpenRouter API key spending limit reached. Switch providers or review the key limit.",
+      "agent_end",
+    ],
   ]) {
     await withHarness({}, async (h) => {
       await provider.send(SESSION_ID, "try");

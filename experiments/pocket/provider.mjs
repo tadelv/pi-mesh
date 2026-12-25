@@ -554,6 +554,8 @@ function failureReason(detail) {
       )?.[1];
     return `DNS lookup failed for ${host?.toLowerCase() ?? "the model provider"}.`;
   }
+  if (/\bopenrouter_key_limit\b/i.test(text))
+    return "OpenRouter API key spending limit reached. Switch providers or review the key limit.";
   if (/\b429\b|rate[ _-]?limit|too many requests/i.test(text))
     return "Provider rate limit reached.";
   if (

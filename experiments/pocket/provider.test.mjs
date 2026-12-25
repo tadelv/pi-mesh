@@ -3,13 +3,12 @@
 // Run: node --test experiments/pocket/provider.test.mjs
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
   createAgentServer,
-  createSkillRegistry,
   getSessionStorageDir,
   JobManager,
   parseSpawnPolicy,
@@ -30,6 +29,7 @@ const logger = {
   error: () => undefined,
 };
 const ENV_KEYS = [
+  "POCKET_MESH_NODES",
   "POCKET_MESH_HOST",
   "POCKET_MESH_PORT",
   "POCKET_MESH_PEER_ID",
@@ -128,7 +128,9 @@ async function writeSession(sessionsRoot, cwd, id, content) {
 }
 
 async function setup(options = {}) {
-  const root = await mkdtemp(join(tmpdir(), "mesh-pocket-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "mesh-pocket-")));
+  const agentId = options.agentId ?? AGENT_ID;
+  const key = options.key ?? CONTROL_KEY;
   const homeDir = join(root, "home");
   const credentialsPath = join(homeDir, ".pi-mesh", "control-credentials.json");
   const project = options.project ?? "/fixture/project";
@@ -137,14 +139,14 @@ async function setup(options = {}) {
   await mkdir(cwd, { recursive: true });
   await mkdir(join(homeDir, ".pi-mesh"), { recursive: true, mode: 0o700 });
   await mkdir(sessionsRoot, { recursive: true });
-  const writeCredentials = async (key = CONTROL_KEY) => {
+  const writeCredentials = async (credential = key) => {
     await writeFile(
       credentialsPath,
       JSON.stringify({
         credentials: [
           {
             controlId: CONTROL_ID,
-            credential: key.toString("base64"),
+            credential: credential.toString("base64"),
             pairedAt: new Date().toISOString(),
           },
         ],
@@ -177,7 +179,7 @@ async function setup(options = {}) {
   const answers = [];
   const reports = [];
   let spawnCount = 0;
-  const state = { failNextCommand: false };
+  const state = { failNextCommand: false, sessionId: SESSION_ID };
   const jobs = new JobManager({
     spawnJob: (spec, report) => {
       spawnCount += 1;
@@ -187,7 +189,7 @@ async function setup(options = {}) {
         markReady = resolve;
       });
       queueMicrotask(() => {
-        report.session(SESSION_ID);
+        report.session(state.sessionId);
         markReady();
       });
       return {
@@ -215,22 +217,15 @@ async function setup(options = {}) {
   });
   const presence = new SessionPresence();
   if (options.otherOwner) presence.register(SESSION_ID, "fixture");
-  const skillRegistry = createSkillRegistry({
-    jobs,
-    presence,
-    workspaceRoot: root,
-    runsTmp: root,
-    sessionsRoot,
-  });
   const server = createAgentServer({
     host: "127.0.0.1",
     port: 0,
     swarmKey: SWARM_KEY,
-    identity: { peerId: AGENT_ID, name: "adapter-agent" },
+    identity: { peerId: agentId, name: "adapter-agent" },
     controlCredentials: [
       {
         controlId: CONTROL_ID,
-        credential: CONTROL_KEY.toString("base64"),
+        credential: key.toString("base64"),
         pairedAt: new Date().toISOString(),
       },
       {
@@ -240,7 +235,7 @@ async function setup(options = {}) {
       },
     ],
     jobs,
-    skillRegistry,
+    workspaceRoot: cwd,
     presence,
     sessionsRoot,
     runsTmp: root,
@@ -263,22 +258,13 @@ async function setup(options = {}) {
     const defaults = {
       POCKET_MESH_HOST: "127.0.0.1",
       POCKET_MESH_PORT: String(address.port),
-      POCKET_MESH_PEER_ID: AGENT_ID,
+      POCKET_MESH_PEER_ID: agentId,
       POCKET_MESH_JOB_ID: record.id,
       POCKET_MESH_SESSION_ID: SESSION_ID,
       POCKET_MESH_HOME: homeDir,
     };
-    for (const key of [
-      "POCKET_MESH_HOST",
-      "POCKET_MESH_PORT",
-      "POCKET_MESH_PEER_ID",
-      "POCKET_MESH_JOB_ID",
-      "POCKET_MESH_SESSION_ID",
-      "POCKET_MESH_HOME",
-      "POCKET_MESH_CONTROL_ID",
-      "POCKET_MESH_CONTROL_CREDENTIALS",
-    ]) {
-      delete process.env[key];
+    for (const key of ENV_KEYS) {
+      if (key !== "HOME") delete process.env[key];
     }
     const merged = { ...defaults, ...overrides };
     for (const [key, value] of Object.entries(merged)) {
@@ -307,6 +293,14 @@ async function setup(options = {}) {
     sessionsRoot,
     jobs,
     server,
+    node: {
+      id: agentId,
+      name: options.name ?? "First node",
+      host: "127.0.0.1",
+      port: address.port,
+      controlId: CONTROL_ID,
+      credentialsPath,
+    },
     port: address.port,
     record,
     commands,
@@ -424,9 +418,12 @@ function observeCalls(t, loseAck = false) {
   const fetch = globalThis.fetch;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const { skill, input } = JSON.parse(init.body).params.message.parts[0].data;
-    calls.push({ skill, job: input.job_id, redirect: init.redirect });
+    calls.push({ skill, job: input.job_id, input, redirect: init.redirect });
     const response = await fetch(url, init);
-    if (loseAck && skill === "session.decision.respond") {
+    if (
+      loseAck === skill ||
+      (loseAck === true && skill === "session.decision.respond")
+    ) {
       await response.arrayBuffer();
       throw new Error("lost ACK: PRIVATE_TEXT");
     }
@@ -975,6 +972,327 @@ test("wrong job, wrong session, wrong id and ambiguous session are refused witho
       harness.setEnv();
     }
   });
+});
+
+function useNodes(...nodes) {
+  process.env.POCKET_MESH_NODES = JSON.stringify(nodes);
+}
+
+const SECOND_NODE = {
+  agentId: "22222222-2222-4222-8222-222222222222",
+  key: Buffer.alloc(32, 4),
+  name: "Second node",
+  interactive: true,
+};
+
+test("multi-node opt-in rejects invalid pins rather than falling back to the legacy job", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (h) => {
+    assert.equal(
+      typeof provider.workspaces,
+      "function",
+      "multi-node workspace API",
+    );
+    await assert.rejects(provider.workspaces(), /POCKET_MESH_NODES/);
+    await assert.rejects(
+      provider.startSession(h.node.id, h.cwd),
+      /POCKET_MESH_NODES/,
+    );
+    for (const nodes of [
+      [],
+      [h.node, h.node],
+      [{ ...h.node, host: "localhost" }],
+      [{ ...h.node, host: "10.0.0.1" }],
+      [{ ...h.node, port: 0 }],
+      [{ ...h.node, controlId: undefined }],
+      [{ ...h.node, credentialsPath: "relative" }],
+      [{ ...h.node, credentialsPath: join(userInfo().homedir, "credentials") }],
+    ]) {
+      useNodes(...nodes);
+      await assert.rejects(provider.list());
+    }
+    process.env.POCKET_MESH_NODES = "{";
+    await assert.rejects(provider.list(), /POCKET_MESH_NODES/);
+    useNodes(h.node);
+    await assert.rejects(provider.directories("unknown"), /node/i);
+    await assert.rejects(
+      provider.directories(h.node.id, "relative"),
+      /absolute/i,
+    );
+    await assert.rejects(
+      provider.startSession(h.node.id, "relative"),
+      /absolute/i,
+    );
+    await assert.rejects(
+      provider.createDirectory(h.node.id, h.cwd, "../escape"),
+      /name/i,
+    );
+    await assert.rejects(provider.abort(SESSION_ID), /conversation id/i);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await provider.workspaces(), {
+      nodes: [{ id: AGENT_ID, name: h.node.name }],
+    });
+    assert.equal((await provider.list()).length, 1);
+    await h.writeCredentials(Buffer.alloc(32, 2));
+    await assert.rejects(provider.list());
+  });
+});
+
+test("same Pi UUID on two signed nodes has stable distinct opaque ids and independent chat, stream and owner decisions", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({ interactive: true }, async (a) => {
+    await withHarness(SECOND_NODE, async (b) => {
+      useNodes(a.node, b.node);
+      const rows = await provider.list();
+      assert.equal(rows.length, 2, "both signed nodes must contribute jobs");
+      const [first, second] = rows;
+      assert.notEqual(first.id, second.id);
+      assert.equal(first.cwd, a.cwd);
+      assert.equal(second.cwd, b.cwd);
+      assert.match(second.title, /Second node/);
+      for (const raw of [SESSION_ID, b.record.id, b.node.id, CONTROL_ID])
+        assert.ok(!second.id.includes(raw));
+      useNodes(b.node, a.node);
+      assert.deepEqual(
+        (await provider.list()).find((r) => r.cwd === b.cwd),
+        second,
+      );
+      await writeSession(
+        b.sessionsRoot,
+        b.cwd,
+        SESSION_ID,
+        boundSessionEntries(b.cwd),
+      );
+      assert.equal((await provider.history(second.id)).at(-1).text, "msg-250");
+      assert.equal((await provider.history(first.id))[0].text, "hello history");
+      b.report().dialog({ id: 1, method: "confirm", title: "Only on B" });
+      const [{ handle }] = (await provider.decisions(second.id)).decisions;
+      await assert.rejects(
+        provider.answer(first.id, handle, { kind: "cancel" }),
+        /pending owner/,
+      );
+      await provider.answer(second.id, handle, {
+        kind: "confirm",
+        value: false,
+      });
+      assert.deepEqual(b.answers, [{ id: 1, response: { confirmed: false } }]);
+      assert.deepEqual(a.answers, []);
+      await provider.send(second.id, "only B");
+      b.report().event(userStart("only B", ANCHOR_TS + 500_000));
+      b.report().event({ type: "agent_end" });
+      const stream = provider.stream(second.id);
+      assert.deepEqual(await withDeadline(stream.next()), {
+        value: { type: "end" },
+        done: false,
+      });
+      await stream.return();
+      await provider.abort(second.id);
+      assert.deepEqual(b.commands, [
+        { type: "prompt", message: "only B", streamingBehavior: "steer" },
+        { type: "abort" },
+      ]);
+      assert.ok(
+        calls.every((c) => c.redirect === "error"),
+        "including live stream requests",
+      );
+      await b.server.stop();
+      assert.deepEqual(await provider.list(), [first]);
+      await assert.rejects(provider.send(second.id, "no fallback"));
+      useNodes(a.node);
+      await assert.rejects(provider.abort(second.id), /conversation id/i);
+      assert.deepEqual(a.commands, []);
+    });
+  });
+});
+
+test("an ambiguous or replaced running job never inherits an opaque conversation", async () => {
+  await withHarness({}, async (h) => {
+    useNodes(h.node);
+    const [old] = await provider.list();
+    assert.notEqual(
+      old.id,
+      SESSION_ID,
+      "multi-node id must bind the job, not just Pi's session",
+    );
+    const other = await h.jobs.startReady({
+      peerId: CONTROL_ID,
+      originKind: "control",
+      project: h.project,
+      cwd: h.cwd,
+      name: "other",
+    });
+    h.jobs.acknowledge(other.id);
+    assert.deepEqual(await provider.list(), []);
+    await assert.rejects(provider.send(old.id, "ambiguous"), /ambiguous/i);
+    await h.jobs.stop(h.record.id);
+    const [replacement] = await provider.list();
+    assert.notEqual(replacement.id, old.id);
+    await assert.rejects(provider.history(old.id));
+    await assert.rejects(provider.abort(old.id));
+    assert.deepEqual(h.commands, []);
+    await provider.abort(replacement.id);
+    assert.deepEqual(h.commands, [{ type: "abort" }]);
+  });
+});
+
+// The next fixture Pi reports a fresh UUID before writing a transcript.
+// The real loopback agent handles all workspace and spawn requests.
+function workspaceFixture(h) {
+  h.state.sessionId = "99999999-9999-4999-8999-999999999999";
+  return {
+    root: { name: "project", path: h.cwd },
+    directory: { name: "created", path: join(h.cwd, "created") },
+  };
+}
+
+test("signed browse, create only, interactive start without a prompt, empty first history and explicit first turn", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({}, async (a) => {
+    await withHarness(SECOND_NODE, async (h) => {
+      const { root, directory } = workspaceFixture(h);
+      useNodes(a.node, h.node);
+      const node = h.node.id;
+      assert.equal(
+        typeof provider.directories,
+        "function",
+        "workspace browsing API",
+      );
+      assert.deepEqual(await provider.directories(node), {
+        directories: [root],
+      });
+      assert.deepEqual(await provider.directories(node, root.path), {
+        directories: [],
+      });
+      assert.deepEqual(
+        await provider.createDirectory(node, root.path, directory.name),
+        { directory },
+      );
+      assert.deepEqual(await provider.directories(node, root.path), {
+        directories: [directory],
+      });
+      assert.equal(h.spawnCount(), 1, "creation must not spawn");
+      const session = await provider.startSession(node, directory.path);
+      assert.equal(session.cwd, directory.path);
+      assert.deepEqual(
+        calls.map(({ skill, input }) => [skill, input]),
+        [
+          ["workspace.list", {}],
+          ["workspace.list", { path: root.path }],
+          ["workspace.create", { parent: root.path, name: directory.name }],
+          ["workspace.list", { path: root.path }],
+          [
+            "process.spawn",
+            { project: directory.path, cwd: directory.path, interactive: true },
+          ],
+          ["process.list", {}],
+        ],
+      );
+      assert.equal(h.spawnCount(), 2);
+      assert.deepEqual(
+        (await provider.list()).find((row) => row.id === session.id),
+        session,
+      );
+      assert.deepEqual(await provider.history(session.id), []);
+      assert.deepEqual(h.commands, [], "no prompt on start");
+      h.report().dialog({ id: 7, method: "input", title: "New job" });
+      assert.equal(
+        (await provider.decisions(session.id)).decisions[0].title,
+        "New job",
+      );
+      await provider.send(session.id, "first");
+      assert.deepEqual(h.commands, [
+        { type: "prompt", message: "first", streamingBehavior: "steer" },
+      ]);
+      assert.equal(
+        calls.find((c) => c.skill === "session.steer").job,
+        h.jobs.list().find((job) => job.sessionId === h.state.sessionId).id,
+      );
+      assert.deepEqual(a.commands, []);
+      assert.equal(a.spawnCount(), 1);
+    });
+  });
+});
+
+test("signed workspace and start refusals preserve the closed gate without retry or fallback", async (t) => {
+  const calls = observeCalls(t);
+  await withHarness({ closed: true }, async (h) => {
+    useNodes(h.node);
+    const node = h.node.id;
+    await assert.rejects(provider.directories(node), { code: -32102 });
+    await assert.rejects(provider.createDirectory(node, h.cwd, "refused"), {
+      code: -32102,
+    });
+    await assert.rejects(provider.startSession(node, h.cwd), { code: -32102 });
+    assert.deepEqual(
+      calls.map((c) => c.skill),
+      ["workspace.list", "workspace.create", "process.spawn"],
+    );
+    assert.equal(h.spawnCount(), 1);
+    assert.deepEqual(h.commands, []);
+  });
+});
+
+test("a mismatched cwd or Pi session on fresh process.list cannot confirm a spawn", async (t) => {
+  const calls = observeCalls(t);
+  for (const mismatch of [{ cwd: "/wrong" }, { sessionId: OTHER_SESSION_ID }]) {
+    await withHarness({}, async (h) => {
+      const { root, directory } = workspaceFixture(h);
+      useNodes(h.node);
+      await provider.createDirectory(h.node.id, root.path, directory.name);
+      const list = h.jobs.list.bind(h.jobs);
+      h.jobs.list = () =>
+        list().map((job) =>
+          job.id === h.record.id ? job : { ...job, ...mismatch },
+        );
+      calls.length = 0;
+      await assert.rejects(
+        provider.startSession(h.node.id, directory.path),
+        /outcome unknown.*do not retry/,
+        `unconfirmed ${Object.keys(mismatch)[0]} must not return a session`,
+      );
+      assert.deepEqual(
+        calls.map((c) => c.skill),
+        ["process.spawn", "process.list"],
+      );
+      assert.equal(h.spawnCount(), 2);
+      assert.deepEqual(h.commands, []);
+    });
+  }
+});
+
+test("lost create or spawn acknowledgement is an unknown outcome and never repeats the write", async (t) => {
+  for (const skill of ["workspace.create", "process.spawn"]) {
+    const calls = observeCalls(t, skill);
+    await withHarness({}, async (h) => {
+      const { root, directory } = workspaceFixture(h);
+      useNodes(h.node);
+      assert.equal(
+        typeof provider.createDirectory,
+        "function",
+        "workspace creation API",
+      );
+      const create = provider.createDirectory(
+        h.node.id,
+        root.path,
+        directory.name,
+      );
+      if (skill === "workspace.create")
+        await assert.rejects(create, /unknown.*do not retry/i);
+      else {
+        await create;
+        await assert.rejects(
+          provider.startSession(h.node.id, directory.path),
+          /unknown.*do not retry/i,
+        );
+      }
+      assert.equal(calls.filter((c) => c.skill === skill).length, 1);
+      assert.equal(h.spawnCount(), skill === "workspace.create" ? 1 : 2);
+      assert.deepEqual(await provider.directories(h.node.id, root.path), {
+        directories: [directory],
+      });
+    });
+    t.mock.restoreAll();
+  }
 });
 
 test("pinned loopback config and isolated test HOME are enforced; credential auth is real", async () => {

@@ -1,14 +1,14 @@
 # Pi Pocket mesh provider (M3 adapter proof)
 
-**Local prototype only.** Requires the companion `prototype/external-session-provider` branch in the sibling `pi-pocket` checkout, commit `99a4660` on upstream `789f3ba`. Stock Pocket does not load this provider. Build mesh with `pnpm -r build`, set the variables below, and set `PI_POCKET_EXTERNAL_PROVIDER` to the absolute path of this directory's `provider.mjs` in the Pocket server environment. Use a disposable loopback test agent and isolated Pocket data. Do not mount a production agent's credential store into Pocket.
+**Local prototype only.** Requires a companion external-session backend in the sibling `pi-pocket` checkout. Stock Pocket does not load this provider. Build mesh with `pnpm -r build`, choose one mode below, and set `PI_POCKET_EXTERNAL_PROVIDER` to the absolute path of this directory's `provider.mjs` in the Pocket server environment. Use disposable loopback test agents and isolated Pocket data. Do not mount a production agent's credential store into Pocket.
 
 ## Artemis verification, 2026-12-25
 
-A real Pi job started before Pocket. The native Sessions list and conversation displayed its earlier reply. Chromium observed incremental assistant text, and the Galaxy Note10 Lite sent `M3-NOTE10-OK` through the native composer over USB forwarding. After restarting Pocket the phone received `M3-RECONNECTED`. Signed agent history confirmed both answers; the same single job, session and Pi PID remained running. The first prototype replayed a prior answer; the stream boundary below and authoritative end-of-turn refresh address that failure.
+With `prototype/external-session-provider` commit `99a4660` on upstream `789f3ba`, a real Pi job started before Pocket. The native Sessions list and conversation displayed its earlier reply. Chromium observed incremental assistant text, and the Galaxy Note10 Lite sent `M3-NOTE10-OK` through the native composer over USB forwarding. After restarting Pocket the phone received `M3-RECONNECTED`. Signed agent history confirmed both answers; the same single job, session and Pi PID remained running. The first prototype replayed a prior answer; the stream boundary below and authoritative end-of-turn refresh address that failure.
 
 This does not prove upstream acceptance, production pairing, steering during a busy turn, restart mid-stream, M2 prompts in Pocket, or cross-host deployment. Stop in that Pocket build cancels the subscription, not the remote job. The provider now exposes explicit abort and decision methods; the original demonstration did not exercise them. Text and timestamp matching are replay filters, not proof of authorship. Test with only one writer. Apollo/Portainer is a possible future host, not a deployment target for this loopback proof.
 
-Server-only ESM provider for ONE existing mesh job, loaded by the Pocket server.
+Server-only ESM provider for a single pinned job or explicitly configured nodes.
 It never runs in a browser and never returns credentials. Relative imports of
 the built pi-mesh clients:
 
@@ -21,11 +21,15 @@ the built pi-mesh clients:
 
 Default export object:
 
-- `list()` -> `[{ id, title, cwd }]` — exactly one entry for the pinned session.
+- `list()` -> `[{ id, title, cwd }]` — one pinned session in legacy mode;
+  unambiguous running jobs across the configured nodes in multi-node mode.
 - `history(id)` -> `[{ role: "user"|"assistant", text, timestamp }]` — unix ms;
   durable `session.read` entries bounded to 200 user/assistant text messages,
   4000 chars per message. Tool results, thinking, system and non-text parts are
-  excluded.
+  excluded. A live job can report a UUID before Pi creates its transcript.
+  Only `-32101` with `Unknown session id: <that UUID>` is treated as empty
+  history and an empty pre-send tail. This cannot distinguish a missing or
+  deleted transcript from one that has not been written yet.
 - `send(id, text)` -> `void` — records the pre-send durable tail timestamp
   (`session.read`) as an in-memory per-session send anchor, then calls
   `session.steer` exactly once for the pinned `job_id`; no retry, no fallback,
@@ -62,7 +66,73 @@ Default export object:
   and any stream with no recorded send anchor all fail loudly rather than
   replaying or hanging.
 
-## Required environment (explicit; no discovery/defaults)
+### Workspace methods (multi-node only)
+
+- `workspaces()` -> `{ nodes: [{ id, name }] }` lists configured destinations,
+  not a reachability check. Pass the exact node `id` to the methods below.
+- `directories(node, path?)` -> `{ directories: [{ name, path }] }` calls
+  `workspace.list` with `{}` for roots or `{ path }` for one directory level.
+- `createDirectory(node, parent, name)` -> `{ directory: { name, path } }`
+  calls `workspace.create` once for one new child. It never starts Pi.
+- `startSession(node, path)` -> `{ id, title, cwd }` calls `process.spawn`
+  once with `{ project: path, cwd: path, interactive: true }`, **no prompt**.
+  It confirms the returned job and Pi session against that node's fresh
+  `process.list` and requires the reported cwd to match the selected path.
+  The first explicit `send` starts the first turn. Use a daemon supporting
+  promptless interactive spawn; an older daemon's refusal is not retried.
+
+Use the canonical absolute paths returned by the daemon. Never supply local
+Pocket paths or configure roots in Pocket. Each agent needs an explicit
+`PI_MESH_WORKSPACE`, the paired control's execution grant and the workspace
+skills ([ADR 0027](../../docs/adr/0027-workspace-selection.md)). Authorization
+and containment are enforced by the agent, not by a cached listing or bookmark.
+This does not sandbox Pi. If an acknowledgement is lost or the reported job
+cannot be confirmed, check the directory or job listing before another attempt;
+the provider never retries a write or guesses which job started.
+
+## Multi-node environment (opt-in)
+
+Set `POCKET_MESH_NODES` in the **server** environment to a nonempty JSON array:
+
+```json
+[
+  {
+    "id": "11111111-1111-4111-8111-111111111111",
+    "name": "Node A",
+    "host": "127.0.0.1",
+    "port": 7330,
+    "controlId": "44444444-4444-4444-8444-444444444444",
+    "credentialsPath": "/tmp/pocket-test-a/.pi-mesh/control-credentials.json"
+  },
+  {
+    "id": "22222222-2222-4222-8222-222222222222",
+    "name": "Node B",
+    "host": "127.0.0.1",
+    "port": 7331,
+    "controlId": "44444444-4444-4444-8444-444444444444",
+    "credentialsPath": "/tmp/pocket-test-b/.pi-mesh/control-credentials.json"
+  }
+]
+```
+
+All fields are required. `id` is the unique target agent peer id, `name` a
+label, `host` a trusted literal loopback IP, `port` a number and `controlId`
+the exact paired principal in that agent's isolated absolute credential file.
+Protect each file (0600) and its parent directory. No discovery, redirects,
+inline keys or browser-provided endpoints. A present variable replaces the
+legacy pins entirely; an invalid configuration never falls back to them.
+
+**This broadens access** from one pinned job to all unambiguous running jobs
+visible to the corresponding control in `process.list`, including those visible
+through a presence lease. Pocket must restrict access to trusted viewers. All
+chat operations, including decisions, recheck the selected live job. Session
+ids are opaque, deterministic lookup keys scoped to agent, control, job and Pi
+session, not credentials. They survive a Pocket restart or reordering the
+nodes, not replacing the job. Listings query nodes concurrently, omit failed
+nodes when another responds, and fail if none responds. A conversation contacts
+only its configured node and never falls back to another node or local Pi.
+
+## Legacy pinned environment (omit `POCKET_MESH_NODES`)
 
 | Variable | Value |
 |---|---|
@@ -89,8 +159,9 @@ replace `POCKET_MESH_HOME` with an explicit absolute credentials-file path
   (`--allow-execution <controlId>` or `PI_MESH_ALLOW_SPAWN`), and expose
   `process.list`, `session.read`, `session.stream`, `session.steer` on its
   existing listener.
-- For questions, start the job outside Pocket with `process.spawn` and
-  `interactive: true` using that same paired control. `session.decisions` and
+- For questions, use `startSession` in multi-node mode or start the job
+  outside Pocket with `process.spawn` and `interactive: true` using that
+  same paired control. `session.decisions` and
   `session.decision.respond` require the execution grant and loopback here.
   A presence lease alone does not grant decision authority. `session.abort`
   remains available with execution disabled. Pocket must separately restrict
@@ -107,7 +178,9 @@ cd experiments/pocket
 node --test provider.test.mjs
 ```
 
-The test harness starts the real built `HttpAgentServer` on loopback with a
-fixture `JobManager`/job handle, real signed control-credential auth, a fixture
-session JSONL under an isolated temp HOME, and exercises list/history/send/stream,
-owner decisions, delegate filtering, lost acknowledgements and ungated abort.
+Rebuild the agent after changing its skills. The tests use real loopback
+`HttpAgentServer` instances, signed control credentials, temporary workspaces
+and `JobManager` with a fixture Pi job handle. They verify the exact browse,
+create and promptless start requests, fresh job confirmation, first send,
+closed gates and lost acknowledgements alongside multi-node chat, streams,
+owner decisions, delegate filtering and ungated abort.

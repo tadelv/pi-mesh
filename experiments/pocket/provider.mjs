@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Server-only Pi Pocket external-session provider for ONE pinned mesh job.
+// Server-only Pi Pocket external-session provider: one job or explicit nodes.
 //
 // This module is loaded by the Pocket server, never by a browser. Credentials
 // stay in this process and are never returned by any method. All mesh access
 // uses the existing authenticated built clients from the pi-mesh checkout:
 //   - packages/control-plane/dist/client.js  (callAgent / streamAgent)
 //   - packages/agent/dist/control-credentials.js
-// Those imports are absolute because this file lives outside the workspace.
 
+import { createHash } from "node:crypto";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { userInfo } from "node:os";
 import { isIP } from "node:net";
@@ -212,6 +212,67 @@ async function readConfig(env = process.env) {
   });
 }
 
+// Stable across Pocket restarts. These are lookup keys, never grants: resolve
+// each id against a fresh signed listing on the one configured node it names.
+function digest(parts) {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("base64url");
+}
+
+function workspaceNodes() {
+  let nodes;
+  try {
+    nodes = JSON.parse(process.env.POCKET_MESH_NODES);
+  } catch {
+    throw new ProviderError(
+      "POCKET_MESH_NODES requires an explicit JSON array",
+    );
+  }
+  if (!Array.isArray(nodes) || !nodes.length)
+    throw new ProviderError("POCKET_MESH_NODES must be a non-empty array");
+  const ids = new Set();
+  return nodes.map((node) => {
+    if (!isObject(node) || !Number.isInteger(node.port))
+      throw new ProviderError(
+        "POCKET_MESH_NODES requires a numeric port per node",
+      );
+    const peerId = literalIdentifier(required(node, "id"), "id");
+    const controlId = literalIdentifier(
+      required(node, "controlId"),
+      "controlId",
+    );
+    if (ids.has(peerId)) throw new ProviderError("duplicate mesh node id");
+    ids.add(peerId);
+    return {
+      peerId,
+      controlId,
+      scope: digest([peerId, controlId]),
+      name: required(node, "name"),
+      host: pinnedLoopbackHost(required(node, "host")),
+      port: pinnedPort(String(node.port)),
+      authPath: isolatedAuthPath({
+        POCKET_MESH_CONTROL_CREDENTIALS: required(node, "credentialsPath"),
+      }),
+    };
+  });
+}
+
+async function nodeConfig(node) {
+  if (!node) throw new ProviderError("unknown mesh node or conversation id");
+  const { credential } = await selectControlCredential(
+    { POCKET_MESH_CONTROL_ID: node.controlId },
+    node.authPath,
+  );
+  return { ...node, credential };
+}
+
+function selectedNode(id) {
+  return nodeConfig(workspaceNodes().find((node) => node.peerId === id));
+}
+
+function conversationId(config, job) {
+  return config.scope + digest([config.scope, job.job_id, job.session_id]);
+}
+
 function targetOf(config) {
   return {
     peerId: config.peerId,
@@ -223,7 +284,12 @@ function targetOf(config) {
 
 function callOptions(config) {
   // Never forward signed requests or sensitive answers off the pinned origin.
-  return { controlId: config.controlId, redirect: "error" };
+  return {
+    controlId: config.controlId,
+    redirect: "error",
+    // streamAgent uses the provided fetch but does not pass redirect through.
+    fetch: (url, init) => fetch(url, { ...init, redirect: "error" }),
+  };
 }
 
 function assertConversationId(id, config) {
@@ -239,7 +305,7 @@ function assertConversationId(id, config) {
  * No fallback: the configured job must be listed, bound to the pinned session,
  * running, and the sole running job claiming that session.
  */
-async function verifyLiveJob(config) {
+async function listJobs(config) {
   const result = await callAgent(
     targetOf(config),
     "process.list",
@@ -249,7 +315,20 @@ async function verifyLiveJob(config) {
   if (!isObject(result) || !Array.isArray(result.jobs)) {
     throw new ProviderError("process.list returned a malformed job listing");
   }
-  const jobs = result.jobs;
+  return result.jobs;
+}
+
+function uniqueRunningJob(jobs, job) {
+  return (
+    jobs.filter(
+      (candidate) =>
+        candidate?.state === "running" &&
+        candidate.session_id === job.session_id,
+    ).length === 1
+  );
+}
+
+function verifyLiveJob(config, jobs) {
   const exact = jobs.filter(
     (job) => isObject(job) && job.job_id === config.jobId,
   );
@@ -274,17 +353,7 @@ async function verifyLiveJob(config) {
       `pinned job is not running (state: ${String(job.state)})`,
     );
   }
-  const claimants = jobs.filter(
-    (candidate) =>
-      isObject(candidate) &&
-      candidate.session_id === config.sessionId &&
-      candidate.state === "running",
-  );
-  if (
-    claimants.length !== 1 ||
-    !isObject(claimants[0]) ||
-    claimants[0].job_id !== config.jobId
-  ) {
+  if (!uniqueRunningJob(jobs, job)) {
     throw new ProviderError(
       "pinned session is claimed by a different or ambiguous running job",
     );
@@ -292,11 +361,64 @@ async function verifyLiveJob(config) {
   return job;
 }
 
+function addressable(job) {
+  return (
+    isObject(job) &&
+    typeof job.job_id === "string" &&
+    job.job_id.length > 0 &&
+    typeof job.session_id === "string" &&
+    UUID_PATTERN.test(job.session_id)
+  );
+}
+
 async function liveConfig(id) {
-  const config = await readConfig();
-  assertConversationId(id, config);
-  await verifyLiveJob(config);
+  if (process.env.POCKET_MESH_NODES === undefined) {
+    const config = await readConfig();
+    assertConversationId(id, config);
+    verifyLiveJob(config, await listJobs(config));
+    return config;
+  }
+  const node = await nodeConfig(
+    workspaceNodes().find(
+      (n) => typeof id === "string" && id.startsWith(n.scope),
+    ),
+  );
+  const jobs = await listJobs(node);
+  const job = jobs.find(
+    (j) => addressable(j) && conversationId(node, j) === id,
+  );
+  if (!job) throw new ProviderError("unknown mesh conversation id");
+  const config = { ...node, jobId: job.job_id, sessionId: job.session_id };
+  verifyLiveJob(config, jobs);
   return config;
+}
+
+function sessionInfo(config, job) {
+  const cwd = job.cwd;
+  if (typeof cwd !== "string" || !cwd.length)
+    throw new ProviderError("pinned job has no reported cwd");
+  const title =
+    typeof job.project === "string" && job.project.trim() ? job.project : cwd;
+  if (!config.scope) return { id: config.sessionId, title, cwd };
+  return {
+    id: conversationId(config, job),
+    title: `${config.name}: ${title}`,
+    cwd,
+  };
+}
+
+async function nodeSessions(node) {
+  const config = await nodeConfig(node);
+  const jobs = await listJobs(config);
+  return jobs
+    .filter(
+      (job) =>
+        addressable(job) &&
+        job.state === "running" &&
+        uniqueRunningJob(jobs, job) &&
+        jobs.filter((j) => j?.job_id === job.job_id).length === 1,
+    )
+    .map((job) => sessionInfo(config, job));
 }
 
 function isOwnerDecision(item, config) {
@@ -478,6 +600,32 @@ function liveMessageTimestamp(message) {
   return undefined;
 }
 
+// Pi reports the live UUID before creating a transcript. Only this precise
+// missing-file response is empty; -32101 also covers refused reads.
+async function durableEntries(config) {
+  let result;
+  try {
+    result = await callAgent(
+      targetOf(config),
+      "session.read",
+      { id: config.sessionId },
+      callOptions(config),
+    );
+  } catch (error) {
+    if (
+      error instanceof AgentSkillError &&
+      error.code === -32101 &&
+      error.message === `Unknown session id: ${config.sessionId}`
+    )
+      return [];
+    throw error;
+  }
+  if (!isObject(result) || !Array.isArray(result.entries)) {
+    throw new ProviderError("session.read returned a malformed result");
+  }
+  return result.entries;
+}
+
 /**
  * The latest durable user/assistant message timestamp BEFORE a send. The live
  * ring replay keeps old turns, so a user message_start is only this send's
@@ -486,17 +634,8 @@ function liveMessageTimestamp(message) {
  * stream, so no host clock is compared.
  */
 async function latestDurableTimestamp(config) {
-  const result = await callAgent(
-    targetOf(config),
-    "session.read",
-    { id: config.sessionId },
-    callOptions(config),
-  );
-  if (!isObject(result) || !Array.isArray(result.entries)) {
-    throw new ProviderError("session.read returned a malformed result");
-  }
   let latest;
-  for (const raw of result.entries) {
+  for (const raw of await durableEntries(config)) {
     const parsed = boundedHistoryEntry(raw);
     if (
       parsed !== undefined &&
@@ -509,43 +648,138 @@ async function latestDurableTimestamp(config) {
 }
 
 function anchorKey(config) {
-  return `${config.jobId}\u0000${config.sessionId}`;
+  return digest([
+    config.peerId,
+    config.controlId,
+    config.jobId,
+    config.sessionId,
+  ]);
 }
 
 /** Per-session sent-message anchor; in-memory only, never persisted. */
 const sendAnchors = new Map();
 
+function absolutePath(path) {
+  if (
+    typeof path !== "string" ||
+    !isAbsolute(path) ||
+    path.includes("\0") ||
+    path.split("/").includes("..")
+  )
+    throw new ProviderError(
+      "expected an absolute workspace path without traversal",
+    );
+  return path;
+}
+
+function directoryInfo(value) {
+  if (typeof value?.name !== "string" || !value.name.length)
+    throw new ProviderError("malformed workspace directory");
+  return { name: value.name, path: absolutePath(value.path) };
+}
+
+// A lost response or unconfirmed post-write state must not cause another
+// mutation. Only a coded refusal of the write itself is a known rejection.
+async function writeOnce(config, skill, input, confirm) {
+  let result;
+  try {
+    result = await callAgent(
+      targetOf(config),
+      skill,
+      input,
+      callOptions(config),
+    );
+  } catch (error) {
+    if (error instanceof AgentSkillError) throw error;
+    throw new ProviderError(`${skill} outcome unknown; do not retry`);
+  }
+  try {
+    return await confirm(result);
+  } catch {
+    throw new ProviderError(`${skill} outcome unknown; do not retry`);
+  }
+}
+
 /** The Pocket-facing external-session provider (server-only). */
 const provider = {
+  async workspaces() {
+    return {
+      nodes: workspaceNodes().map(({ peerId, name }) => ({ id: peerId, name })),
+    };
+  },
+
+  async directories(node, path) {
+    const config = await selectedNode(node);
+    const input = path === undefined ? {} : { path: absolutePath(path) };
+    const result = await callAgent(
+      targetOf(config),
+      "workspace.list",
+      input,
+      callOptions(config),
+    );
+    if (!Array.isArray(result?.directories))
+      throw new ProviderError("workspace.list returned a malformed result");
+    return { directories: result.directories.map(directoryInfo) };
+  },
+
+  async createDirectory(node, parent, name) {
+    const config = await selectedNode(node);
+    if (
+      typeof name !== "string" ||
+      !name.trim() ||
+      name === "." ||
+      name === ".." ||
+      /[\/\0]/.test(name)
+    )
+      throw new ProviderError("expected a single directory name");
+    return writeOnce(
+      config,
+      "workspace.create",
+      { parent: absolutePath(parent), name },
+      (result) => {
+        const directory = directoryInfo(result?.directory);
+        if (directory.name !== name || directory.path !== join(parent, name))
+          throw new ProviderError("unexpected created directory");
+        return { directory };
+      },
+    );
+  },
+
+  async startSession(node, path) {
+    const config = await selectedNode(node);
+    const input = { project: absolutePath(path), cwd: path, interactive: true };
+    return writeOnce(config, "process.spawn", input, async (result) => {
+      if (!addressable(result))
+        throw new ProviderError("invalid spawn identity");
+      const job = verifyLiveJob(
+        { ...config, jobId: result.job_id, sessionId: result.session_id },
+        await listJobs(config),
+      );
+      if (job.cwd !== path)
+        throw new ProviderError(
+          "spawned job does not match the selected directory",
+        );
+      return sessionInfo(config, job);
+    });
+  },
+
   async list() {
-    const config = await readConfig();
-    const job = await verifyLiveJob(config);
-    const cwd = typeof job.cwd === "string" ? job.cwd : "";
-    if (cwd.length === 0) {
-      throw new ProviderError("pinned job has no reported cwd");
+    if (process.env.POCKET_MESH_NODES !== undefined) {
+      const results = await Promise.allSettled(
+        workspaceNodes().map(nodeSessions),
+      );
+      const online = results.filter((r) => r.status === "fulfilled");
+      if (!online.length) throw results[0].reason;
+      return online.flatMap((r) => r.value);
     }
-    const title =
-      typeof job.project === "string" && job.project.trim().length > 0
-        ? job.project
-        : cwd;
-    return [{ id: config.sessionId, title, cwd }];
+    const config = await readConfig();
+    return [sessionInfo(config, verifyLiveJob(config, await listJobs(config)))];
   },
 
   async history(id) {
-    const config = await readConfig();
-    assertConversationId(id, config);
-    await verifyLiveJob(config);
-    const result = await callAgent(
-      targetOf(config),
-      "session.read",
-      { id: config.sessionId },
-      callOptions(config),
-    );
-    if (!isObject(result) || !Array.isArray(result.entries)) {
-      throw new ProviderError("session.read returned a malformed result");
-    }
+    const config = await liveConfig(id);
     const messages = [];
-    for (const raw of result.entries) {
+    for (const raw of await durableEntries(config)) {
       const parsed = boundedHistoryEntry(raw);
       if (parsed !== undefined) messages.push(parsed);
     }
@@ -611,8 +845,6 @@ const provider = {
   },
 
   async send(id, text) {
-    const config = await readConfig();
-    assertConversationId(id, config);
     if (typeof text !== "string") {
       throw new ProviderError("message text must be a string");
     }
@@ -622,7 +854,7 @@ const provider = {
     if (Buffer.byteLength(text, "utf8") > MAX_STEER_TEXT_BYTES) {
       throw new ProviderError("message text exceeds 4096 UTF-8 bytes");
     }
-    await verifyLiveJob(config);
+    const config = await liveConfig(id);
     // Record the durable tail BEFORE steering so the live ring replay cannot
     // smuggle an older turn past the boundary.
     const baselineTimestamp = await latestDurableTimestamp(config);
@@ -651,10 +883,8 @@ const provider = {
   },
 
   async *stream(id, signal) {
-    const config = await readConfig();
-    assertConversationId(id, config);
     if (signal?.aborted) return;
-    await verifyLiveJob(config);
+    const config = await liveConfig(id);
     if (signal?.aborted) return;
     const frames = streamAgent(
       targetOf(config),

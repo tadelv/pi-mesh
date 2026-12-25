@@ -843,6 +843,10 @@ async function writeOnce(config, skill, input, confirm) {
     );
   } catch (error) {
     if (error instanceof AgentSkillError) {
+      if (skill === "process.spawn" && error.code === -32104)
+        throw Object.assign(new ProviderError("Session limit reached"), {
+          code: "SESSION_LIMIT",
+        });
       // Pi may already have accepted the prompt when its reply is invalid.
       if (skill === "session.enqueue" && error.code === -32603)
         throw new AgentSkillError(

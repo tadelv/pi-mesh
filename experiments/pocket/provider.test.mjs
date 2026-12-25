@@ -183,6 +183,7 @@ async function setup(options = {}) {
   let spawnCount = 0;
   const state = { failNextCommand: false, sessionId: SESSION_ID, models: [] };
   const jobs = new JobManager({
+    maxJobs: options.maxJobs,
     spawnJob: (spec, report) => {
       spawnCount += 1;
       reports.push(report);
@@ -1966,6 +1967,16 @@ test("signed workspace and start refusals preserve the closed gate without retry
     );
     assert.equal(h.spawnCount(), 1);
     assert.deepEqual(h.commands, []);
+  });
+});
+
+test("a full node refuses the start before spawning and reports capacity", async () => {
+  await withHarness({ maxJobs: 1 }, async (h) => {
+    useNodes(h.node);
+    await assert.rejects(provider.startSession(h.node.id, h.cwd), {
+      code: "SESSION_LIMIT",
+    });
+    assert.equal(h.spawnCount(), 1);
   });
 });
 

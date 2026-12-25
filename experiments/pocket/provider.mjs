@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Server-only Pi Pocket external-session provider for ONE pinned mesh job.
+//
+// This module is loaded by the Pocket server, never by a browser. Credentials
+// stay in this process and are never returned by any method. All mesh access
+// uses the existing authenticated built clients from the pi-mesh checkout:
+//   - packages/control-plane/dist/client.js  (callAgent / streamAgent)
+//   - packages/agent/dist/control-credentials.js
+// Those imports are absolute because this file lives outside the workspace.
+
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { userInfo } from "node:os";
+import { isIP } from "node:net";
+import {
+  callAgent,
+  streamAgent,
+} from "../../packages/control-plane/dist/client.js";
+import { loadControlCredentials } from "../../packages/agent/dist/control-credentials.js";
+
+if (
+  typeof process === "undefined" ||
+  process.release?.name !== "node" ||
+  process.versions?.node === undefined
+) {
+  throw new Error("mesh Pocket provider is server-only");
+}
+
+/** Bounds on history. Durable entries are never rewritten, only bounded here. */
+const HISTORY_MAX_MESSAGES = 200;
+const HISTORY_MAX_TEXT_CHARS = 4_000;
+const MAX_STEER_TEXT_BYTES = 4_096;
+const MAX_ID_CHARS = 256;
+
+const SESSION_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class ProviderError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "PocketMeshProviderError";
+  }
+}
+
+function isObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function required(env, name) {
+  const value = env[name];
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ProviderError(`${name} is required (no discovery or default)`);
+  }
+  return value.trim();
+}
+
+function literalIdentifier(value, name) {
+  if (value.length > MAX_ID_CHARS || /[\u0000-\u001f\u007f\s]/.test(value)) {
+    throw new ProviderError(`${name} is not a valid pinned identifier`);
+  }
+  return value;
+}
+
+function pinnedLoopbackHost(value) {
+  const host =
+    value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
+  if (isIP(host) === 4 && host.startsWith("127.")) return host;
+  if (isIP(host) === 6 && host === "::1") return host;
+  throw new ProviderError(
+    "POCKET_MESH_HOST must be a literal loopback IP (127.x.x.x or ::1); hostnames, discovery and non-loopback addresses are refused",
+  );
+}
+
+function pinnedPort(value) {
+  if (!/^[1-9][0-9]{0,4}$/.test(value)) {
+    throw new ProviderError("POCKET_MESH_PORT must be a literal integer port");
+  }
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new ProviderError("POCKET_MESH_PORT must be between 1 and 65535");
+  }
+  return port;
+}
+
+function isInsideOrEqual(parent, child) {
+  const rel = relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Resolve the isolated test HOME auth path. A production `HOME` is refused:
+ * this adapter requires an explicit isolated HOME (or POCKET_MESH_HOME) so a
+ * test session can never sign with the operator's production credentials.
+ */
+function isolatedAuthPath(env) {
+  let productionHome;
+  try {
+    productionHome = resolve(userInfo().homedir);
+  } catch {
+    productionHome = undefined;
+  }
+
+  const explicitCredentials = env.POCKET_MESH_CONTROL_CREDENTIALS?.trim();
+  if (explicitCredentials && explicitCredentials.length > 0) {
+    if (!isAbsolute(explicitCredentials)) {
+      throw new ProviderError(
+        "POCKET_MESH_CONTROL_CREDENTIALS must be an absolute path",
+      );
+    }
+    const credentials = resolve(explicitCredentials);
+    if (
+      productionHome !== undefined &&
+      isInsideOrEqual(productionHome, credentials)
+    ) {
+      throw new ProviderError(
+        "refusing production HOME credentials; use an isolated test HOME",
+      );
+    }
+    return credentials;
+  }
+
+  const explicitHome = env.POCKET_MESH_HOME?.trim();
+  const home =
+    explicitHome && explicitHome.length > 0
+      ? explicitHome
+      : env.HOME?.trim() && env.HOME.trim().length > 0
+        ? env.HOME.trim()
+        : undefined;
+  if (home === undefined) {
+    throw new ProviderError(
+      "an isolated test HOME is required (set POCKET_MESH_HOME or an isolated HOME); production defaults are refused",
+    );
+  }
+  if (!isAbsolute(home)) {
+    throw new ProviderError("POCKET_MESH_HOME must be an absolute path");
+  }
+  const resolvedHome = resolve(home);
+  if (
+    productionHome !== undefined &&
+    isInsideOrEqual(productionHome, resolvedHome)
+  ) {
+    throw new ProviderError(
+      "refusing production HOME credentials; use an isolated test HOME",
+    );
+  }
+  return join(resolvedHome, ".pi-mesh", "control-credentials.json");
+}
+
+async function selectControlCredential(env, authPath) {
+  let entries;
+  try {
+    entries = await loadControlCredentials({ path: authPath });
+  } catch (error) {
+    throw new ProviderError(
+      `unable to load isolated control credentials: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new ProviderError(
+      "no paired control credential in isolated test HOME",
+    );
+  }
+  const wanted = env.POCKET_MESH_CONTROL_ID?.trim();
+  if (wanted && wanted.length > 0) {
+    const selected = entries.filter((entry) => entry.controlId === wanted);
+    if (selected.length !== 1) {
+      throw new ProviderError(
+        "POCKET_MESH_CONTROL_ID does not select exactly one isolated credential",
+      );
+    }
+    return selected[0];
+  }
+  if (entries.length !== 1) {
+    throw new ProviderError(
+      "isolated test HOME has multiple control credentials; set POCKET_MESH_CONTROL_ID to select exactly one",
+    );
+  }
+  return entries[0];
+}
+
+async function readConfig(env = process.env) {
+  const host = pinnedLoopbackHost(required(env, "POCKET_MESH_HOST"));
+  const port = pinnedPort(required(env, "POCKET_MESH_PORT"));
+  const peerId = literalIdentifier(
+    required(env, "POCKET_MESH_PEER_ID"),
+    "POCKET_MESH_PEER_ID",
+  );
+  const jobId = literalIdentifier(
+    required(env, "POCKET_MESH_JOB_ID"),
+    "POCKET_MESH_JOB_ID",
+  );
+  const sessionId = literalIdentifier(
+    required(env, "POCKET_MESH_SESSION_ID"),
+    "POCKET_MESH_SESSION_ID",
+  );
+  if (!SESSION_ID_PATTERN.test(sessionId)) {
+    throw new ProviderError("POCKET_MESH_SESSION_ID must be a plain UUID");
+  }
+  const authPath = isolatedAuthPath(env);
+  const credential = await selectControlCredential(env, authPath);
+  return Object.freeze({
+    host,
+    port,
+    peerId,
+    jobId,
+    sessionId,
+    controlId: credential.controlId,
+    credential: credential.credential,
+  });
+}
+
+function targetOf(config) {
+  return {
+    peerId: config.peerId,
+    host: config.host,
+    port: config.port,
+    credential: config.credential,
+  };
+}
+
+function callOptions(config) {
+  return { controlId: config.controlId };
+}
+
+function assertConversationId(id, config) {
+  if (typeof id !== "string" || id !== config.sessionId) {
+    throw new ProviderError(
+      "conversation id does not match the one pinned mesh session",
+    );
+  }
+}
+
+/**
+ * Validate exact live job-session authority from the agent's own process.list.
+ * No fallback: the configured job must be listed, bound to the pinned session,
+ * running, and the sole running job claiming that session.
+ */
+async function verifyLiveJob(config) {
+  const result = await callAgent(
+    targetOf(config),
+    "process.list",
+    {},
+    callOptions(config),
+  );
+  if (!isObject(result) || !Array.isArray(result.jobs)) {
+    throw new ProviderError("process.list returned a malformed job listing");
+  }
+  const jobs = result.jobs;
+  const exact = jobs.filter(
+    (job) => isObject(job) && job.job_id === config.jobId,
+  );
+  if (exact.length === 0) {
+    throw new ProviderError(
+      "pinned job is not listed by the authenticated agent (missing or not visible to this control credential)",
+    );
+  }
+  if (exact.length > 1) {
+    throw new ProviderError(
+      "process.list listed the pinned job more than once",
+    );
+  }
+  const job = exact[0];
+  if (job.session_id !== config.sessionId) {
+    throw new ProviderError(
+      "pinned job is bound to a different session than POCKET_MESH_SESSION_ID",
+    );
+  }
+  if (job.state !== "running") {
+    throw new ProviderError(
+      `pinned job is not running (state: ${String(job.state)})`,
+    );
+  }
+  const claimants = jobs.filter(
+    (candidate) =>
+      isObject(candidate) &&
+      candidate.session_id === config.sessionId &&
+      candidate.state === "running",
+  );
+  if (
+    claimants.length !== 1 ||
+    !isObject(claimants[0]) ||
+    claimants[0].job_id !== config.jobId
+  ) {
+    throw new ProviderError(
+      "pinned session is claimed by a different or ambiguous running job",
+    );
+  }
+  return job;
+}
+
+function textFromContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const pieces = [];
+  for (const part of content) {
+    if (
+      isObject(part) &&
+      part.type === "text" &&
+      typeof part.text === "string"
+    ) {
+      pieces.push(part.text);
+    }
+  }
+  return pieces.length === 0 ? undefined : pieces.join("\n");
+}
+
+function messageTimestamp(entry, message) {
+  if (
+    isObject(message) &&
+    typeof message.timestamp === "number" &&
+    Number.isFinite(message.timestamp)
+  ) {
+    return Math.trunc(message.timestamp);
+  }
+  if (typeof entry.timestamp === "string") {
+    const parsed = Date.parse(entry.timestamp);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function boundedHistoryEntry(entry) {
+  if (!isObject(entry) || entry.type !== "message") return undefined;
+  // session.read wraps each durable entry as Event { entryId, type,
+  // timestamp, data }; data is the session file entry itself.
+  const data = isObject(entry.data) ? entry.data : undefined;
+  if (data === undefined) return undefined;
+  const message = data.message;
+  if (!isObject(message)) return undefined;
+  const role = message.role;
+  if (role !== "user" && role !== "assistant") return undefined;
+  const text = textFromContent(message.content);
+  if (typeof text !== "string" || text.trim().length === 0) return undefined;
+  const timestamp =
+    messageTimestamp(data, message) ?? messageTimestamp(entry, message);
+  if (timestamp === undefined) {
+    throw new ProviderError(
+      "session.read returned a user/assistant message without a valid timestamp",
+    );
+  }
+  return {
+    role,
+    text:
+      text.length > HISTORY_MAX_TEXT_CHARS
+        ? text.slice(0, HISTORY_MAX_TEXT_CHARS)
+        : text,
+    timestamp,
+  };
+}
+
+function liveMessageTimestamp(message) {
+  if (!isObject(message)) return undefined;
+  if (
+    typeof message.timestamp === "number" &&
+    Number.isFinite(message.timestamp)
+  ) {
+    return Math.trunc(message.timestamp);
+  }
+  if (typeof message.timestamp === "string") {
+    const parsed = Date.parse(message.timestamp);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+/**
+ * The latest durable user/assistant message timestamp BEFORE a send. The live
+ * ring replay keeps old turns, so a user message_start is only this send's
+ * turn when its Pi timestamp is strictly after this durable tail AND its text
+ * is the exact sent text. Both timestamps come from Pi's own session/event
+ * stream, so no host clock is compared.
+ */
+async function latestDurableTimestamp(config) {
+  const result = await callAgent(
+    targetOf(config),
+    "session.read",
+    { id: config.sessionId },
+    callOptions(config),
+  );
+  if (!isObject(result) || !Array.isArray(result.entries)) {
+    throw new ProviderError("session.read returned a malformed result");
+  }
+  let latest;
+  for (const raw of result.entries) {
+    const parsed = boundedHistoryEntry(raw);
+    if (
+      parsed !== undefined &&
+      (latest === undefined || parsed.timestamp > latest)
+    ) {
+      latest = parsed.timestamp;
+    }
+  }
+  return latest;
+}
+
+function anchorKey(config) {
+  return `${config.jobId}\u0000${config.sessionId}`;
+}
+
+/** Per-session sent-message anchor; in-memory only, never persisted. */
+const sendAnchors = new Map();
+
+/** The Pocket-facing external-session provider (server-only). */
+const provider = {
+  async list() {
+    const config = await readConfig();
+    const job = await verifyLiveJob(config);
+    const cwd = typeof job.cwd === "string" ? job.cwd : "";
+    if (cwd.length === 0) {
+      throw new ProviderError("pinned job has no reported cwd");
+    }
+    const title =
+      typeof job.project === "string" && job.project.trim().length > 0
+        ? job.project
+        : cwd;
+    return [{ id: config.sessionId, title, cwd }];
+  },
+
+  async history(id) {
+    const config = await readConfig();
+    assertConversationId(id, config);
+    await verifyLiveJob(config);
+    const result = await callAgent(
+      targetOf(config),
+      "session.read",
+      { id: config.sessionId },
+      callOptions(config),
+    );
+    if (!isObject(result) || !Array.isArray(result.entries)) {
+      throw new ProviderError("session.read returned a malformed result");
+    }
+    const messages = [];
+    for (const raw of result.entries) {
+      const parsed = boundedHistoryEntry(raw);
+      if (parsed !== undefined) messages.push(parsed);
+    }
+    return messages.slice(-HISTORY_MAX_MESSAGES);
+  },
+
+  async send(id, text) {
+    const config = await readConfig();
+    assertConversationId(id, config);
+    if (typeof text !== "string") {
+      throw new ProviderError("message text must be a string");
+    }
+    if (text.trim().length === 0) {
+      throw new ProviderError("message text must be non-blank");
+    }
+    if (Buffer.byteLength(text, "utf8") > MAX_STEER_TEXT_BYTES) {
+      throw new ProviderError("message text exceeds 4096 UTF-8 bytes");
+    }
+    await verifyLiveJob(config);
+    // Record the durable tail BEFORE steering so the live ring replay cannot
+    // smuggle an older turn past the boundary.
+    const baselineTimestamp = await latestDurableTimestamp(config);
+    const key = anchorKey(config);
+    const anchor = { text, baselineTimestamp };
+    sendAnchors.set(key, anchor);
+    try {
+      // Exactly one session.steer. No retry, no local spawn, no fallback path.
+      const response = await callAgent(
+        targetOf(config),
+        "session.steer",
+        { job_id: config.jobId, message: text },
+        callOptions(config),
+      );
+      if (isObject(response) && response.success === false) {
+        const detail =
+          typeof response.error === "string"
+            ? response.error
+            : "session.steer reported failure";
+        throw new ProviderError(detail);
+      }
+    } catch (error) {
+      if (sendAnchors.get(key) === anchor) sendAnchors.delete(key);
+      throw error;
+    }
+  },
+
+  async *stream(id, signal) {
+    const config = await readConfig();
+    assertConversationId(id, config);
+    if (signal?.aborted) return;
+    await verifyLiveJob(config);
+    if (signal?.aborted) return;
+    const frames = streamAgent(
+      targetOf(config),
+      "session.stream",
+      { id: config.sessionId },
+      callOptions(config),
+      signal,
+    );
+    const anchor = sendAnchors.get(anchorKey(config));
+    let anchored = false;
+    let sawMessage = false;
+    try {
+      for await (const frame of frames) {
+        if (signal?.aborted) return;
+        if (frame.kind === "task") {
+          // The task frame is written before any source discriminator; skip it.
+          continue;
+        }
+        if (frame.kind !== "message") {
+          throw new ProviderError("session.stream returned an unknown frame");
+        }
+        sawMessage = true;
+        const value = frame.value;
+        if (!isObject(value)) {
+          throw new ProviderError(
+            "session.stream message frame is not an object",
+          );
+        }
+        if (value.source === "file") {
+          throw new ProviderError(
+            "session.stream returned durable file replay; refusing to present replay as live output",
+          );
+        }
+        if (value.source !== "live") {
+          throw new ProviderError(
+            "session.stream message frame has no live source discriminator",
+          );
+        }
+        const eventJobId = value.job_id ?? value.jobId;
+        if (eventJobId !== undefined && eventJobId !== config.jobId) {
+          throw new ProviderError(
+            "session.stream event belongs to a different job",
+          );
+        }
+        const eventSessionId = value.session_id ?? value.sessionId;
+        if (
+          eventSessionId !== undefined &&
+          eventSessionId !== config.sessionId
+        ) {
+          throw new ProviderError(
+            "session.stream event belongs to a different session",
+          );
+        }
+        if (anchor === undefined) {
+          throw new ProviderError(
+            "refusing live session stream without a recorded send anchor",
+          );
+        }
+        const type = value.type;
+        if (!anchored) {
+          // The job ring replays older turns before the current one. Only a
+          // user message_start with the exact sent text AND a Pi timestamp
+          // strictly after the pre-send durable tail opens the turn.
+          if (type === "message_start" && isObject(value.message)) {
+            const message = value.message;
+            const timestamp = liveMessageTimestamp(message);
+            const afterBaseline =
+              timestamp !== undefined &&
+              (anchor.baselineTimestamp === undefined ||
+                timestamp > anchor.baselineTimestamp);
+            if (message.role === "user") {
+              if (
+                timestamp !== undefined &&
+                anchor.baselineTimestamp !== undefined &&
+                timestamp <= anchor.baselineTimestamp
+              ) {
+                // Stale replay: identical text is not enough without a new
+                // Pi timestamp.
+                continue;
+              }
+              const text = textFromContent(message.content);
+              if (afterBaseline && text === anchor.text) {
+                anchored = true;
+                continue;
+              }
+              if (afterBaseline) {
+                throw new ProviderError(
+                  "live user message_start does not match the sent-message anchor (timestamp+text)",
+                );
+              }
+              continue;
+            }
+            if (message.role === "assistant" && afterBaseline) {
+              throw new ProviderError(
+                "live assistant turn began without the sent user message anchor",
+              );
+            }
+          }
+          // Stale turn_start / turn_end / agent_settled / message_update
+          // before the anchor are ignored, never emitted and never an end.
+          continue;
+        }
+        if (type === "message_update") {
+          const update = value.assistantMessageEvent;
+          if (
+            isObject(update) &&
+            update.type === "text_delta" &&
+            typeof update.delta === "string"
+          ) {
+            if (update.delta.length > 0) {
+              yield { type: "delta", text: update.delta };
+            }
+          }
+        } else if (type === "turn_end" || type === "agent_settled") {
+          yield { type: "end" };
+          return;
+        }
+        // Non-text live events (thinking/tool/turn bookkeeping) are ignored.
+      }
+      if (signal?.aborted) return;
+      if (!sawMessage) {
+        throw new ProviderError(
+          "session.stream ended without a live message frame",
+        );
+      }
+      if (!anchored) {
+        throw new ProviderError(
+          "live session stream ended without the sent user message anchor (missing or unmatched)",
+        );
+      }
+      throw new ProviderError("live session stream closed before turn_end");
+    } finally {
+      await frames.return?.().catch(() => undefined);
+    }
+  },
+};
+
+export default provider;

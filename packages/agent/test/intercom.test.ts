@@ -21,7 +21,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createAgentServer,
   createSkillRegistry,
@@ -32,6 +32,7 @@ import {
   encodeIntercomFrame,
   INTERCOM_MAX_FRAME_BYTES,
   probeIntercomBroker,
+  probeIntercomBrokers,
   resolveIntercomSocketPath,
   SKILL_CLASSIFICATION,
   SessionPresence,
@@ -351,12 +352,13 @@ async function postRpc(
   port: number,
   body: unknown,
   key: Buffer = testKey,
+  signer = callerIdentity,
 ): Promise<{
   status: number;
   parsed: { error?: { code?: number; message?: string }; result?: unknown };
 }> {
   const text = JSON.stringify(body);
-  const useHeaders = signedHeaders(key, callerIdentity, {
+  const useHeaders = signedHeaders(key, signer, {
     method: "POST",
     path: "/",
     body: text,
@@ -400,6 +402,74 @@ async function postRpc(
 }
 
 describe("ADR 0023 intercom as a local channel", () => {
+  it("accepts secondary presence only over the local signed path and never as a primary job lease", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mesh-second-"));
+    const target = liveSession(randomUUID());
+    const broker = await startFixtureBroker(dir, { sessions: [target] });
+    const presence = new SessionPresence();
+    vi.stubEnv("PI_CODING_AGENT_DIR", dir);
+    vi.stubEnv("PI_MESH_INTERCOM_SECONDARY_SOCKET", broker.socketPath);
+    const intercom = await probeIntercomBrokers();
+    const server = createAgentServer({
+      host: "127.0.0.1",
+      port: 0,
+      swarmKey: testKey,
+      identity: testIdentity,
+      sessionsRoot: dir,
+      presence,
+      intercom,
+    });
+    try {
+      expect(intercom).toEqual({
+        available: false,
+        secondarySocketPath: broker.socketPath,
+      });
+      const { port } = await server.start();
+      expect(server.agentCard().skills.map((s) => s.id)).toContain(
+        "intercom.list",
+      );
+      const register = (broker: string, signer = testIdentity) =>
+        postRpc(
+          port,
+          sendMessage("session.presence", {
+            action: "register",
+            session_id: target.id,
+            instance_id: "instance",
+            broker,
+          }),
+          testKey,
+          signer,
+        );
+      expect(
+        (await register("secondary", callerIdentity)).parsed.error?.code,
+      ).toBe(-32100);
+      expect((await register(broker.socketPath)).parsed.error?.code).toBe(
+        -32602,
+      );
+      expect((await register("secondary")).parsed.error).toBeUndefined();
+      expect(presence.isActive(target.id)).toBe(false);
+      expect(presence.register(target.id, "instance").active).toBe(false);
+      expect(presence.renew(target.id, "instance").active).toBe(false);
+      presence.withdraw(target.id, "instance");
+      const list = await postRpc(port, sendMessage("intercom.list"));
+      expect(list.parsed.result).toMatchObject({
+        message: {
+          parts: [{ data: { result: { sessions: [{ id: target.id }] } } }],
+        },
+      });
+      const denied = await postRpc(
+        port,
+        sendMessage("intercom.send", { to: target.id, message: "test" }),
+      );
+      expect(denied.parsed.error?.code).toBe(-32102);
+    } finally {
+      vi.unstubAllEnvs();
+      await server.stop();
+      await broker.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("framing: 4-byte big-endian length + JSON, 1 MiB cap", () => {
     const frame = encodeIntercomFrame({ type: "health", requestId: "r1" });
     const payload = Buffer.from(

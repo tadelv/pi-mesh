@@ -34,7 +34,10 @@ export interface PresenceOutcome {
   active: boolean;
 }
 
+export type PresenceBroker = "primary" | "secondary";
+
 interface PresenceLease {
+  broker: PresenceBroker;
   instanceId: string;
   expiresAt: number;
 }
@@ -51,12 +54,17 @@ export class SessionPresence {
     this.maxLeases = options.maxLeases ?? DEFAULT_MAX_PRESENCE_LEASES;
   }
 
-  register(sessionId: string, instanceId: string): PresenceOutcome {
+  register(
+    sessionId: string,
+    instanceId: string,
+    broker: PresenceBroker = "primary",
+  ): PresenceOutcome {
     const now = this.now();
     this.prune(now);
     const existing = this.leases.get(sessionId);
     if (existing !== undefined) {
-      if (existing.instanceId !== instanceId) return { active: false };
+      if (existing.instanceId !== instanceId || existing.broker !== broker)
+        return { active: false };
       // Re-registering the same instance is an idempotent refresh rather than
       // a second lease.
       existing.expiresAt = now + this.leaseTtlMs;
@@ -67,28 +75,45 @@ export class SessionPresence {
       return { active: false };
     }
     this.leases.set(sessionId, {
+      broker,
       instanceId,
       expiresAt: now + this.leaseTtlMs,
     });
     return { active: true };
   }
 
-  renew(sessionId: string, instanceId: string): PresenceOutcome {
+  renew(
+    sessionId: string,
+    instanceId: string,
+    broker: PresenceBroker = "primary",
+  ): PresenceOutcome {
     const now = this.now();
     this.prune(now);
     const existing = this.leases.get(sessionId);
-    if (existing === undefined || existing.instanceId !== instanceId) {
+    if (
+      existing === undefined ||
+      existing.instanceId !== instanceId ||
+      existing.broker !== broker
+    ) {
       return { active: false };
     }
     existing.expiresAt = now + this.leaseTtlMs;
     return { active: true };
   }
 
-  withdraw(sessionId: string, instanceId: string): PresenceOutcome {
+  withdraw(
+    sessionId: string,
+    instanceId: string,
+    broker: PresenceBroker = "primary",
+  ): PresenceOutcome {
     const now = this.now();
     this.prune(now);
     const existing = this.leases.get(sessionId);
-    if (existing === undefined || existing.instanceId !== instanceId) {
+    if (
+      existing === undefined ||
+      existing.instanceId !== instanceId ||
+      existing.broker !== broker
+    ) {
       // A stale or expired instance cannot remove its replacement.
       return { active: false };
     }
@@ -103,10 +128,10 @@ export class SessionPresence {
    * hidden from agent-facing live views. Pruning happens first so an expired
    * entry is never observable as live.
    */
-  isActive(sessionId: string): boolean {
+  isActive(sessionId: string, broker: PresenceBroker = "primary"): boolean {
     const now = this.now();
     this.prune(now);
-    return this.leases.has(sessionId);
+    return this.leases.get(sessionId)?.broker === broker;
   }
 
   private prune(now: number): void {

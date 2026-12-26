@@ -186,6 +186,8 @@ export class SessionPresenceClient {
     intervalMs: number,
   ) => PresenceTimer;
 
+  // Capture once: renew and withdrawal must address the original lease.
+  private readonly broker = process.env.PI_MESH_PRESENCE_BROKER;
   private target: Target | undefined;
   private shownTarget: Target | undefined;
   private desired: "on" | "off" = "off";
@@ -426,6 +428,7 @@ export class SessionPresenceClient {
         action,
         session_id: target.sessionId,
         instance_id: target.instanceId,
+        ...(this.broker === undefined ? {} : { broker: this.broker }),
       },
       { ...creds, timeoutMs: this.callTimeoutMs },
     );

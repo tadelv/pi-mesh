@@ -79,7 +79,7 @@ Each skill also declares its **exposure**:
 | `run.steer` | **gated on the spawn policy** (recognised run layout required) | `{ run_id, message (non-blank, ≤128 KiB UTF-8) }` | `{ run_id, request_id: string\|null, requested: boolean, observed_state: RunState }`; `request_id` is the committed filename without `.json` (no filesystem path is exposed); a terminal run is `-32109` naming the observed state; refused with `-32102` when closed, `-32004` when no recognised layout exists at all |
 | `intercom.list` | peer (ungated; read, live local broker required) | `{}` | `{ sessions: [{ id, name?, cwd, model, pid, started_at, last_activity }] }` - which Pi sessions are **live right now** on this machine, not which transcript files exist; refused with `-32004` (naming the broker) when absent. Remote (mesh) calls return only broker sessions whose exact broker `id` has an active `session.presence` lease: unregistered/legacy, withdrawn and expired sessions are hidden (ADR 0023 amendment). The broker's `endpointEpoch` is retained internally for send pinning and never returned. |
 | `intercom.send` | **gated on the spawn policy** (live local broker required) | `{ to, message }` | `{ delivery: delivered \| queued \| unknown \| failed, code?, reason?, injected, note? }`; refused with `-32102` when closed, `-32004` when the broker is absent, `-32101` when a remote `to` does not resolve uniquely to an active-lease broker session (unknown/ambiguous/hidden indistinguishable, nothing delivered). The resolved broker id AND its broker `endpointEpoch` are both pinned from the current list (a listing without an epoch is refused); the listing and lease are rechecked before connecting, and the lease is rechecked synchronously after connect/register immediately before the send frame is written. The broker's exact target (both `targetId` and `targetEpoch`) refuses a rebound endpoint with `E_TARGET_REBOUND`. Refusals happen before submission: once the send frame is written the broker owns delivery, the agent cannot recall or cancel it, and broker-side queued delivery to a disconnected session can outlive a later withdraw/expiry. Malformed principal metadata on a filtered skill is `-32602`, never an unfiltered local call. |
-| `session.presence` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ action: "register" \| "renew" \| "withdraw", session_id, instance_id }` | `{ active: boolean }`; refused with `-32100` outside the local boundary, `-32602` on malformed input |
+| `session.presence` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ action: "register" \| "renew" \| "withdraw", session_id, instance_id, broker?: "secondary" }` | `{ active: boolean }`; refused with `-32100` outside the local boundary, `-32602` on malformed input |
 | `session.decisions` | **gated on the spawn policy** (job manager required; confidential transport required) | `{}` or `{ job_id? }` | `{ decisions: [PendingDecision], receipts: [DecisionReceipt] }`; owner (paired control origin) sees its own jobs; a paired control delegate named by an applicable owner grant may observe pending items with server-computed `authority` (`owner` or `delegate`) and `answerable`; receipts are visible to the owner and to a paired delegate whose applicable grant covers that receipt's owner, delegate, node, canonical cwd, job, handle and expiry; refused with `-32110` on a non-confidential transport |
 | `session.decision.respond` | **gated on the spawn policy** (job manager required; confidential transport required) | `{ handle, answer, job_id? }` | `{ receipt: DecisionReceipt }`; `answer` is `{ kind: "choice", value }` for `select` (exact advertised option), `{ kind: "text", value }` for `input` (≤4096 UTF-8 bytes), `{ kind: "confirm", value: boolean }` for `confirm`, or `{ kind: "cancel" }`; refused with `-32110` non-confidential, `-32111` unknown/expired/retired/wrong-job, `-32112` already resolved (race/duplicate), `-32100` unauthorized owner/delegate, `-32602` wrong answer type/value |
 | `session.decisions.configure` | **gated on the spawn policy** (job manager required; confidential transport required; owner paired control only) | `{ action: "set_standing", grant }` \| `{ action: "clear_standing", grant_id }` \| `{ action: "set_override", job_id, override }` \| `{ action: "clear_override", job_id }` \| `{ action: "classify", handle, job_id?, action_id }` \| `{ action: "list" }` | `{ standing: Grant[], overrides: [{ job_id, override }], classified?: { handle, job_id, action_id } }`; refused with `-32110` non-confidential, `-32100` for a swarm peer or non-owner, `-32103` for an unknown job, `-32111` for an unknown/mismatched classify handle, `-32602` malformed grant/override/classify |
@@ -289,9 +289,22 @@ the swarm key is shared, so another key holder could claim the local id, but a
 remote holder still cannot pass the actual-loopback check. No transcript is
 written and no mesh job id is created.
 
-Input is exactly `{ action, session_id, instance_id }`, all non-blank strings
-(`session_id` and `instance_id` at most 256 UTF-8 bytes), and additional fields
-are `-32602`. The daemon keeps one volatile, in-memory lease per `session_id`:
+Input is `{ action, session_id, instance_id, broker?: "secondary" }`, all
+non-blank strings (`session_id` and `instance_id` at most 256 UTF-8 bytes).
+Unknown fields or broker values are `-32602`. Omission selects the primary
+broker. `secondary` selects only the operator-configured second broker and
+requires its successful startup probe (`-32004` otherwise). A caller cannot
+supply a path. Matching an instance below also requires the same broker on
+register, renew and withdraw. Only primary leases count for job visibility
+and control; secondary leases are for Intercom alone (ADR 0031).
+
+The CLI probes the primary and optional `PI_MESH_INTERCOM_SECONDARY_SOCKET`
+at startup. Either healthy broker supplies Intercom capability; the normal
+execution gate still applies. Remote lists require an exact ID and broker
+lease match. Sends resolve uniquely across all admitted brokers twice, pin
+broker, ID and endpoint epoch, and recheck the broker-bound lease before
+writing. A failed listing fails the request rather than resolving a partial
+view. The daemon keeps one volatile, in-memory lease per `session_id`:
 
 | Action | Result |
 |---|---|

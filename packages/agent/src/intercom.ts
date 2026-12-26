@@ -22,7 +22,7 @@
 
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { connect, type Socket } from "node:net";
 import { ErrorCode, PiMeshError } from "@pi-mesh/shared";
 
@@ -40,6 +40,8 @@ export interface IntercomOptions {
    * `$HOME/.pi/agent/intercom/broker.sock` when unset (broker/paths.ts).
    */
   socketPath?: string;
+  /** Optional second trusted broker, only after a successful startup probe. */
+  secondarySocketPath?: string;
   /** Per-operation timeout in milliseconds. Defaults to 5000. */
   timeoutMs?: number;
   /**
@@ -50,11 +52,34 @@ export interface IntercomOptions {
    */
   receiptWaitMs?: number;
   /**
-   * Whether the broker was present and healthy. The CLI probes this once at
+   * Whether the primary broker was healthy. The CLI probes each broker at
    * startup and passes the answer here; card, caps and dispatch then agree
-   * by construction. Defaults to false: absent broker, absent capability.
+   * by construction. Either healthy broker supports mesh Intercom.
    */
   available?: boolean;
+}
+
+export function hasIntercom(options?: IntercomOptions): boolean {
+  return (
+    options?.available === true || options?.secondarySocketPath !== undefined
+  );
+}
+
+/** ADR 0031: only local configuration chooses sockets, never a peer. */
+export async function probeIntercomBrokers(
+  secondary = process.env.PI_MESH_INTERCOM_SECONDARY_SOCKET,
+): Promise<IntercomOptions> {
+  const [available, secondaryAvailable] = await Promise.all([
+    probeIntercomBroker(),
+    secondary !== undefined &&
+      isAbsolute(secondary) &&
+      process.platform !== "win32" &&
+      secondary !== resolveIntercomSocketPath() &&
+      probeIntercomBroker(secondary),
+  ]);
+  return secondaryAvailable && secondary !== undefined
+    ? { available, secondarySocketPath: secondary }
+    : { available };
 }
 
 export interface IntercomSession {

@@ -9,7 +9,11 @@ import {
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { realpath, stat } from "node:fs/promises";
 import { ErrorCode, PiMeshError } from "@pi-mesh/shared";
-import { IntercomClient, type IntercomOptions } from "./intercom.js";
+import {
+  hasIntercom,
+  IntercomClient,
+  type IntercomOptions,
+} from "./intercom.js";
 import {
   createRunsPlane,
   defaultRulesPath,
@@ -509,7 +513,7 @@ export function createSkillRegistry(
     // The broker probe answer the CLI passed in (ADR 0023 decision 2):
     // card, caps and dispatch agree on this one flag, and a machine whose
     // broker appears later needs a restart - the same rule as runs/sessions.
-    intercomAvailable: options.intercom?.available ?? false,
+    intercomAvailable: hasIntercom(options.intercom),
   };
   const intercomOptions: IntercomOptions | undefined =
     options.intercom === undefined ? undefined : { ...options.intercom };
@@ -1511,7 +1515,7 @@ export function createSkillRegistry(
         "session.presence is restricted to the local swarm identity over loopback",
       );
     }
-    const allowed = ["action", "session_id", "instance_id"];
+    const allowed = ["action", "session_id", "instance_id", "broker"];
     // Only these markers are injected by the server after the wire input has
     // been validated; any other underscore-prefixed field is a caller-supplied
     // extra and is refused like any other unexpected key.
@@ -1555,17 +1559,52 @@ export function createSkillRegistry(
     };
     const sessionId = presenceId("session_id");
     const instanceId = presenceId("instance_id");
-    if (action === "register") return presence.register(sessionId, instanceId);
-    if (action === "renew") return presence.renew(sessionId, instanceId);
-    return presence.withdraw(sessionId, instanceId);
+    if (input.broker !== undefined && input.broker !== "secondary") {
+      throw new PiMeshError(
+        -32602,
+        "session.presence broker must be secondary or omitted",
+      );
+    }
+    if (
+      input.broker === "secondary" &&
+      intercomOptions?.secondarySocketPath === undefined
+    ) {
+      throw new PiMeshError(-32004, "secondary Intercom broker unavailable");
+    }
+    return presence[action](sessionId, instanceId, input.broker ?? "primary");
   });
 
-  const intercomClient = (): IntercomClient =>
-    new IntercomClient(intercomOptions ?? {});
+  const primary = intercomOptions?.available
+    ? new IntercomClient(intercomOptions)
+    : undefined;
+  const secondary =
+    intercomOptions?.secondarySocketPath === undefined
+      ? undefined
+      : new IntercomClient({
+          ...intercomOptions,
+          socketPath: intercomOptions.secondarySocketPath,
+        });
+  const localBroker = () => {
+    if (!primary)
+      throw new PiMeshError(-32004, "primary Intercom broker unavailable");
+    return primary;
+  };
+  // ADR 0031: never resolve an alias from a partial list. A failed broker
+  // read rejects the operation, not just that broker's contribution.
+  const brokers = { primary, secondary };
+  const listEndpoints = async () => {
+    const lists = await Promise.all(
+      (["primary", "secondary"] as const).map(async (broker) => {
+        const client = brokers[broker];
+        if (!client) return [];
+        const sessions = await client.listSessions();
+        return sessions.map((session) => ({ ...session, broker, client }));
+      }),
+    );
+    return lists.flat();
+  };
   skills.register("intercom.list", async (input) => {
-    const client = intercomClient();
     assertSkillRequirement("intercom.list", availability);
-    const sessions = await client.listSessions();
     // M1.3 slice 3 (ADR 0023 amendment): an authenticated mesh caller sees
     // only broker sessions whose exact broker id matches an active Pi session
     // presence lease. Unregistered/legacy, expired and opted-out sessions
@@ -1576,8 +1615,10 @@ export function createSkillRegistry(
     const principal = principalFromInput(input);
     const visible =
       principal === undefined
-        ? sessions
-        : sessions.filter((session) => presence.isActive(session.id));
+        ? await localBroker().listSessions()
+        : (await listEndpoints()).filter((session) =>
+            presence.isActive(session.id, session.broker),
+          );
     return {
       sessions: visible.map((session) => ({
         id: session.id,
@@ -1599,12 +1640,11 @@ export function createSkillRegistry(
         "intercom.send to and message must be non-blank",
       );
     }
-    const client = intercomClient();
     assertSkillRequirement("intercom.send", availability);
     const principal = principalFromInput(input);
     if (principal === undefined) {
       // Local non-mesh Intercom use is untouched.
-      return client.sendMessage(to, message);
+      return localBroker().sendMessage(to, message);
     }
     // M1.3 slice 3 (ADR 0023 amendment): resolve the target uniquely against
     // the CURRENT live broker list (exact id or displayed name), require an
@@ -1621,16 +1661,15 @@ export function createSkillRegistry(
         "intercom.send refused: target is not a uniquely registered live session",
       );
     };
-    const resolveUnique = (
-      sessions: { id: string; name?: string; endpointEpoch?: string }[],
-    ) => {
-      const matches = sessions.filter(
+    const resolveUnique = async () => {
+      const matches = (await listEndpoints()).filter(
         (session) => session.id === to || session.name === to,
       );
       return matches.length === 1 ? matches[0] : undefined;
     };
-    const initial = resolveUnique(await client.listSessions());
+    const initial = await resolveUnique();
     if (initial === undefined) return refuseTarget();
+    const { client, broker } = initial;
     const pinnedId = initial.id;
     // The broker's exact target requires BOTH targetId and targetEpoch; a
     // listing without an epoch cannot be pinned, so it is refused like an
@@ -1639,20 +1678,21 @@ export function createSkillRegistry(
     if (pinnedEpoch === undefined || pinnedEpoch.length === 0) {
       return refuseTarget();
     }
-    if (!presence.isActive(pinnedId)) return refuseTarget();
+    if (!presence.isActive(pinnedId, broker)) return refuseTarget();
     // Recheck against a fresh broker listing and the current lease immediately
     // before handing the pinned exact id+epoch to the broker. If the alias now
     // points elsewhere, the endpoint rebound, or the session disappeared,
     // refuse instead of retargeting.
-    const recheck = resolveUnique(await client.listSessions());
+    const recheck = await resolveUnique();
     if (
       recheck === undefined ||
+      recheck.broker !== broker ||
       recheck.id !== pinnedId ||
       recheck.endpointEpoch !== pinnedEpoch
     ) {
       return refuseTarget();
     }
-    if (!presence.isActive(pinnedId)) return refuseTarget();
+    if (!presence.isActive(pinnedId, broker)) return refuseTarget();
     // The lease is rechecked synchronously AFTER connect/registerSender and
     // immediately before the send frame is written (the connect can outlive
     // the lease). Past that write the broker owns delivery: the agent cannot
@@ -1662,7 +1702,7 @@ export function createSkillRegistry(
       targetId: pinnedId,
       targetEpoch: pinnedEpoch,
       beforeWrite: () => {
-        if (!presence.isActive(pinnedId)) return refuseTarget();
+        if (!presence.isActive(pinnedId, broker)) return refuseTarget();
       },
     });
   });

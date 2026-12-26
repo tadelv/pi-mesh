@@ -85,6 +85,30 @@ history. A job stopped before its first turn was saved cannot be resumed.
 Resume opens the saved conversation under a new interactive job id; close any
 other writer first to avoid corrupting history. See [ADR 0029](../../../docs/adr/0029-pocket-session-lifecycle.md).
 
+## Optional mesh presence (ADR 0031)
+
+For a trusted same-user installation only. Leave this off to keep Pocket
+sessions out of regular mesh discovery. Do not change the Pocket listener,
+share its credential file, symlink socket directories or widen execution grants.
+
+1. In the **Pocket Pi wrapper**, keep the dedicated `PI_CODING_AGENT_DIR`.
+   Load `packages/pi-overseer` and pi-intercom. Set
+   `PI_MESH_PRESENCE_BROKER=secondary` **in the wrapper**, after the spawner
+   strips `PI_MESH_*`. The extension needs the user's existing regular mesh
+   identity and key under its home, and the regular local agent port. This is
+   appropriate only for Pi processes already trusted as that mesh user.
+2. On the **regular mesh agent**, set `PI_MESH_INTERCOM_SECONDARY_SOCKET`
+   to the absolute path of the wrapper's `$PI_CODING_AGENT_DIR/intercom/broker.sock`.
+   Keep its own primary directory unchanged. Start the brokers first; the
+   agent probes once at startup. Check for active jobs before any restart.
+3. In a new Pocket session, verify the exact Pi ID appears in signed
+   `intercom.list` and disappears on opt-out. The regular mesh does not own
+   the Pocket job. `intercom.send` still requires its own execution grant.
+   If an admitted broker goes away, listing and sending fail closed until it
+   returns or the regular agent restarts. Remove both settings to roll back.
+
+## Tests
+
 Run `node --test experiments/pocket/service/agent.test.mjs` after building.
 Tests use the built signed control client and a temporary Pi RPC fixture; they
 need no real Pi credentials, deployment or discovery. Set

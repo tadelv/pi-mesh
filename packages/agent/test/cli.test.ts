@@ -4,7 +4,7 @@ import { chmod, mkdtemp, readdir, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { joinTxtValue } from "@pi-mesh/protocol";
 import { run } from "../src/cli.js";
 import {
@@ -721,6 +721,9 @@ describe("agent CLI", () => {
     const oldRunsTmp = process.env.PI_MESH_RUNS_TMP;
     process.env.HOME = home;
     process.env.PI_MESH_PORT = "47931";
+    // HOME alone does not isolate a test launched inside a managed Pi session.
+    vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+    vi.stubEnv("PI_MESH_INTERCOM_SECONDARY_SOCKET", undefined);
     // Pin the runs scan root to an empty dir: the expectation below assumes
     // no recognised run layout, and the real temp dir is machine state.
     process.env.PI_MESH_RUNS_TMP = await mkdtemp(
@@ -765,6 +768,7 @@ describe("agent CLI", () => {
       else process.env.HOME = oldHome;
       if (oldPort === undefined) delete process.env.PI_MESH_PORT;
       else process.env.PI_MESH_PORT = oldPort;
+      vi.unstubAllEnvs();
       if (oldRunsTmp === undefined) delete process.env.PI_MESH_RUNS_TMP;
       else process.env.PI_MESH_RUNS_TMP = oldRunsTmp;
     }

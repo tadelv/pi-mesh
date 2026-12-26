@@ -134,6 +134,26 @@ afterEach(async () => {
 });
 
 describe("session presence heartbeat client", () => {
+  it("keeps the secondary broker on register, renew and withdrawal", async () => {
+    vi.stubEnv("PI_MESH_PRESENCE_BROKER", "secondary");
+    try {
+      const { client, calls, timers } = makeClient((c) => ({
+        active: c.input.action !== "withdraw",
+      }));
+      await client.start(SESSION_A);
+      timers.active()[0]!.callback();
+      await client.whenIdle();
+      await client.optOut();
+      expect(calls.map((c) => [c.input.action, c.input.broker])).toEqual([
+        ["register", "secondary"],
+        ["renew", "secondary"],
+        ["withdraw", "secondary"],
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("registers by default with the actual Pi session id, renews every 15s on an unref'd timer and re-registers when the lease is missing", async () => {
     const replies = [
       { active: true },

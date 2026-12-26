@@ -285,6 +285,100 @@ function clockPresence(start = 0) {
 }
 
 describe("M1.3 slice 3 visibility filtering (direct registry with principal markers)", () => {
+  it("never falls back to primary when secondary registration or a broker lookup fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mesh-down-"));
+    tempDirs.push(dir);
+    const primary = await startBroker(dir, {
+      sessions: [fxSession(S1, "worker")],
+    });
+    try {
+      const presence = new SessionPresence();
+      const intercom = { available: true, socketPath: primary.socketPath };
+      const normal = createSkillRegistry({ presence, intercom });
+      await expect(
+        normal.invoke("session.presence", {
+          _presenceLocal: true,
+          action: "register",
+          session_id: S1,
+          instance_id: "one",
+          broker: "secondary",
+        }),
+      ).rejects.toMatchObject({ code: -32004 });
+      expect(presence.isActive(S1)).toBe(false);
+      presence.register(S1, "one");
+      const input = {
+        _principalKind: "peer",
+        _peerId: PEER_ID,
+        to: "worker",
+        message: "hello",
+      };
+      await normal.invoke("intercom.send", input);
+      const partial = createSkillRegistry({
+        presence,
+        intercom: { ...intercom, secondarySocketPath: join(dir, "gone.sock") },
+      });
+      await expect(
+        partial.invoke("intercom.send", input),
+      ).rejects.toMatchObject({ code: -32004 });
+      expect(primary.received.filter((m) => m.type === "send")).toHaveLength(1);
+    } finally {
+      await primary.close();
+    }
+  });
+
+  it("isolates secondary leases, pins the broker and refuses ambiguous or withdrawn targets", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mesh-two-"));
+    tempDirs.push(dir);
+    const primary = await startBroker(dir, {
+      sessions: [fxSession(S1, "same"), fxSession(S3)],
+    });
+    const secondary = await startBroker(dir, {
+      sessions: [fxSession(S2, "same"), fxSession(LEGACY)],
+    });
+    try {
+      const presence = new SessionPresence();
+      presence.register(S1, "one");
+      presence.register(S2, "two", "secondary");
+      presence.register(S3, "wrong", "secondary");
+      presence.register(LEGACY, "wrong");
+      const registry = createSkillRegistry({
+        intercom: {
+          available: true,
+          socketPath: primary.socketPath,
+          secondarySocketPath: secondary.socketPath,
+        },
+        presence,
+        jobs: fakeJobs([{ id: "private", peerId: OTHER_PEER, sessionId: S2 }]),
+      });
+      const peer = { _principalKind: "peer", _peerId: PEER_ID };
+      const send = (to: string) =>
+        registry.invoke("intercom.send", { ...peer, to, message: "hello" });
+      const ids = async (input: Record<string, unknown>) => {
+        const result = (await registry.invoke("intercom.list", input)) as {
+          sessions: { id: string }[];
+        };
+        return result.sessions.map((s) => s.id);
+      };
+      expect(await ids(peer)).toEqual([S1, S2]);
+      expect(await ids({})).toEqual([S1, S3]);
+      expect(await registry.invoke("process.list", peer)).toEqual({ jobs: [] });
+      for (const to of ["same", S3, LEGACY])
+        await expect(send(to)).rejects.toMatchObject({ code: -32101 });
+      await send(S2);
+      expect(primary.received.filter((m) => m.type === "send")).toHaveLength(0);
+      const sends = () => secondary.received.filter((m) => m.type === "send");
+      expect(sends()).toMatchObject([
+        { raw: { targetId: S2, targetEpoch: `epoch-${S2}` } },
+      ]);
+      presence.withdraw(S2, "two", "secondary");
+      expect(await ids(peer)).toEqual([S1]);
+      await expect(send(S2)).rejects.toMatchObject({ code: -32101 });
+      expect(sends()).toHaveLength(1);
+    } finally {
+      await Promise.all([primary.close(), secondary.close()]);
+    }
+  });
+
   it("intercom.list hides unregistered, expired and withdrawn sessions; local non-mesh sees all", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-mesh-visibility-"));
     tempDirs.push(dir);

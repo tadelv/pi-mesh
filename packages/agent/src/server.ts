@@ -51,6 +51,7 @@ import {
   type SkillRegistryOptions,
 } from "./skills.js";
 import { assertSkillRequirement } from "./skills.js";
+import { hasIntercom } from "./intercom.js";
 import {
   isLoopbackRemoteAddress,
   jobVisibleToPrincipal,
@@ -363,7 +364,7 @@ export class HttpAgentServer implements AgentServer {
   private readonly sessionsAvailable: boolean;
   /**
    * Whether the local intercom broker answered the health probe at startup
-   * (ADR 0023), from `options.intercom.available`. Card, caps and dispatch
+   * (ADR 0023), from the configured broker probes. Card, caps and dispatch
    * all read this one flag, so advertisement and serving cannot disagree.
    */
   private readonly intercomAvailable: boolean;
@@ -391,7 +392,7 @@ export class HttpAgentServer implements AgentServer {
     this.sessionsAvailable = hasRecognisedSessionLayout(
       options.sessionsRoot ?? defaultSessionsRoot(),
     );
-    this.intercomAvailable = options.intercom?.available ?? false;
+    this.intercomAvailable = hasIntercom(options.intercom);
     this.spawnPolicy = options.spawnPolicy ?? parseSpawnPolicy();
     this.confidential = options.confidential ?? isConfidentialRequest;
     if (this.spawnPolicy.warning !== undefined) {
@@ -924,7 +925,7 @@ export class HttpAgentServer implements AgentServer {
           call.input !== null &&
           !Array.isArray(call.input)
         ) {
-          const allowed = ["action", "session_id", "instance_id"];
+          const allowed = ["action", "session_id", "instance_id", "broker"];
           for (const key of Object.keys(call.input)) {
             if (!allowed.includes(key)) {
               throw new PiMeshError(

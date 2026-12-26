@@ -1065,6 +1065,8 @@ async function confirmStart(config, result, cwd, records, save) {
 
 /** The Pocket-facing external-session provider (server-only). */
 const provider = {
+  // Reuse the same authenticated, pinned queue read while no tab is open.
+  backgroundQueue: true,
   async workspaces() {
     return {
       nodes: (await nodeInventory()).map(({ id, name, online }) => ({
@@ -1316,12 +1318,19 @@ const provider = {
       Array.isArray(list) && list.every((item) => typeof item === "string");
     if (
       typeof result?.busy !== "boolean" ||
+      (result.revision !== undefined &&
+        (!Number.isSafeInteger(result.revision) || result.revision < 0)) ||
       !strings(result.steering) ||
       !strings(result.followUp)
     )
       throw new ProviderError("session.queue returned a malformed result");
-    const { busy, steering, followUp } = result;
-    return { busy, steering, followUp };
+    const { busy, steering, followUp, revision } = result;
+    return {
+      busy,
+      steering,
+      followUp,
+      ...(revision !== undefined && { revision }),
+    };
   },
 
   async enqueue(id, mode, message) {

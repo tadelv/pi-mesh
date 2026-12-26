@@ -64,7 +64,7 @@ Each skill also declares its **exposure**:
 | `session.status` | peer (ungated; read, job manager required) | `{ job_id }` | `{ model?, thinkingLevel?, tokens?, cost?, contextUsage? }` from `get_state` + `get_session_stats` |
 | `process.list` | peer (ungated; job manager required) | `{}` | `{ jobs: [{ job_id, session_id (nullable), pid (nullable), project, cwd, state, started_at, exit? }] }`. Remote agent peers see only jobs whose `session_id` has an active `session.presence` lease; a paired control origin keeps visibility of jobs whose recorded `originKind` is `control` and stored `peerId` exactly equals its authenticated control id (ADR 0024). A matching label with peer origin kind is never promoted. `session.abort`/`process.stop` are not filtered |
 | `session.steer` | **gated on the spawn policy** | `{ job_id (mesh id, not PID), message (≤4096 UTF-8 bytes) }` | Pi RPC response; refused with `-32102` when closed; for a remote known job whose Pi session lease is inactive/unregistered/expired, refused with `-32100` unless the caller is the job's verified paired-control origin with the current grant (active leases retain collaboration) |
-| `session.queue` | **gated**, confidential, paired job owner only | `{ job_id }` | `{ busy: boolean, steering: string[], followUp: string[] }` |
+| `session.queue` | **gated**, confidential, paired job owner only | `{ job_id }` | `{ busy: boolean, steering: string[], followUp: string[], revision: number }` |
 | `session.enqueue` | **gated**, confidential, paired job owner only | `{ job_id, mode: "steer" \| "followUp", message }` | `{ disposition: "queued" \| "started" \| "handled" }` |
 | `session.resume` | **gated on the spawn policy** | `{ session_id, acknowledge_concurrent_writers: true, interactive? }` | `{ job_id, pid, session_id }`; refused with `-32102` when closed. `interactive: true` additionally requires a paired control, confidential transport and explicit workspace (ADR 0029) |
 | `session.abort` | peer (ungated) | `{ job_id (mesh id, not PID) }` | Pi RPC response |
@@ -183,6 +183,13 @@ first event only a confirmed zero means empty. Missing, malformed, oversized
 or inconsistent evidence fails closed (`-32603`), never a truncated list.
 No pending queue is published in inventory, transcript replay or live events.
 Ordinary messages that Pi consumes still have normal transcript visibility.
+
+`revision` (ADR 0032) starts at zero per job and increments once per Pi
+`agent_settled` event, including aborted runs. It is an in-memory invalidation
+hint, not a success or delivery receipt. When it changes, refresh durable
+history once the job and queues are idle, even if both reads saw idle.
+Older agents omit it; keep busy-to-idle recovery for those agents. Do not
+compare revisions across jobs or expose them in `process.list`.
 
 `session.enqueue` makes the same fresh check and refuses `-32113` without a
 prompt if not busy. Otherwise it sends **one** Pi `prompt` with the original

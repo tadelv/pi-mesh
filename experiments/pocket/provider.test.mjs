@@ -493,6 +493,40 @@ function observeCalls(t, loseAck = false) {
   return calls;
 }
 
+test("signed queue preserves a settlement between idle reads without sending or streaming", async () => {
+  await withHarness({}, async (h) => {
+    assert.equal(
+      provider.backgroundQueue,
+      true,
+      "opt in to closed-session revision checks",
+    );
+    const before = await provider.queue(SESSION_ID);
+    h.report().event({ type: "agent_settled" });
+    const after = await provider.queue(SESSION_ID);
+    assert.equal(before.busy, false);
+    assert.equal(after.busy, false);
+    assert.equal(after.revision, 1);
+    assert.equal(before.revision, 0);
+    assert.deepEqual(
+      h.commands.map((c) => c.type),
+      ["get_state", "get_state"],
+    );
+  });
+});
+
+test("signed queue accepts a legacy agent but not an invalid settlement revision", async (t) => {
+  await withHarness({}, async (h) => {
+    const legacy = { busy: false, steering: [], followUp: [] };
+    let snapshot = legacy;
+    t.mock.method(h.jobs, "queueSnapshot", async () => snapshot);
+    assert.deepEqual(await provider.queue(SESSION_ID), legacy);
+    for (const revision of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "private"]) {
+      snapshot = { ...legacy, revision };
+      await assert.rejects(provider.queue(SESSION_ID), /malformed result/);
+    }
+  });
+});
+
 test("signed queue and enqueue use the selected job and preserve Pi's modes, text and dispositions", async (t) => {
   const calls = observeCalls(t);
   await withHarness({}, async (a) => {
@@ -502,6 +536,7 @@ test("signed queue and enqueue use the selected job and preserve Pi's modes, tex
       calls.length = 0;
       const job = { job_id: b.record.id };
       assert.deepEqual(await provider.queue(id), {
+        revision: 0,
         busy: false,
         steering: [],
         followUp: [],
@@ -510,7 +545,11 @@ test("signed queue and enqueue use the selected job and preserve Pi's modes, tex
       b.state.busy = true;
       b.state.pending = 3;
       b.report().event({ type: "queue_update", ...pending });
-      assert.deepEqual(await provider.queue(id), { busy: true, ...pending });
+      assert.deepEqual(await provider.queue(id), {
+        busy: true,
+        revision: 0,
+        ...pending,
+      });
       const expected = [
         ["process.list", {}],
         ["session.queue", job],

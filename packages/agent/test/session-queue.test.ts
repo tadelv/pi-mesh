@@ -188,9 +188,38 @@ describe("owner queue (ADR 0028)", () => {
     });
   }
 
+  it("counts only settled turns on the selected job, even when both reads see idle", async () => {
+    const f = await fixture();
+    const otherJob = f.start();
+    f.state.isStreaming = false;
+    const idle = { busy: false, steering: [], followUp: [] };
+    await expect(f.call("session.queue")).resolves.toEqual({
+      ...idle,
+      revision: 0,
+    });
+    f.report.event!({ type: "turn_end" });
+    f.report.event!({ type: "agent_end", willRetry: true });
+    otherJob.report.event!({ type: "agent_settled" });
+    await expect(f.call("session.queue")).resolves.toEqual({
+      ...idle,
+      revision: 0,
+    });
+    f.report.event!({ type: "agent_settled" });
+    f.report.event!({ type: "agent_settled" });
+    await expect(f.call("session.queue")).resolves.toEqual({
+      ...idle,
+      revision: 2,
+    });
+    await expect(
+      f.call("session.queue", { job_id: otherJob.job_id }),
+    ).resolves.toEqual({ ...idle, revision: 1 });
+    expect(JSON.stringify(f.jobs.list())).not.toContain('"revision"');
+  });
+
   it("joins fresh state to the latest full snapshot by job, never live tail, replay or inventory", async () => {
     const f = await fixture();
     await expect(f.call("session.queue")).resolves.toEqual({
+      revision: 0,
       busy: true,
       steering: [],
       followUp: [],
@@ -202,6 +231,7 @@ describe("owner queue (ADR 0028)", () => {
     f.state.pendingMessageCount = 3;
     f.state.isStreaming = false;
     await expect(f.call("session.queue")).resolves.toEqual({
+      revision: 0,
       busy: false,
       ...latest,
     });
@@ -219,6 +249,7 @@ describe("owner queue (ADR 0028)", () => {
     f.report.event!({ type: "queue_update", steering: [], followUp: [] });
     f.state.pendingMessageCount = 0;
     await expect(f.call("session.queue")).resolves.toEqual({
+      revision: 0,
       busy: false,
       steering: [],
       followUp: [],
@@ -264,6 +295,7 @@ describe("owner queue (ADR 0028)", () => {
     f.state.isStreaming = true;
     update(["fresh"]);
     await expect(f.call("session.queue")).resolves.toEqual({
+      revision: 0,
       busy: true,
       steering: ["fresh"],
       followUp: [],
@@ -292,6 +324,7 @@ describe("owner queue (ADR 0028)", () => {
     await f.call("session.enqueue", enqueue);
     await f.call("session.enqueue", { mode: "steer", message: "now" });
     await expect(f.call("session.queue")).resolves.toEqual({
+      revision: 0,
       busy: true,
       steering: ["now"],
       followUp: [enqueue.message],

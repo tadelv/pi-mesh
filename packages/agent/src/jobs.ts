@@ -329,6 +329,7 @@ export class JobManager {
   private readonly retainedOutputBytes = new Map<string, number>();
   private readonly liveEvents = new Map<string, LiveStreamEvent[]>();
   private readonly queues = new Map<string, QueueMessages | null>();
+  private readonly settlements = new WeakMap<JobRecord, number>();
   private readonly liveSubscribers = new Map<string, Set<LiveJobStream>>();
   private readonly peerStarts = new Map<string, number[]>();
   /** Bounded volatile pending decisions and delegation policies (ADR 0026). */
@@ -474,6 +475,10 @@ export class JobManager {
             this.queues.set(record.id, queueMessages(event));
           }
           return;
+        }
+        // ADR 0032: a whole turn may fit between two idle queue reads.
+        if (event.type === "agent_settled" && record.state === "running") {
+          this.settlements.set(record, (this.settlements.get(record) ?? 0) + 1);
         }
         this.publishLiveEvent(record.id, event);
       },
@@ -691,7 +696,7 @@ export class JobManager {
   async queueSnapshot(
     id: string,
     principal: PresencePrincipal,
-  ): Promise<QueueMessages & { busy: boolean }> {
+  ): Promise<QueueMessages & { busy: boolean; revision: number }> {
     const job = this.jobs.get(id);
     if (job === undefined) {
       throw new PiMeshError(ErrorCode.UnknownJob, "Unknown job");
@@ -742,6 +747,7 @@ export class JobManager {
     }
     return {
       busy: state.isStreaming,
+      revision: this.settlements.get(job) ?? 0,
       steering: [...messages.steering],
       followUp: [...messages.followUp],
     };

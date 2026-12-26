@@ -51,11 +51,18 @@ Default export object:
   (`session.read`) as an in-memory per-session send anchor, then calls
   `session.steer` exactly once for the pinned `job_id`; no retry, no fallback,
   no spawn. A failed steer clears the anchor.
-- `queue(id)` -> `{ busy: boolean, steering: string[], followUp: string[] }` —
+- `queue(id)` -> `{ busy: boolean, steering: string[], followUp: string[], revision?: number }` —
   reads `session.queue` for the pinned live job. This is a point-in-time
   snapshot of Pi's streaming flag and pending text, not transcript history.
+  Optional `revision` counts settlements for this job; refresh history when
+  it changes at idle, even if no busy state was observed. Older agents omit it.
   Re-read after enqueue and on reconnect. An unavailable or inconsistent
   snapshot is an error, not an empty queue.
+- `backgroundQueue: true` opts into Pocket’s owner-only completion marks and
+  **Pi finished** notifications for already listed, unarchived sessions. The
+  same signed queue reads run even without an open tab. First observations
+  are silent, older agents without revisions cannot signal completions, and
+  the alert contains no transcript, project or machine name.
 - `enqueue(id, mode, message)` -> `{ disposition: "queued" | "started" | "handled" }`
   sends one `session.enqueue` for that job. Use `"steer"` to redirect ongoing
   work or `"followUp"` for input after it. Text must be nonblank and at most

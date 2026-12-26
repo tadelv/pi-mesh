@@ -20,7 +20,6 @@ const fields = [
   "name",
   "peerId",
   "port",
-  "workspaceRoot",
   "sessionsRoot",
   "piBinary",
   "credentialsPath",
@@ -54,7 +53,9 @@ async function configure() {
   const file = privatePath(process.argv[2]);
   const config = JSON.parse(readFileSync(file, "utf8"));
   if (!Object.hasOwn(config, "maxJobs")) config.maxJobs = 10;
-  check(Object.keys(config).length === fields.length + 1);
+  const named = Object.hasOwn(config, "workspaces");
+  check(named !== Object.hasOwn(config, "workspaceRoot"));
+  check(Object.keys(config).length === fields.length + 2);
   check(
     Number.isInteger(config.maxJobs) &&
       config.maxJobs >= 1 &&
@@ -78,7 +79,9 @@ async function configure() {
       isUuid(controlId) &&
       peerId.toLowerCase() !== controlId.toLowerCase(),
   );
-  check(isAbsolute(workspaceRoot) && isAbsolute(piBinary));
+  if (!named)
+    check(isAbsolute(workspaceRoot) && workspaceRoot.trim() === workspaceRoot);
+  check(isAbsolute(piBinary));
   config.piBinary = resolvePiBinary(piBinary);
   const home = realpathSync.native(userInfo().homedir);
   config.stateDir = privatePath(config.stateDir, true);
@@ -107,6 +110,7 @@ async function serve(config) {
     peerId,
     port,
     workspaceRoot,
+    workspaces,
     sessionsRoot,
     piBinary,
     credentialsPath,
@@ -117,7 +121,12 @@ async function serve(config) {
   process.env.PI_CODING_AGENT_DIR = join(stateDir, "agent");
   // Suppress RPC diagnostics with extension-supplied fields.
   process.env.PI_MESH_LOG_LEVEL = "error";
-  const paths = { workspaceRoot, sessionsRoot, piBinary };
+  // Both layers validate and pin the same explicit configuration before listen.
+  const paths = {
+    ...(workspaces === undefined ? { workspaceRoot } : { workspaces }),
+    sessionsRoot,
+    piBinary,
+  };
   const spawn = createPiSpawner({ ...paths, readinessTimeoutMs: 25_000 });
   let stopping = false;
   const jobs = new JobManager({
@@ -144,6 +153,7 @@ async function serve(config) {
   agent.server.on("connection", (socket) => {
     if (!isLoopbackRemoteAddress(socket.remoteAddress)) socket.destroy();
   });
+  stage = "service";
   try {
     await agent.start();
     await new Promise((resolve) => {
@@ -161,7 +171,6 @@ process.umask(0o077);
 let stage = "configuration";
 try {
   const config = await configure();
-  stage = "service";
   await serve(config);
 } catch {
   // JSON parser diagnostics and exception causes may contain credential bytes.

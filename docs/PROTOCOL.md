@@ -122,10 +122,10 @@ and `thinkingLevel` from `get_state`, and `tokens`, `cost` and `contextUsage` fr
 Pi has no model or window, and its `tokens`/`percent` are `null` right after
 compaction; the dashboard shows that as unknown rather than as 0% or a full bar.
 The status path never sends `set_model`.
-- `process.spawn`'s `cwd`, when given, must resolve inside the workspace root
-  (which defaults to the user's home directory), because the realpath check is
-  an accident guard and project selector. It is not a sandbox: the spawned
-  agent can leave that directory at will.
+- `process.spawn`'s `cwd` must resolve inside an authorized workspace. The
+  ordinary agent defaults to home; named workspaces below require an explicit
+  absolute `cwd`. The realpath check is an accident guard and project selector,
+  not a sandbox: the spawned agent can leave that directory at will.
 - The child inherits the parent's environment except for every `PI_MESH_*`
   variable. This keeps mesh secrets out of the child without pretending to
   provide process isolation; Pi is not a sandbox.
@@ -195,17 +195,24 @@ An invalid acknowledgement (`-32603`) or lost reply leaves the outcome
 unknown: do not automatically retry or fall back to `session.steer`. There is
 no cancellation skill: Pi's `clear_queue` would remove unrelated inputs too.
 
-### Workspace selection and empty interactive start (ADR 0027)
+### Workspace selection and empty interactive start (ADRs 0027, 0030)
 
 `workspace.list` and `workspace.create` require the same execution grant as
 `process.spawn` (`-32102` when closed), a paired control principal (`-32100`
 for an allowed swarm peer), and a confidential connection (TLS or actual
 loopback, `-32110` otherwise). They are advertised only with the gate open and
-an explicit nonblank `PI_MESH_WORKSPACE`. The implicit home fallback for
-ordinary spawn is never exposed by these skills (`-32004` if unconfigured).
+an explicit workspace (`PI_MESH_WORKSPACE` on the CLI). The implicit home
+fallback for ordinary spawn is never exposed by these skills (`-32004` if
+unconfigured).
 
-- `workspace.list {}` lists the single configured root. With `{ path }`, it
-  lists immediate directories sorted by name, not files, symlinks or entries
+- `workspace.list {}` returns `{ directories: [{ name, path }] }` for all
+  configured roots in configuration order. The dedicated Pocket service takes
+  either `workspaceRoot` (legacy basename label) or `workspaces: [{ name, path }]`
+  (distinct display labels and disjoint absolute roots). Root paths on the wire
+  are canonical. If any root has changed, the roots listing fails (`-32102`)
+  rather than silently omitting it. A targeted call checks its own root.
+- `workspace.list { path }` lists immediate directories sorted by their actual
+  names, not files, symlinks or entries
   whose names are not valid UTF-8. The limit is 256 directories and 4096
   scanned entries. Exceeding either
   returns `-32603`, never a partial list. Each registry permits four concurrent
@@ -222,7 +229,12 @@ ordinary spawn is never exposed by these skills (`-32004` if unconfigured).
   startup root are refused (`-32102`). Configuration changes require restart.
   A favourite, recent path or previous listing is not a grant. Launch checks
   the root identity and containment again and rejects raw `..` before path
-  normalization, including for relative spawn cwd and handoff projects.
+  normalization, including for legacy relative spawn cwd and handoff projects.
+  With `workspaces`, even a single entry has no default: `process.spawn` must
+  supply a canonical absolute `cwd`, and `mesh.handoff` an equivalent `project`.
+  Both resume modes validate the saved header cwd the same way. Paths select
+  one root before link resolution; no links between roots, label lookup or
+  fallback to a different root on refusal (`-32102`).
 - To start a job **without a first turn**, use `process.spawn` with
   `interactive: true` and **omit** `prompt`, e.g.
   `{ project: "demo", cwd: "/work/demo", interactive: true }`.
@@ -976,8 +988,8 @@ A peer preference naming another agent, or expiry before acceptance, returns a
 task. A local execution-policy refusal remains `-32102`; it is distinct from a
 peer's ordinary rejection. `task` is the child's initial prompt. When
 `context` is non-empty it is appended to that prompt under the exact `Context:`
-heading. `project` is resolved beneath the configured workspace root and uses
-the same containment check as `process.spawn`.
+heading. `project` uses the same workspace selection and containment checks
+as `process.spawn`'s `cwd`.
 
 ## Pi extension mapping (no wire change)
 

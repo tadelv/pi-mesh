@@ -67,34 +67,101 @@ const helper = fileURLToPath(
   ),
 );
 
+export interface WorkspaceOptions {
+  workspaceRoot?: string;
+  workspaces?: readonly { name: string; path: string }[];
+}
+
 /** ADR 0027. Preserve the configured spelling too: a retargeted operator
  * symlink must revoke the old root, not silently select either directory. */
-export function pinWorkspace(configured = process.env.PI_MESH_WORKSPACE) {
-  const explicit = Boolean(configured?.trim());
-  const source = explicit ? configured! : homedir();
+function pinRoot(source: string, name?: string) {
   const root = resolveWorkspaceRoot(source);
   const pinned = identity(root);
-  let active = 0;
-
   function checkRoot(): void {
     if (realpathSync.native(source) !== root || identity(root) !== pinned) {
       throw new Error("workspace root changed since startup");
     }
   }
+  return { root, pinned, checkRoot, name: name ?? (basename(root) || root) };
+}
+
+function pinNamedRoots(entries: NonNullable<WorkspaceOptions["workspaces"]>) {
+  if (!Array.isArray(entries) || !entries.length)
+    throw new Error("workspaces must be a nonempty array");
+  const roots: ReturnType<typeof pinRoot>[] = [];
+  for (const entry of entries) {
+    if (
+      !entry ||
+      Object.keys(entry).length !== 2 ||
+      typeof entry.name !== "string" ||
+      !entry.name.trim() ||
+      entry.name.trim() !== entry.name ||
+      /\p{Cc}/u.test(entry.name) ||
+      !validUnicode(entry.name) ||
+      typeof entry.path !== "string" ||
+      !isAbsolute(entry.path) ||
+      entry.path.split(sep).includes("..") ||
+      !validUnicode(entry.path)
+    ) {
+      throw new Error("expected a workspace name and absolute path");
+    }
+    const next = pinRoot(entry.path, entry.name);
+    if (Buffer.byteLength(next.root) > 4096)
+      throw new Error("workspace path too long");
+    if (
+      roots.some(
+        ({ root, pinned, name }) =>
+          name === next.name ||
+          pinned === next.pinned ||
+          inside(root, next.root) ||
+          inside(next.root, root),
+      )
+    ) {
+      throw new Error("workspace names must be distinct and roots disjoint");
+    }
+    roots.push(next);
+  }
+  return roots;
+}
+
+export function pinWorkspace({ workspaceRoot, workspaces }: WorkspaceOptions) {
+  if (workspaces !== undefined && workspaceRoot !== undefined)
+    throw new Error("configure either workspaceRoot or workspaces");
+  const configured = workspaceRoot ?? process.env.PI_MESH_WORKSPACE;
+  const explicit = workspaces !== undefined || Boolean(configured?.trim());
+  const roots =
+    workspaces === undefined
+      ? [pinRoot(explicit ? configured! : homedir())]
+      : pinNamedRoots(workspaces);
+  let active = 0;
+
+  // Select before resolving links: a path under one root cannot be redirected
+  // to a different grant, even when both roots are configured (ADR 0030).
+  function select(path: string) {
+    const match = roots.find(({ root }) => inside(root, path));
+    if (!match) throw new Error("outside configured workspaces");
+    return match;
+  }
 
   return {
     explicit,
-    cwd(requested = root): string {
-      checkRoot();
+    cwd(requested?: string): string {
+      if (workspaces !== undefined && (!requested || !isAbsolute(requested)))
+        throw new Error("named workspaces require an absolute cwd");
+      const path = requested ?? roots[0]!.root;
       // Do not join before rejecting traversal: join normalizes it away.
-      if (requested.split(sep).includes(".."))
+      if (path.split(sep).includes(".."))
         throw new Error("workspace traversal");
+      const { root, checkRoot } =
+        workspaces === undefined ? roots[0]! : select(path);
+      checkRoot();
       const cwd = assertInsideWorkspace(
         root,
-        isAbsolute(requested) ? requested : join(root, requested),
+        isAbsolute(path) ? path : join(root, path),
       );
       checkRoot();
-      if (!inside(root, cwd)) throw new Error("workspace escape");
+      if (!inside(root, cwd) || (workspaces !== undefined && cwd !== path))
+        throw new Error("workspace escape or noncanonical cwd");
       return cwd;
     },
     async directories(path?: string, name?: string) {
@@ -130,15 +197,23 @@ export function pinWorkspace(configured = process.env.PI_MESH_WORKSPACE) {
         ErrorCode.SpawnDenied,
         "workspace directory is outside the permitted tree or unavailable",
       );
+      let selected;
       try {
-        checkRoot();
+        if (path === undefined) {
+          return {
+            directories: roots.map(({ name, root, checkRoot }) => {
+              checkRoot();
+              return { name, path: root };
+            }),
+          };
+        }
+        selected = select(path);
+        selected.checkRoot();
       } catch {
         throw denied;
       }
-      if (path === undefined)
-        return { directories: [{ name: basename(root) || root, path: root }] };
-      if (!inside(root, path) || join(root, relative(root, path)) !== path)
-        throw denied;
+      const { root, pinned, checkRoot } = selected;
+      if (join(root, relative(root, path)) !== path) throw denied;
       if (active >= 4)
         throw new PiMeshError(-32603, "workspace concurrency limit exceeded");
       active++;

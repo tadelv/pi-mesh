@@ -186,6 +186,7 @@ async function startHarness(options: {
   withJobs?: boolean;
   confidential?: boolean;
   implicitWorkspace?: boolean;
+  namedWorkspaces?: boolean;
   realPi?: string;
 }): Promise<Harness> {
   const parent = await realpath(
@@ -201,11 +202,21 @@ async function startHarness(options: {
   await writeFile(binary, fixtureSource());
   await chmod(binary, 0o755);
 
+  const second = join(parent, "workspace-two");
+  if (options.namedWorkspaces) await mkdir(second);
+  const workspace = options.namedWorkspaces
+    ? {
+        workspaces: [
+          { name: "Primary", path: root },
+          { name: "Other projects", path: second },
+        ],
+      }
+    : { workspaceRoot: root };
   const withJobs = options.withJobs ?? true;
   const jobs = withJobs
     ? new JobManager({
         spawnJob: createPiSpawner({
-          workspaceRoot: root,
+          ...workspace,
           piBinary: options.realPi ?? binary,
           sessionsRoot,
           readinessTimeoutMs: options.realPi ? 15_000 : 2_000,
@@ -224,7 +235,7 @@ async function startHarness(options: {
   const skillRegistry = createSkillRegistry({
     ...(jobs === undefined ? {} : { jobs }),
     presence,
-    workspaceRoot: options.implicitWorkspace ? "" : root,
+    ...(options.implicitWorkspace ? { workspaceRoot: "" } : workspace),
     runsTmp: root,
     sessionsRoot,
   });
@@ -548,6 +559,74 @@ describe("M3 signed workspace selection", () => {
         "fixture wrote in the chosen cwd",
       ).toEqual(["start here"]);
       expect(h.jobs!.list()).toHaveLength(1);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  it("pins each named root and never follows a link or falls back to another root", async () => {
+    const h = await startHarness({ policyValue: "*", namedWorkspaces: true });
+    const call = (skill: string, input: Record<string, unknown> = {}) =>
+      post(h.port, controlAllow, sendMessage(skill, input));
+    try {
+      const second = `${h.root}-two`;
+      expect(skillResult(await call("workspace.list")), "named roots").toEqual({
+        directories: [
+          { name: "Primary", path: h.root },
+          { name: "Other projects", path: second },
+        ],
+      });
+      const path = join(second, "project");
+      expect(
+        skillResult(
+          await call("workspace.create", { parent: second, name: "project" }),
+        ),
+      ).toEqual({ directory: { name: "project", path } });
+      expect(
+        skillResult(await call("workspace.list", { path: second })),
+      ).toEqual({
+        directories: [{ name: "project", path }],
+      });
+      const launch = await call("process.spawn", spawnInput("second", path));
+      expect(launch.error, "prompted launch under second root").toBeUndefined();
+      expect(await acceptedPrompts(path)).toEqual(["second"]);
+      const link = join(second, "link");
+      await symlink(h.project, link);
+      for (const cwd of [link, h.sessionsRoot, `${path}/../project`]) {
+        expectDenied(
+          await call("workspace.list", { path: cwd }),
+          `list ${cwd}`,
+        );
+        expectDenied(
+          await call("workspace.create", { parent: cwd, name: "no" }),
+          `create ${cwd}`,
+        );
+        expectDenied(
+          await call("process.spawn", spawnInput("no", cwd)),
+          `spawn ${cwd}`,
+        );
+      }
+      for (const cwd of [undefined, "", "project"]) {
+        expectDenied(
+          await call("process.spawn", { project: "no", cwd, prompt: "no" }),
+          `no default root for ${cwd}`,
+        );
+      }
+      await rename(second, `${second}-old`);
+      await mkdir(path, { recursive: true });
+      for (const [skill, input] of [
+        ["workspace.list", {}],
+        ["workspace.list", { path }],
+        ["workspace.create", { parent: path, name: "no" }],
+        ["process.spawn", spawnInput("no", path)],
+      ] as const) {
+        expectDenied(await call(skill, input), `${skill} replaced second root`);
+      }
+      expect(await readdir(path)).toEqual([]);
+      expect(h.jobs!.list()).toHaveLength(1);
+      expect(
+        skillResult(await call("workspace.list", { path: h.project })),
+      ).toEqual({ directories: [] });
     } finally {
       await h.stop();
     }

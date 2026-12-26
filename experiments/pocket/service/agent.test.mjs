@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -17,6 +18,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { sessionDirectory } from "../../../packages/agent/dist/index.js";
 import { callAgent } from "../../../packages/control-plane/dist/client.js";
 
 const runner = join(import.meta.dirname, "agent.mjs");
@@ -100,6 +102,11 @@ test("refuses unsafe startup before listening, without disclosing configuration 
   chmodSync(file, 0o644);
   refuse("private config required");
   chmodSync(file, 0o600);
+  const first = { name: "Projects", path: config.workspaceRoot };
+  const nested = join(first.path, "nested");
+  mkdirSync(nested);
+  const alias = `${first.path}-link`;
+  symlinkSync(first.path, alias);
   for (const change of [
     { host: "0.0.0.0" },
     { port: 0 },
@@ -107,6 +114,25 @@ test("refuses unsafe startup before listening, without disclosing configuration 
     { controlId: "*" },
     { stateDir: undefined },
     { workspaceRoot: "relative" },
+    { workspaceRoot: undefined },
+    { workspaces: [first] },
+    ...[
+      null,
+      [],
+      first,
+      [null],
+      [{ ...first, name: " " }],
+      [{ ...first, path: "" }],
+      [{ ...first, path: "relative" }],
+      [{ ...first, path: `${first.path}-missing` }],
+      [{ ...first, path: file }],
+      [{ ...first, extra: true }],
+      [first, { ...first, path: config.sessionsRoot }],
+      [first, { name: "Alias", path: alias }],
+      [first, { name: "Same", path: first.path }],
+      [first, { name: "Nested", path: nested }],
+      [{ name: "Nested", path: nested }, first],
+    ].map((workspaces) => ({ workspaceRoot: undefined, workspaces })),
     { piBinary: "/missing" },
     { credentialsPath: `${file}.missing` },
   ]) {
@@ -134,8 +160,8 @@ test("refuses unsafe startup before listening, without disclosing configuration 
   refuse("credential symlink rejected");
 });
 
-async function startService(t, maxJobs) {
-  const { file, env, config, entry } = await fixture(t);
+async function startService(t, maxJobs, setup) {
+  const { file, env, config, entry } = setup ?? (await fixture(t));
   if (maxJobs !== undefined) save(file, { ...config, maxJobs });
   const { port, peerId, controlId } = config;
   const child = spawn(process.execPath, [runner, file], {
@@ -157,7 +183,9 @@ async function startService(t, maxJobs) {
   assert.equal(
     output,
     `Pocket agent ready on ${host}:${port}\n`,
-    `startup with maxJobs ${maxJobs ?? "omitted"}`,
+    config.workspaces
+      ? "startup with named workspaces"
+      : `startup with maxJobs ${maxJobs ?? "omitted"}`,
   );
   const target = { host, port, peerId, credential: entry.credential };
   const options = { controlId, redirect: "error" };
@@ -173,6 +201,108 @@ async function startService(t, maxJobs) {
     options,
   };
 }
+
+test("signed named roots: interactive start and both resumes use the selected root until revoked", async (t) => {
+  const setup = await fixture(t);
+  const { config, file } = setup;
+  const first = { name: "Projects", path: config.workspaceRoot };
+  const second = { name: "Second collection", path: `${first.path}-other` };
+  mkdirSync(second.path);
+  const source = `${second.path}-link`;
+  symlinkSync(second.path, source);
+  delete config.workspaceRoot;
+  config.workspaces = [first, { ...second, path: source }];
+  save(file, config);
+  const { call, child, closed } = await startService(t, undefined, setup);
+  assert.deepEqual(await call("workspace.list"), {
+    directories: [first, second],
+  });
+  const cwd = join(second.path, "demo");
+  assert.deepEqual(
+    await call("workspace.create", { parent: second.path, name: "demo" }),
+    {
+      directory: { name: "demo", path: cwd },
+    },
+  );
+  const start = { project: "demo", cwd, interactive: true };
+  const job = await call("process.spawn", start);
+  const args = () => JSON.parse(readFileSync(join(cwd, "started"), "utf8"));
+  const directory = sessionDirectory(cwd, config.sessionsRoot);
+  assert.equal(args()[args().indexOf("--session-dir") + 1], directory);
+  await call("process.stop", { job_id: job.job_id });
+  mkdirSync(directory, { recursive: true });
+  const saved = join(directory, `${job.session_id}.jsonl`);
+  const timestamp = new Date().toISOString();
+  writeFileSync(
+    saved,
+    [
+      JSON.stringify({
+        type: "session",
+        version: 3,
+        id: job.session_id,
+        timestamp,
+        cwd,
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "00000001",
+        parentId: null,
+        timestamp,
+        message: { role: "user", content: "hi", timestamp: Date.now() },
+      }),
+      "",
+    ].join("\n"),
+  );
+  const resume = (interactive) =>
+    call("session.resume", {
+      session_id: job.session_id,
+      acknowledge_concurrent_writers: true,
+      interactive,
+    });
+  config.workspaces = [first];
+  save(file, config);
+  for (const interactive of [true, false]) {
+    rmSync(join(cwd, "started"));
+    const resumed = await resume(interactive);
+    assert.equal(resumed.session_id, job.session_id);
+    assert.notEqual(resumed.job_id, job.job_id);
+    assert.equal(args()[args().indexOf("--session") + 1], saved);
+    await call("process.stop", { job_id: resumed.job_id });
+  }
+  rmSync(source);
+  symlinkSync(first.path, source);
+  for (const interactive of [true, false]) {
+    await assert.rejects(
+      resume(interactive),
+      { code: -32102 },
+      "redirected root cannot resume",
+    );
+  }
+  await assert.rejects(call("process.spawn", start), { code: -32102 });
+  await assert.rejects(call("workspace.list", { path: cwd }), { code: -32102 });
+  child.kill("SIGTERM");
+  assert.deepEqual(await closed, [0, null]);
+  const restarted = await startService(t, undefined, setup);
+  assert.deepEqual(await restarted.call("workspace.list"), {
+    directories: [first],
+  });
+  await assert.rejects(
+    restarted.call("workspace.create", { parent: cwd, name: "no" }),
+    { code: -32102 },
+  );
+  await assert.rejects(restarted.call("process.spawn", start), {
+    code: -32102,
+  });
+  await assert.rejects(
+    restarted.call("session.resume", {
+      session_id: job.session_id,
+      acknowledge_concurrent_writers: true,
+      interactive: true,
+    }),
+    { code: -32102 },
+  );
+  assert.deepEqual(readdirSync(first.path), []);
+});
 
 for (const maxJobs of [undefined, 1, 64]) {
   test(

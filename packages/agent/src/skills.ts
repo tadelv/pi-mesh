@@ -31,7 +31,7 @@ import { SessionStore, type SessionStoreOptions } from "./sessions.js";
 import { hasRecognisedSessionLayout } from "./sessions.js";
 import { JobStartTimeoutError, type JobManager } from "./jobs.js";
 import { ModelCatalog, hasExactModel } from "./model-catalog.js";
-import { pinWorkspace } from "./workspace.js";
+import { pinWorkspace, type WorkspaceOptions } from "./workspace.js";
 import { defaultSessionsRoot, isPlainUuid } from "./sessions.js";
 import {
   jobVisibleToPrincipal,
@@ -44,10 +44,10 @@ import {
 export type SkillInput = Record<string, unknown>;
 export type SkillHandler = (input: SkillInput) => Promise<unknown>;
 
-export interface SkillRegistryOptions extends SessionStoreOptions {
+export interface SkillRegistryOptions
+  extends SessionStoreOptions, WorkspaceOptions {
   registry?: PeerRegistry;
   jobs?: JobManager;
-  workspaceRoot?: string;
   piBinary?: string;
   modelCatalogTtlMs?: number;
   modelCatalogTimeoutMs?: number;
@@ -475,7 +475,7 @@ export function createSkillRegistry(
 ): SkillRegistry {
   const sessions = new SessionStore(options);
   const registry = options.registry ?? new PeerRegistry();
-  const workspace = pinWorkspace(options.workspaceRoot);
+  const workspace = pinWorkspace(options);
   const skills = new SkillRegistry(workspace.explicit);
   // Volatile session-presence leases (ADR 0024, M1.3 slice 2). Shared by the
   // local-only `session.presence` skill and by M1.3 slice 3 visibility

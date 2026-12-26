@@ -2,7 +2,7 @@
 
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
-import { pinWorkspace } from "./workspace.js";
+import { pinWorkspace, type WorkspaceOptions } from "./workspace.js";
 import { type Logger } from "@pi-mesh/shared";
 import { PiRpcClient } from "./rpc.js";
 import { buildSpawnEnv } from "./spawn-env.js";
@@ -59,8 +59,7 @@ export function resolvePiBinary(
 
 export { assertInsideWorkspace, resolveWorkspaceRoot } from "./workspace.js";
 
-export interface PiSpawnerOptions {
-  workspaceRoot?: string;
+export interface PiSpawnerOptions extends WorkspaceOptions {
   piBinary: string;
   sessionsRoot?: string;
   readinessTimeoutMs?: number;
@@ -68,7 +67,7 @@ export interface PiSpawnerOptions {
 }
 
 export function createPiSpawner(options: PiSpawnerOptions): JobSpawner {
-  const workspace = pinWorkspace(options.workspaceRoot);
+  const workspace = pinWorkspace(options);
   // Binary resolution is separate so a configured but missing binary fails as
   // a SpawnFailed job rather than preventing the manager from starting.
   let piBinary = options.piBinary;

@@ -28,6 +28,24 @@ no extras; substitute your own UUIDv4 identities and unused port):
 }
 ```
 
+To offer several project trees, **replace** `workspaceRoot` with this field:
+
+```json
+"workspaces": [
+  { "name": "Team projects", "path": "/srv/projects" },
+  { "name": "Experiments", "path": "/mnt/scratch" }
+]
+```
+
+Supply exactly one form. The array must be nonempty, with distinct nonblank
+names and absolute paths to existing directories. Aliases of the same root
+and nested roots are refused. `workspace.list {}` returns these labels in
+order with canonical paths; use the paths, not the labels, to select a project.
+Named mode has no default cwd, even with one root. It never uses home or
+`PI_MESH_WORKSPACE`. Restart after editing the config. Removed roots no longer
+permit launch or resume, even for saved sessions. A redirected or replaced
+root is refused until restart. See [ADR 0030](../../../docs/adr/0030-named-workspaces.md).
+
 - Use dedicated, trusted paths. Config and credential files must be owned by
   the runner, private (0600), regular and not links. Their immediate parents,
   `stateDir` and `sessionsRoot` must be owner-private directories (0700).

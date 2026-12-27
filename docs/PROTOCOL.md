@@ -562,9 +562,27 @@ A `Finding` carries `rule` (`run-stale`, `run-long`, `run-budget-usd`,
 `coverage` is what lets a reader tell healthy-empty from never-evaluated:
 `layout_recognised` (whether a pi-subagents run layout exists on the
 machine), `last_success` and `last_error` (ISO timestamps of the last
-observation outcome, `null` when none has happened yet). A machine with no
-run layout serves neither skill and advertises neither: a call answers
-`-32004` naming the missing layout.
+complete and the last failed-or-partial observation outcome, `null` when
+none has happened yet), and the additive `complete` boolean (new agents
+always emit it explicitly: `true` only when every run artifact was observed,
+`false` for a partial or never-evaluated pass; older peers omit the field).
+A directory or status file that cannot be read - missing, unreadable,
+malformed or unrecognised - makes the observation **partial**: `run.list`
+and `run.findings` return the valid subset they could observe and update
+`last_error` without advancing `last_success`. A partial observation never
+clears findings or suppression state. An empty root listing and a terminal
+run excluded by the listing window are complete, healthy observations.
+A mirror consumer treats coverage as authoritative only when `complete` is
+explicitly `true`; an explicit `false` is never authoritative. Only for a
+legacy peer where `complete` is absent is coverage authoritative when it has
+a strictly valid ISO 8601 instant with timezone as `last_success` and either
+no `last_error` or a `last_error` that is also a strictly valid ISO 8601
+instant with timezone and strictly older than that success (not the same
+instant). Rollover or malformed dates, missing timezones, missing coverage
+or a null `last_success` are nonauthoritative and never clear a mirror.
+Explicit `complete` is never overridden by timestamp comparison. A machine
+with no run layout serves neither skill and advertises neither: a call
+answers `-32004` naming the missing layout.
 
 **Restart to advertise.** Layout recognition is evaluated once, at agent
 startup. A machine that installs pi-subagents (or first produces runs)
@@ -887,8 +905,11 @@ runs and findings alongside sessions and jobs, so a newly connected agent
 needs no second round trip (M8-7). Runs are per-row like sessions (`run` /
 `run-removed`, never the complete-listing path); findings are one evaluation
 pass replaced wholesale, carrying that pass's `evaluated_at` and per-agent
-coverage (last success, last error, whether the layout was recognised). A
-present-but-empty findings set means "evaluated, none firing"; no set at
+coverage (last complete success, last failed-or-partial error, whether the
+layout was recognised, and `complete`). A partial observation updates
+`last_error` without advancing `last_success`, and never displaces the
+snapshot, emits removals, or replaces the findings set. A present-but-empty findings set means
+"evaluated, none firing"; no set at
 all means "not observed" and must never render as "no findings". The agent
 stats the enumerated session files on an interval and reparses only changed
 paths, with a slower full re-list repairing a silently missed change while
@@ -898,7 +919,14 @@ delta fires only on a material change: `probed_at` and `status_age_ms` are
 clock-derived and ignored by the comparison, and age is recomputed from
 `last_update` / `started_at`. Frames are bounded: an overflowing buffer drops
 the oldest frame and emits a `dropped` marker stating the reason, never a
-silent truncation.
+silent truncation. A partial run observation omits the bootstrap `runs`
+field; the first complete run listing after such a bootstrap emits the
+existing `dropped` marker exactly once, with reason
+`run bootstrap incomplete; re-list to converge` and `dropped: 1` for the
+missed listing, so a mirror re-lists and converges rows the bootstrap could
+not observe. A complete bootstrap and routine partial polls never emit that
+marker; it is distinct from the buffer-overflow marker and no snapshot is
+re-emitted.
 A machine with no recognised session layout serves neither the skill nor its
 advertisement until it is restarted.
 
@@ -967,7 +995,9 @@ reconnect complete. `POST /api/sync` stays served for agents without the
 advertisement; the dashboard offers a per-agent sync button only for those.
 Run deltas apply per row (`upsertRun` / `removeRun`, never the
 complete-listing path); a findings frame replaces the previous set wholesale
-with its `evaluated_at` and coverage. `GET /api/state` also reports the
+with its `evaluated_at` and coverage only when that coverage is authoritative
+under the rule above - a partial or nonauthoritative coverage preserves the
+previous mirror. `GET /api/state` also reports the
 mirror itself (`runs`, `findings`) and, per agent, the freshness the panel
 renders: `runs_synced_at` (newest mirror write, or null when nothing was ever
 mirrored) and `findings_snapshot` (`evaluated_at` plus coverage, or null
@@ -975,7 +1005,10 @@ when no pass was ever observed). Null is "not observed" and is never
 rendered as "no runs" or "no findings". `POST /api/sync` re-lists runs
 through `run.list`; it deliberately never calls `run.findings`, which is
 notify-once per evaluator epoch - calling it would consume the agent's
-suppression. Findings arrive only through the watch's own passes.
+suppression. A nonauthoritative `run.list` coverage never replaces the run
+mirror; session sync still completes and the sync result surfaces the
+coverage failure as `runs_error`. Findings arrive only through the watch's
+own passes.
 
 ## Task lifecycle
 

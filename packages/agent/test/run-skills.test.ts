@@ -20,6 +20,7 @@ import {
   getSessionStorageDir,
   isExecutionSkill,
   JobManager,
+  MAX_SUPPRESSED_FINDINGS,
   servedSkills,
   signedHeaders,
   SKILL_CLASSIFICATION,
@@ -483,7 +484,7 @@ describe("M8-3 one classification table", () => {
       });
       const result = (await registry.invoke("run.list", {})) as {
         runs: unknown[];
-        coverage: { layout_recognised: boolean };
+        coverage: { layout_recognised: boolean; complete: boolean };
       };
       expect(
         result.runs,
@@ -491,6 +492,7 @@ describe("M8-3 one classification table", () => {
       ).toEqual([]);
       // Coverage still tells the truth: served is not the same as recognised.
       expect(result.coverage.layout_recognised).toBe(false);
+      expect(result.coverage.complete).toBe(true);
     } finally {
       SKILL_CLASSIFICATION["run.list"] = previous;
     }
@@ -533,6 +535,35 @@ async function writeStatus(
   const dir = join(tmp, scope, "async-subagent-runs", runId);
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "status.json"), JSON.stringify(status));
+}
+
+type Coverage = {
+  layout_recognised: boolean;
+  last_success: string | null;
+  last_error: string | null;
+  complete: boolean;
+};
+
+type ListResult = {
+  runs: Array<{ run_id: string; status_age_ms: number }>;
+  coverage: Coverage;
+};
+
+type FindingsResult = {
+  findings: Array<{ rule: string; run_id?: string }>;
+  coverage: Coverage;
+};
+
+function staleRun(
+  runId: string,
+  lastUpdate = NOW - 30_000,
+): Record<string, unknown> {
+  return {
+    runId,
+    state: "running",
+    startedAt: NOW - 60_000,
+    lastUpdate,
+  };
 }
 
 describe("M8-5 run.list against fixtures", () => {
@@ -662,6 +693,7 @@ describe("M8-5 run.list against fixtures", () => {
       expect(result.coverage).toMatchObject({
         layout_recognised: true,
         last_error: null,
+        complete: true,
       });
       expect(typeof result.coverage.last_success).toBe("string");
       expect(result.evaluated_at).toBe(new Date(NOW).toISOString());
@@ -744,14 +776,91 @@ describe("M8-5 run.list against fixtures", () => {
         runsMaxAgeMs: 1_000,
         runsLiveness: { platform: "darwin" },
       });
-      const result = (await registry.invoke("run.list", {})) as {
-        runs: Array<{ run_id: string; status_age_ms: number }>;
-      };
+      const result = (await registry.invoke("run.list", {})) as ListResult;
       expect(
         result.runs.map((run) => run.run_id),
         "list-window: no window drops live work",
       ).toEqual(["run-old-active"]);
       expect(result.runs[0]!.status_age_ms).toBeGreaterThan(1_000);
+      expect(
+        result.coverage,
+        "list-window: a window exclusion is a healthy complete observation",
+      ).toEqual({
+        layout_recognised: true,
+        last_success: new Date(NOW).toISOString(),
+        last_error: null,
+        complete: true,
+      });
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("list-partial-coverage: a partial observation keeps the valid subset and records last_error without advancing last_success", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "pi-mesh-runs-partial-coverage-"));
+    try {
+      let now = NOW;
+      await writeStatus(
+        tmp,
+        "pi-subagents-a",
+        "run-good",
+        staleRun("run-good", NOW - 1_000),
+      );
+      const brokenDir = join(tmp, "pi-subagents-b");
+      await mkdir(brokenDir, { recursive: true });
+      await writeFile(
+        join(brokenDir, "async-subagent-runs"),
+        "not a directory",
+      );
+      const registry = createSkillRegistry({
+        runsTmp: tmp,
+        rulesPath: join(tmp, "no-such-rules.json"),
+        runsNow: () => now,
+        runsLiveness: { platform: "darwin" },
+      });
+      const partial = (await registry.invoke("run.list", {})) as ListResult;
+      expect(
+        partial.runs.map((run) => run.run_id),
+        "list-partial-coverage: the valid subset is retained on a partial observation",
+      ).toEqual(["run-good"]);
+      expect(
+        partial.coverage,
+        "list-partial-coverage: an incomplete observation records last_error, not last_success",
+      ).toEqual({
+        layout_recognised: true,
+        last_success: null,
+        last_error: new Date(NOW).toISOString(),
+        complete: false,
+      });
+      // Recovery: the readable layout advances last_success and keeps the
+      // earlier error timestamp as history.
+      await rm(brokenDir, { recursive: true, force: true });
+      now = NOW + 1_000;
+      const healed = (await registry.invoke("run.list", {})) as ListResult;
+      expect(healed.coverage).toEqual({
+        layout_recognised: true,
+        last_success: new Date(NOW + 1_000).toISOString(),
+        last_error: new Date(NOW).toISOString(),
+        complete: true,
+      });
+      // A later partial observation must not advance last_success again.
+      await mkdir(brokenDir, { recursive: true });
+      await writeFile(
+        join(brokenDir, "async-subagent-runs"),
+        "not a directory",
+      );
+      now = NOW + 2_000;
+      const partialAgain = (await registry.invoke(
+        "run.list",
+        {},
+      )) as ListResult;
+      expect(partialAgain.runs.map((run) => run.run_id)).toEqual(["run-good"]);
+      expect(partialAgain.coverage).toEqual({
+        layout_recognised: true,
+        last_success: new Date(NOW + 1_000).toISOString(),
+        last_error: new Date(NOW + 2_000).toISOString(),
+        complete: false,
+      });
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
@@ -799,7 +908,10 @@ describe("M8-5 run.findings suppression epoch", () => {
         threshold: 1_000,
       });
       expect(first.config).toMatchObject({ staleMs: 1_000 });
-      expect(first.coverage).toMatchObject({ layout_recognised: true });
+      expect(first.coverage).toMatchObject({
+        layout_recognised: true,
+        complete: true,
+      });
       expect(first.evaluated_at).toBe(new Date(NOW).toISOString());
 
       const second = (await registry.invoke("run.findings", {})) as {
@@ -843,6 +955,241 @@ describe("M8-5 run.findings suppression epoch", () => {
         fifth.findings.map((finding) => finding.rule),
         "findings-once: a restarted agent may notify again",
       ).toEqual(["run-stale"]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("findings-partial-suppression: a partial observation preserves suppression across recovery and reports last_error", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "pi-mesh-runs-partial-findings-"));
+    try {
+      let now = NOW;
+      const stale = staleRun("run-stale");
+      await writeStatus(tmp, "pi-subagents-a", "run-stale", stale);
+      const rulesPath = join(tmp, "rules.json");
+      await writeFile(rulesPath, JSON.stringify({ staleMs: 1_000 }));
+      const registry = createSkillRegistry({
+        runsTmp: tmp,
+        rulesPath,
+        runsNow: () => now,
+        runsLiveness: { platform: "darwin" },
+      });
+      const first = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(first.findings.map((finding) => finding.rule)).toEqual([
+        "run-stale",
+      ]);
+      expect(first.coverage).toEqual({
+        layout_recognised: true,
+        last_success: new Date(NOW).toISOString(),
+        last_error: null,
+        complete: true,
+      });
+      now = NOW + 500;
+      const suppressed = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(suppressed.findings).toEqual([]);
+      expect(suppressed.coverage).toEqual({
+        layout_recognised: true,
+        last_success: new Date(NOW + 500).toISOString(),
+        last_error: null,
+        complete: true,
+      });
+      // Break the observation without changing the run: its status file
+      // becomes unreadable (a directory).
+      const statusPath = join(
+        tmp,
+        "pi-subagents-a",
+        "async-subagent-runs",
+        "run-stale",
+        "status.json",
+      );
+      await rm(statusPath);
+      await mkdir(statusPath);
+      now = NOW + 1_000;
+      const partial = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(
+        partial.findings,
+        "findings-partial-suppression: an unobserved run is not cleared",
+      ).toEqual([]);
+      expect(
+        partial.coverage,
+        "findings-partial-suppression: a partial observation updates last_error, never last_success",
+      ).toEqual({
+        layout_recognised: true,
+        last_success: new Date(NOW + 500).toISOString(),
+        last_error: new Date(NOW + 1_000).toISOString(),
+        complete: false,
+      });
+      // Recovery: the same stale run returns; suppression is intact, so it
+      // does not notify a second time.
+      await rm(statusPath, { recursive: true, force: true });
+      await writeStatus(tmp, "pi-subagents-a", "run-stale", stale);
+      now = NOW + 1_500;
+      const recovered = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(
+        recovered.findings,
+        "findings-partial-suppression: recovery never repeats a suppressed finding",
+      ).toEqual([]);
+      expect(recovered.coverage).toEqual({
+        layout_recognised: true,
+        last_success: new Date(NOW + 1_500).toISOString(),
+        last_error: new Date(NOW + 1_000).toISOString(),
+        complete: true,
+      });
+      // A genuine clear on a complete observation still re-arms.
+      await writeStatus(tmp, "pi-subagents-a", "run-stale", {
+        ...stale,
+        lastUpdate: NOW + 2_000,
+      });
+      now = NOW + 2_000;
+      const cleared = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(cleared.findings).toEqual([]);
+      await writeStatus(tmp, "pi-subagents-a", "run-stale", stale);
+      now = NOW + 2_500;
+      const rearmed = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(
+        rearmed.findings.map((finding) => finding.rule),
+        "findings-partial-suppression: a complete clearing observation still re-arms",
+      ).toEqual(["run-stale"]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("findings-partial-subset: a partial observation evaluates readable runs and preserves the unreadable run's suppression", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "pi-mesh-runs-partial-subset-"));
+    try {
+      let now = NOW;
+      await writeStatus(tmp, "pi-subagents-a", "run-a", staleRun("run-a"));
+      await writeStatus(tmp, "pi-subagents-a", "run-b", staleRun("run-b"));
+      const rulesPath = join(tmp, "rules.json");
+      await writeFile(rulesPath, JSON.stringify({ staleMs: 1_000 }));
+      const registry = createSkillRegistry({
+        runsTmp: tmp,
+        rulesPath,
+        runsNow: () => now,
+        runsLiveness: { platform: "darwin" },
+      });
+      const seeded = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(
+        seeded.findings.map((finding) => finding.run_id).sort(),
+        "findings-partial-subset: both stale runs notify once",
+      ).toEqual(["run-a", "run-b"]);
+      // Make run-b unreadable while a new stale run-c appears.
+      const statusB = join(
+        tmp,
+        "pi-subagents-a",
+        "async-subagent-runs",
+        "run-b",
+        "status.json",
+      );
+      await rm(statusB);
+      await mkdir(statusB);
+      await writeStatus(tmp, "pi-subagents-a", "run-c", staleRun("run-c"));
+      now = NOW + 500;
+      const partial = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(
+        partial.findings.map((finding) => finding.run_id),
+        "findings-partial-subset: the readable new run still fires on a partial observation",
+      ).toEqual(["run-c"]);
+      expect(partial.coverage).toEqual({
+        layout_recognised: true,
+        last_success: new Date(NOW).toISOString(),
+        last_error: new Date(NOW + 500).toISOString(),
+        complete: false,
+      });
+      // Recovery: run-b returns; it was never cleared, so no duplicate.
+      await rm(statusB, { recursive: true, force: true });
+      await writeStatus(tmp, "pi-subagents-a", "run-b", staleRun("run-b"));
+      now = NOW + 1_000;
+      const recovered = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(
+        recovered.findings,
+        "findings-partial-subset: an unreadable run's suppression survives recovery",
+      ).toEqual([]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("findings-partial-bounded: a partial observation never evicts existing suppression at capacity", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "pi-mesh-runs-partial-bounded-"));
+    try {
+      const total = MAX_SUPPRESSED_FINDINGS;
+      const runsRoot = join(tmp, "pi-subagents-a", "async-subagent-runs");
+      for (let index = 0; index < total; index += 1) {
+        const runId = `run-${String(index).padStart(4, "0")}`;
+        await writeStatus(tmp, "pi-subagents-a", runId, staleRun(runId));
+      }
+      const rulesPath = join(tmp, "rules.json");
+      await writeFile(
+        rulesPath,
+        JSON.stringify({ staleMs: 1_000, longMs: 1_000_000_000 }),
+      );
+      const registry = createSkillRegistry({
+        runsTmp: tmp,
+        rulesPath,
+        runsNow: () => NOW,
+        runsLiveness: { platform: "darwin" },
+      });
+      const seeded = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(seeded.findings).toHaveLength(total);
+      // Incomplete observation at capacity: a status-less run directory plus
+      // one new stale run. The partial pass must neither evict an existing
+      // key nor notify the finding it cannot record; that notification is
+      // deferred to a complete pass (or space).
+      await mkdir(join(runsRoot, "run-bad"), { recursive: true });
+      await writeStatus(tmp, "pi-subagents-a", "run-new", staleRun("run-new"));
+      const partial = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(
+        partial.findings,
+        "findings-partial-bounded: an unrecordable new finding is deferred, not notified",
+      ).toEqual([]);
+      // Remove the extra new run before recovery, leaving the original
+      // capacity-sized set. A complete pass must report no duplicated
+      // finding: none of the existing suppression keys was evicted.
+      await rm(join(runsRoot, "run-bad"), { recursive: true, force: true });
+      await rm(join(runsRoot, "run-new"), { recursive: true, force: true });
+      const healed = (await registry.invoke(
+        "run.findings",
+        {},
+      )) as FindingsResult;
+      expect(
+        healed.findings,
+        "findings-partial-bounded: no existing suppression was evicted on the partial pass",
+      ).toEqual([]);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

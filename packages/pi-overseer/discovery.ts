@@ -88,6 +88,12 @@ export interface RunRecord {
 
 export interface Fleet {
   generatedAt: number;
+  /**
+   * Whether the run observation behind this fleet was complete (every run
+   * artifact was observed). False means a partial observation: absence from
+   * `runs` is not evidence that a previously seen run cleared.
+   */
+  complete?: boolean;
   sessions: SessionRecord[];
   runs: RunRecord[];
   liveSessions: SessionRecord[];
@@ -290,18 +296,35 @@ function toPackageRun(mod: ModuleRunRecord): RunRecord {
   };
 }
 
+export interface RunObservation {
+  runs: RunRecord[];
+  complete: boolean;
+}
+
 /**
- * Async subagent runs (any foreground/background mode), newest first.
+ * Async subagent runs together with the module's observation completeness.
  * Detection, windowing (terminal runs only) and ordering come from
  * `@pi-mesh/runs`; this function only attaches liveness and the
  * display-only extras above.
  */
-export function discoverRuns(opts: DiscoveryOptions = {}): RunRecord[] {
+export function discoverRunObservation(
+  opts: DiscoveryOptions = {},
+): RunObservation {
   const tmp = opts.tmp ?? tmpdir();
   const now = opts.now ?? Date.now();
   const maxAgeMs = opts.maxAgeMs ?? DAY_MS;
-  const { runs } = discoverModuleRuns({ tmp, now, maxAgeMs });
-  return runs.map(toPackageRun);
+  const discovered = discoverModuleRuns({ tmp, now, maxAgeMs });
+  return {
+    runs: discovered.runs.map(toPackageRun),
+    complete: discovered.complete,
+  };
+}
+
+/**
+ * Async subagent runs (any foreground/background mode), newest first.
+ */
+export function discoverRuns(opts: DiscoveryOptions = {}): RunRecord[] {
+  return discoverRunObservation(opts).runs;
 }
 
 /**
@@ -328,7 +351,8 @@ export function findRun(
 /** Join both planes into the single view the panel, rules and tool all read. */
 export function buildFleet(opts: DiscoveryOptions = {}): Fleet {
   const sessions = discoverSessions(opts);
-  const runs = discoverRuns(opts);
+  const observation = discoverRunObservation(opts);
+  const runs = observation.runs;
   const known = new Set(sessions.map((s) => s.file));
   const runsBySession = new Map<string, RunRecord[]>();
   const externalRuns: RunRecord[] = [];
@@ -353,6 +377,7 @@ export function buildFleet(opts: DiscoveryOptions = {}): Fleet {
 
   return {
     generatedAt: opts.now ?? Date.now(),
+    complete: observation.complete,
     sessions,
     runs,
     liveSessions: sessions.filter((s) => s.live),

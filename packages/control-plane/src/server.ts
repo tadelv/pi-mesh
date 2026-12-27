@@ -23,7 +23,7 @@ import {
 import { dashboardHtml } from "./dashboard.js";
 import { agentControls } from "./controls.js";
 import { UpstreamRegistry, streamKey } from "./streams.js";
-import { WatchManager } from "./watch.js";
+import { coverageIsAuthoritative, WatchManager } from "./watch.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
 /** A subscriber whose socket is this far behind is cut off, not buffered. */
@@ -150,7 +150,7 @@ export function createControlServer(
   async function syncAgent(
     agent: PairedAgent,
   ): Promise<
-    | { peer_id: string; ok: true; count: number }
+    | { peer_id: string; ok: true; count: number; runs_error?: string }
     | { peer_id: string; ok: false; error: string }
   > {
     const target = {
@@ -250,20 +250,27 @@ export function createControlServer(
     // re-listed here: it is notify-once per evaluator epoch, and calling it
     // would consume the agent's suppression. Findings arrive only through
     // the watch's own evaluation passes (bootstrap + reconcile).
+    let runsError: string | undefined;
     if (card?.skills.includes("run.list")) {
       try {
-        const result = await callAgent<{ runs: WatchRun[] }>(
-          target,
-          "run.list",
-          {},
-          callOptions,
-        );
+        const result = await callAgent<{
+          runs: WatchRun[];
+          coverage?: { last_error?: unknown } | null;
+        }>(target, "run.list", {}, callOptions);
         if (!Array.isArray(result.runs)) throw new Error("malformed run.list");
-        store.replaceRuns(
-          agent.peer_id,
-          result.runs,
-          new Date((options.now ?? Date.now)()).toISOString(),
-        );
+        if (coverageIsAuthoritative(result.coverage)) {
+          store.replaceRuns(
+            agent.peer_id,
+            result.runs,
+            new Date((options.now ?? Date.now)()).toISOString(),
+          );
+        } else {
+          const lastError = result.coverage?.last_error;
+          runsError =
+            typeof lastError === "string" && lastError !== ""
+              ? `run observation incomplete (last_error ${lastError})`
+              : "run observation incomplete (coverage not authoritative)";
+        }
       } catch {
         // A failed run listing leaves the last mirror in place, like jobs.
       }
@@ -279,6 +286,7 @@ export function createControlServer(
         peer_id: agent.peer_id,
         ok: true as const,
         count: sessions.length,
+        ...(runsError === undefined ? {} : { runs_error: runsError }),
       };
     } catch (error) {
       return {

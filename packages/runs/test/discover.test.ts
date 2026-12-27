@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { discoverRuns } from "../src/index.js";
+import { discoverRuns, findRunDirsById } from "../src/index.js";
 
 const NOW = 1_800_000_000_000;
 
@@ -83,6 +83,9 @@ describe("discoverRuns", () => {
     expect(reasons.get("run-bad")).toBe("malformed-status.json");
     expect(reasons.get("run-weird")).toBe("unrecognised-shape");
     expect(reasons.get("run-empty")).toBe("missing-status.json");
+    // Mixed success is a partial observation, not a healthy one.
+    expect(result.complete).toBe(false);
+    expect(result.errors).toHaveLength(3);
     // Skipped directories were never written to.
     for (const dir of [badDir, weirdDir, emptyDir]) {
       expect(readdirSync(dir).sort()).toEqual(before.get(dir));
@@ -92,10 +95,132 @@ describe("discoverRuns", () => {
   it("returns empty without throwing when the tmp root is missing", () => {
     const tmp = path.join(tmpdir(), `runs-missing-${Date.now()}-nodir`);
     expect(() => discoverRuns({ tmp, now: NOW, maxAgeMs: 1000 })).not.toThrow();
-    expect(discoverRuns({ tmp, now: NOW, maxAgeMs: 1000 })).toEqual({
+    const result = discoverRuns({ tmp, now: NOW, maxAgeMs: 1000 });
+    expect(result.runs).toEqual([]);
+    expect(result.skipped).toEqual([]);
+    expect(result.complete).toBe(false);
+    expect(result.errors).toEqual([{ path: tmp, reason: "unreadable-root" }]);
+  });
+
+  it("returns incomplete without throwing when options are null", () => {
+    const result = discoverRuns(
+      null as unknown as Parameters<typeof discoverRuns>[0],
+    );
+    expect(result.runs).toEqual([]);
+    expect(result.complete).toBe(false);
+    expect(result.errors).toEqual([{ path: "", reason: "invalid-options" }]);
+  });
+
+  it("healthy-empty: an empty root listing is a complete observation", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "runs-healthy-empty-"));
+    expect(discoverRuns({ tmp, now: NOW, maxAgeMs: 60_000 })).toEqual({
       runs: [],
       skipped: [],
+      complete: true,
+      errors: [],
     });
+  });
+
+  it("raw __unreadable/__malformed markers are excluded by discovery and lookup", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "runs-lookup-marker-"));
+    const root = path.join(tmp, "pi-subagents-test", "async-subagent-runs");
+    writeStatus(path.join(root, "run-good"), validStatus({ runId: "run-1" }));
+    writeStatus(path.join(root, "run-unreadable-marker"), {
+      ...validStatus({ runId: "run-1" }),
+      __unreadable: true,
+    });
+    writeStatus(path.join(root, "run-malformed-marker"), {
+      ...validStatus({ runId: "run-1" }),
+      __malformed: true,
+    });
+    expect(
+      findRunDirsById(tmp, "run-1").map((dir) => path.basename(dir)),
+      "lookup: a status carrying a raw marker is excluded",
+    ).toEqual(["run-good"]);
+    const result = discoverRuns({ tmp, now: NOW, maxAgeMs: 60_000 });
+    expect(
+      result.runs.map((r) => r.runId),
+      "discovery: a status carrying a raw marker is skipped",
+    ).toEqual(["run-1"]);
+    expect(result.complete).toBe(false);
+    const reasons = new Map(
+      result.errors.map((entry) => [
+        path.basename(path.dirname(entry.path)),
+        entry.reason,
+      ]),
+    );
+    expect(reasons.get("run-unreadable-marker")).toBe("missing-status.json");
+    expect(reasons.get("run-malformed-marker")).toBe("malformed-status.json");
+  });
+
+  it("partial-unreadable-directory: an unreadable runs directory makes the observation incomplete while keeping valid runs", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "runs-partial-dir-"));
+    const goodRoot = path.join(tmp, "pi-subagents-a", "async-subagent-runs");
+    writeStatus(
+      path.join(goodRoot, "run-good"),
+      validStatus({ runId: "run-good" }),
+    );
+    const badScope = path.join(tmp, "pi-subagents-b");
+    mkdirSync(badScope, { recursive: true });
+    writeFileSync(
+      path.join(badScope, "async-subagent-runs"),
+      "not a directory",
+    );
+    const missingScope = path.join(tmp, "pi-subagents-c");
+    mkdirSync(missingScope, { recursive: true });
+
+    const result = discoverRuns({ tmp, now: NOW, maxAgeMs: 60_000 });
+
+    expect(result.runs.map((r) => r.runId)).toEqual(["run-good"]);
+    expect(result.complete).toBe(false);
+    expect(result.errors).toEqual([
+      {
+        path: path.join(badScope, "async-subagent-runs"),
+        reason: "unreadable-directory",
+      },
+      {
+        path: path.join(missingScope, "async-subagent-runs"),
+        reason: "unreadable-directory",
+      },
+    ]);
+  });
+
+  it("partial-status-failures: missing, unreadable, malformed and unrecognised status are errors while the valid subset is kept", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "runs-partial-status-"));
+    const root = path.join(tmp, "pi-subagents-test", "async-subagent-runs");
+    writeStatus(
+      path.join(root, "run-good"),
+      validStatus({ runId: "run-good" }),
+    );
+    mkdirSync(path.join(root, "run-missing"), { recursive: true });
+    mkdirSync(path.join(root, "run-unreadable", "status.json"), {
+      recursive: true,
+    });
+    writeStatus(path.join(root, "run-malformed"), {});
+    writeFileSync(path.join(root, "run-malformed", "status.json"), "{not json");
+    writeStatus(path.join(root, "run-unrecognised"), { hello: "world" });
+
+    const result = discoverRuns({ tmp, now: NOW, maxAgeMs: 60_000 });
+
+    expect(result.runs.map((r) => r.runId)).toEqual(["run-good"]);
+    expect(result.complete).toBe(false);
+    const reasons = new Map(
+      result.skipped.map((s) => [path.basename(s.runDir), s.reason]),
+    );
+    expect(reasons.get("run-missing")).toBe("missing-status.json");
+    expect(reasons.get("run-unreadable")).toBe("unreadable-status.json");
+    expect(reasons.get("run-malformed")).toBe("malformed-status.json");
+    expect(reasons.get("run-unrecognised")).toBe("unrecognised-shape");
+    const errors = new Map(
+      result.errors.map((entry) => [
+        path.basename(path.dirname(entry.path)),
+        entry.reason,
+      ]),
+    );
+    expect(errors.get("run-missing")).toBe("missing-status.json");
+    expect(errors.get("run-unreadable")).toBe("unreadable-status.json");
+    expect(errors.get("run-malformed")).toBe("malformed-status.json");
+    expect(errors.get("run-unrecognised")).toBe("unrecognised-shape");
   });
 
   it("omits a terminal run older than the window but keeps an older active run", () => {
@@ -122,6 +247,9 @@ describe("discoverRuns", () => {
 
     expect(result.runs.map((r) => r.runId)).toEqual(["old-live"]);
     expect(result.skipped.map((s) => s.reason)).toContain("outside-window");
+    // A window exclusion is healthy: every artifact was observed.
+    expect(result.complete).toBe(true);
+    expect(result.errors).toEqual([]);
   });
 
   it("lists newest first by last update, runId breaking ties", () => {

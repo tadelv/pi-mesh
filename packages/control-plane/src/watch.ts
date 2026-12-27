@@ -72,6 +72,95 @@ const DEFAULT_BASE_MS = 250;
 const DEFAULT_MAX_MS = 30_000;
 const DEFAULT_JITTER_RATIO = 0.25;
 
+const ISO_INSTANT_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function daysInMonth(year: number, month: number): number {
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  return [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][
+    month - 1
+  ]!;
+}
+
+/**
+ * Strict ISO 8601 instant parser with a mandatory timezone (`Z` or `±HH:MM`)
+ * and real-calendar validation. `Date.parse` alone normalizes rollover dates
+ * (Feb 30 -> Mar 2) and accepts timezone-less local strings, which must never
+ * clear a mirror from legacy coverage.
+ */
+function parseIsoInstant(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = ISO_INSTANT_RE.exec(value);
+  if (match === null) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] === undefined ? 0 : Number(match[6]);
+  const fraction = match[7];
+  const zone = match[8]!;
+  if (month < 1 || month > 12) return undefined;
+  if (day < 1 || day > daysInMonth(year, month)) return undefined;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+  const millis =
+    fraction === undefined ? 0 : Number((fraction + "000").slice(0, 3));
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millis);
+  let instant = date.getTime();
+  if (!Number.isFinite(instant)) return undefined;
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day ||
+    date.getUTCHours() !== hour ||
+    date.getUTCMinutes() !== minute ||
+    date.getUTCSeconds() !== second ||
+    date.getUTCMilliseconds() !== millis
+  ) {
+    return undefined;
+  }
+  if (zone !== "Z") {
+    const offHour = Number(match[10]);
+    const offMinute = Number(match[11]);
+    if (offHour > 23 || offMinute > 59) return undefined;
+    const sign = match[9] === "+" ? 1 : -1;
+    instant -= sign * (offHour * 60 + offMinute) * 60_000;
+  }
+  return instant;
+}
+
+/**
+ * Whether an observation coverage may be treated as authoritative for a
+ * wholesale mirror replacement.
+ *
+ * - Explicit `complete: true` is authoritative; explicit `false` is never
+ *   authoritative (no timestamp guessing when the peer was explicit).
+ * - A legacy peer (no `complete`, or an older agent) is authoritative ONLY
+ *   when `last_success` is a strictly valid ISO 8601 instant with timezone
+ *   (real calendar date; no rollover) and there is no error, or the error is
+ *   also such an instant strictly older than that success (not the same).
+ * - Missing coverage, a missing/null `last_success`, or any malformed/absent/
+ *   unparseable timestamp is nonauthoritative and never clears a mirror.
+ */
+export function coverageIsAuthoritative(coverage: unknown): boolean {
+  if (typeof coverage !== "object" || coverage === null) return false;
+  const record = coverage as Record<string, unknown>;
+  const complete = record["complete"];
+  if (complete === true) return true;
+  if (complete === false) return false;
+  if (complete !== undefined) return false;
+  const lastSuccess = record["last_success"];
+  const successMs = parseIsoInstant(lastSuccess);
+  if (successMs === undefined) return false;
+  const lastError = record["last_error"];
+  if (lastError === null) return true;
+  const errorMs = parseIsoInstant(lastError);
+  if (errorMs === undefined) return false;
+  return errorMs < successMs;
+}
+
 /**
  * One `mesh.watch` subscription per agent per control-plane process (ADR 0022),
  * shared by every browser and every request that needs it - the shape ADR 0018
@@ -299,7 +388,12 @@ class WatchUpstream {
     if (frame.runs !== undefined) {
       this.store.replaceRuns(this.agent.peer_id, frame.runs, at);
     }
-    if (frame.findings !== undefined) {
+    // A findings set is replaced wholesale only on authoritative coverage;
+    // a partial/legacy-unproven snapshot preserves the old mirror instead.
+    if (
+      frame.findings !== undefined &&
+      coverageIsAuthoritative(frame.findings.coverage)
+    ) {
       this.store.replaceFindings(this.agent.peer_id, frame.findings, at);
     }
   }
@@ -334,17 +428,20 @@ class WatchUpstream {
         this.store.removeRun(this.agent.peer_id, frame.run_id);
         break;
       case "findings":
-        // One evaluation pass replaces the previous set wholesale: a
-        // partial input must never read as "these are all the findings".
-        this.store.replaceFindings(
-          this.agent.peer_id,
-          {
-            findings: frame.findings,
-            evaluated_at: frame.evaluated_at,
-            coverage: frame.coverage,
-          },
-          at,
-        );
+        // One evaluation pass replaces the previous set wholesale, but only
+        // on authoritative coverage: a partial pass must read as "not
+        // observed" and leave the previous mirror in place.
+        if (coverageIsAuthoritative(frame.coverage)) {
+          this.store.replaceFindings(
+            this.agent.peer_id,
+            {
+              findings: frame.findings,
+              evaluated_at: frame.evaluated_at,
+              coverage: frame.coverage,
+            },
+            at,
+          );
+        }
         break;
       case "dropped":
         // A stated gap, never a silent one: re-list once to converge while the

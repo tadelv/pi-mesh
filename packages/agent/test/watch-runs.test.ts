@@ -153,6 +153,7 @@ describe("M8-7 watch frames: runs and findings", () => {
       expect(snapshot.findings?.coverage).toMatchObject({
         layout_recognised: true,
         last_error: null,
+        complete: true,
       });
       expect(typeof snapshot.findings?.coverage.last_success).toBe("string");
       // The read path starts no process and sends no signal.
@@ -297,7 +298,10 @@ describe("M8-7 watch frames: runs and findings", () => {
         "watch-runs-findings: the frame replaces the previous set wholesale",
       ).toEqual(["run-stale"]);
       expect(frame.evaluated_at).toBe(new Date(NOW).toISOString());
-      expect(frame.coverage.layout_recognised).toBe(true);
+      expect(frame.coverage).toMatchObject({
+        layout_recognised: true,
+        complete: true,
+      });
     } finally {
       await cleanup(dirs);
     }
@@ -371,6 +375,286 @@ describe("M8-7 watch frames: runs and findings", () => {
         "watch-runs-peek-malformed: invalid JSON must refuse like evaluateFindings",
       ).rejects.toMatchObject({
         message: expect.stringMatching(/not valid JSON/),
+      });
+    } finally {
+      await cleanup(dirs);
+    }
+  });
+
+  it("watch-runs-bootstrap-partial-empty-once: partial bootstrap then complete empty emits the gap once", async () => {
+    const dirs = await roots();
+    try {
+      const badDir = join(
+        dirs.runsTmp,
+        "pi-subagents-a",
+        "async-subagent-runs",
+        "run-bad",
+      );
+      await mkdir(badDir, { recursive: true });
+      const { plane } = planeFor(dirs.runsTmp);
+      const { watch, snapshot } = await openWatch(dirs.sessionsRoot, plane);
+      if (snapshot.type !== "snapshot") throw new Error("unreachable");
+      expect(
+        "runs" in snapshot,
+        "watch-runs-bootstrap-partial-empty-once: partial bootstrap omits runs",
+      ).toBe(false);
+      await rm(badDir, { recursive: true, force: true });
+      await watch.poll();
+      const gap = await nextFrame(
+        watch,
+        "watch-runs-bootstrap-partial-empty-once: the bootstrap gap marker",
+      );
+      expect(gap).toEqual({
+        type: "dropped",
+        reason: "run bootstrap incomplete; re-list to converge",
+        dropped: 1,
+      });
+      // Repeated complete polls must not repeat the marker.
+      await watch.poll();
+      await watch.poll();
+      const repeated = await Promise.race([
+        watch.next().then(() => "frame" as const),
+        sleep(200).then(() => "timeout" as const),
+      ]);
+      expect(
+        repeated,
+        "watch-runs-bootstrap-partial-empty-once: the marker is emitted exactly once",
+      ).toBe("timeout");
+    } finally {
+      await cleanup(dirs);
+    }
+  });
+
+  it("watch-runs-bootstrap-complete-no-marker: complete bootstrap and routine polls never emit the gap", async () => {
+    const dirs = await roots();
+    try {
+      const runsRoot = join(
+        dirs.runsTmp,
+        "pi-subagents-a",
+        "async-subagent-runs",
+      );
+      await mkdir(runsRoot, { recursive: true });
+      const { plane } = planeFor(dirs.runsTmp);
+      const { watch, snapshot } = await openWatch(dirs.sessionsRoot, plane);
+      if (snapshot.type !== "snapshot") throw new Error("unreachable");
+      expect(snapshot.runs).toEqual([]);
+      await watch.poll();
+      await watch.poll();
+      const badDir = join(runsRoot, "run-bad");
+      await mkdir(badDir, { recursive: true });
+      await watch.poll();
+      await rm(badDir, { recursive: true, force: true });
+      await watch.poll();
+      const quiet = await Promise.race([
+        watch.next().then(() => "frame" as const),
+        sleep(200).then(() => "timeout" as const),
+      ]);
+      expect(
+        quiet,
+        "watch-runs-bootstrap-complete-no-marker: no gap marker for a complete bootstrap or routine partial polls",
+      ).toBe("timeout");
+    } finally {
+      await cleanup(dirs);
+    }
+  });
+
+  it("watch-runs-bootstrap-partial: a partial observation is omitted from the snapshot, not sent as a partial list", async () => {
+    const dirs = await roots();
+    try {
+      await writeStatus(
+        dirs.runsTmp,
+        "run-good",
+        runningStatus("run-good", NOW - 30_000),
+      );
+      await writeRules(dirs.runsTmp, { staleMs: 1_000 });
+      // Same timestamp for every observation: the guard must use the
+      // explicit observation signal, never timestamp comparisons.
+      const badDir = join(
+        dirs.runsTmp,
+        "pi-subagents-a",
+        "async-subagent-runs",
+        "run-bad",
+      );
+      await mkdir(badDir, { recursive: true });
+      const { plane } = planeFor(dirs.runsTmp);
+      const { watch, snapshot } = await openWatch(dirs.sessionsRoot, plane);
+      if (snapshot.type !== "snapshot") throw new Error("unreachable");
+      expect(
+        "runs" in snapshot,
+        "watch-runs-bootstrap-partial: a partial run listing is not an authoritative snapshot",
+      ).toBe(false);
+      expect(
+        "findings" in snapshot,
+        "watch-runs-bootstrap-partial: a partial evaluation is not an authoritative findings set",
+      ).toBe(false);
+      // Recovery: the first complete listing after a partial bootstrap
+      // states the bootstrap gap once, then reports the withheld runs.
+      await rm(badDir, { recursive: true, force: true });
+      await watch.poll();
+      const gap = await nextFrame(
+        watch,
+        "watch-runs-bootstrap-partial: the bootstrap gap marker",
+      );
+      expect(gap).toEqual({
+        type: "dropped",
+        reason: "run bootstrap incomplete; re-list to converge",
+        dropped: 1,
+      });
+      const runFrame = await nextFrame(
+        watch,
+        "watch-runs-bootstrap-partial: the recovered run frame",
+      );
+      expect(runFrame.type).toBe("run");
+      if (runFrame.type !== "run") throw new Error("unreachable");
+      expect(runFrame.run.run_id).toBe("run-good");
+      await watch.reconcile();
+      const findingsFrame = await nextFrame(
+        watch,
+        "watch-runs-bootstrap-partial: the recovered findings frame",
+      );
+      expect(findingsFrame.type).toBe("findings");
+      if (findingsFrame.type !== "findings") throw new Error("unreachable");
+      expect(findingsFrame.findings.map((finding) => finding.rule)).toEqual([
+        "run-stale",
+      ]);
+      expect(findingsFrame.coverage).toMatchObject({
+        layout_recognised: true,
+        complete: true,
+      });
+    } finally {
+      await cleanup(dirs);
+    }
+  });
+
+  it("watch-runs-poll-partial: a partial observation never emits removals", async () => {
+    const dirs = await roots();
+    try {
+      await writeStatus(
+        dirs.runsTmp,
+        "run-keep",
+        runningStatus("run-keep", NOW - 1_000),
+      );
+      await writeStatus(
+        dirs.runsTmp,
+        "run-hide",
+        runningStatus("run-hide", NOW - 1_000),
+      );
+      await writeRules(dirs.runsTmp, { staleMs: HUGE_INTERVAL });
+      const { plane } = planeFor(dirs.runsTmp);
+      const { watch, snapshot } = await openWatch(dirs.sessionsRoot, plane);
+      if (snapshot.type !== "snapshot") throw new Error("unreachable");
+      expect(
+        snapshot.runs?.map((run) => run.run_id).sort(),
+        "watch-runs-poll-partial: both runs are in the healthy snapshot",
+      ).toEqual(["run-hide", "run-keep"]);
+      // Make run-hide's status unreadable: discovery becomes partial.
+      const hiddenStatus = join(
+        dirs.runsTmp,
+        "pi-subagents-a",
+        "async-subagent-runs",
+        "run-hide",
+        "status.json",
+      );
+      await rm(hiddenStatus);
+      await mkdir(hiddenStatus);
+      await watch.poll();
+      const partial = await Promise.race([
+        watch.next().then(() => "frame" as const),
+        sleep(300).then(() => "timeout" as const),
+      ]);
+      expect(
+        partial,
+        "watch-runs-poll-partial: an unreadable run is not a removal",
+      ).toBe("timeout");
+    } finally {
+      await cleanup(dirs);
+    }
+  });
+
+  it("watch-runs-findings-partial: a partial evaluation never replaces the findings set (with no removal involved)", async () => {
+    const dirs = await roots();
+    try {
+      await writeStatus(
+        dirs.runsTmp,
+        "run-1",
+        runningStatus("run-1", NOW - 30_000),
+      );
+      await writeRules(dirs.runsTmp, { staleMs: 1_000 });
+      const { plane } = planeFor(dirs.runsTmp);
+      const { watch, snapshot } = await openWatch(dirs.sessionsRoot, plane);
+      if (snapshot.type !== "snapshot") throw new Error("unreachable");
+      expect(
+        snapshot.findings?.findings.map((finding) => finding.rule),
+      ).toEqual(["run-stale"]);
+      // Add an unreadable run artifact while run-1 stays readable: the
+      // observation is partial, but there is no run removal to blame.
+      await mkdir(
+        join(dirs.runsTmp, "pi-subagents-a", "async-subagent-runs", "run-bad"),
+        { recursive: true },
+      );
+      const pending = watch.next();
+      await watch.reconcile();
+      const partial = await Promise.race([
+        pending.then(() => "frame" as const),
+        sleep(300).then(() => "timeout" as const),
+      ]);
+      expect(
+        partial,
+        "watch-runs-findings-partial: a partial evaluation must not displace the findings set",
+      ).toBe("timeout");
+    } finally {
+      await cleanup(dirs);
+    }
+  });
+
+  it("watch-runs-findings-recovery: a complete pass after a partial evaluation re-sends the whole findings set", async () => {
+    const dirs = await roots();
+    try {
+      await writeStatus(
+        dirs.runsTmp,
+        "run-1",
+        runningStatus("run-1", NOW - 30_000),
+      );
+      await writeRules(dirs.runsTmp, { staleMs: 1_000 });
+      const { plane } = planeFor(dirs.runsTmp);
+      const { watch, snapshot } = await openWatch(dirs.sessionsRoot, plane);
+      if (snapshot.type !== "snapshot") throw new Error("unreachable");
+      expect(
+        snapshot.findings?.findings.map((finding) => finding.rule),
+      ).toEqual(["run-stale"]);
+      const badDir = join(
+        dirs.runsTmp,
+        "pi-subagents-a",
+        "async-subagent-runs",
+        "run-bad",
+      );
+      await mkdir(badDir, { recursive: true });
+      const pending = watch.next();
+      await watch.reconcile();
+      const partial = await Promise.race([
+        pending.then(() => "frame" as const),
+        sleep(300).then(() => "timeout" as const),
+      ]);
+      expect(
+        partial,
+        "watch-runs-findings-recovery: the partial pass emits no findings frame",
+      ).toBe("timeout");
+      // Recovery: remove the unreadable artifact; the complete pass must
+      // re-send the findings set with explicit complete coverage.
+      await rm(badDir, { recursive: true, force: true });
+      await watch.reconcile();
+      const result = await pending;
+      if (result.done)
+        throw new Error("watch-runs-findings-recovery: ended early");
+      const frame = result.value;
+      expect(frame.type).toBe("findings");
+      if (frame.type !== "findings") throw new Error("unreachable");
+      expect(frame.findings.map((finding) => finding.rule)).toEqual([
+        "run-stale",
+      ]);
+      expect(frame.coverage).toMatchObject({
+        layout_recognised: true,
+        complete: true,
       });
     } finally {
       await cleanup(dirs);

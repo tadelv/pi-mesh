@@ -92,6 +92,15 @@ const DEFAULT_MAX_BUFFERED = 128;
 export const WATCH_DROPPED_REASON =
   "watch buffer overflow: oldest frames were dropped; re-list to converge";
 
+/**
+ * One-shot gap marker for a subscription whose run bootstrap was partial:
+ * the bootstrap omitted `runs`, so the first complete run listing must ask
+ * the mirror to re-list once and converge rows it could not observe. Distinct
+ * from the buffer-overflow marker.
+ */
+export const WATCH_RUN_BOOTSTRAP_INCOMPLETE_REASON =
+  "run bootstrap incomplete; re-list to converge";
+
 function isMissing(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -246,6 +255,8 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
   /** The runs truth last emitted, by run id. Same convergence rule. */
   private readonly runsById = new Map<string, WatchRun>();
   private dropped = 0;
+  /** True when this subscription's run bootstrap was partial. */
+  private runBootstrapIncomplete = false;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private reconcileTimer: ReturnType<typeof setTimeout> | undefined;
   private pollPromise: Promise<void> | undefined;
@@ -311,18 +322,28 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
     if (this.runs !== undefined) {
       try {
         const listed = this.runs.listRuns();
-        bootstrapRuns = listed.runs.map(watchRunOf);
-        for (const run of bootstrapRuns) this.runsById.set(run.run_id, run);
+        // Only a complete observation is an authoritative snapshot. A
+        // partial list is omitted ("not observed"), and its rows are not
+        // seeded into the truth set so the next complete pass reports them.
+        if (listed.coverage.complete === true) {
+          bootstrapRuns = listed.runs.map(watchRunOf);
+          for (const run of bootstrapRuns) this.runsById.set(run.run_id, run);
+        } else {
+          this.runBootstrapIncomplete = true;
+        }
       } catch {
         bootstrapRuns = undefined;
+        this.runBootstrapIncomplete = true;
       }
       try {
         const peeked = this.runs.peekFindings();
-        bootstrapFindings = {
-          findings: peeked.findings.map(watchFindingOf),
-          evaluated_at: peeked.evaluated_at,
-          coverage: watchCoverageOf(peeked.coverage),
-        };
+        if (peeked.coverage.complete === true) {
+          bootstrapFindings = {
+            findings: peeked.findings.map(watchFindingOf),
+            evaluated_at: peeked.evaluated_at,
+            coverage: watchCoverageOf(peeked.coverage),
+          };
+        }
       } catch {
         bootstrapFindings = undefined;
       }
@@ -504,10 +525,25 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
   private emitRunDeltas(): void {
     if (this.runs === undefined) return;
     let listed: WatchRun[];
+    let complete: boolean;
     try {
-      listed = this.runs.listRuns().runs.map(watchRunOf);
+      const result = this.runs.listRuns();
+      listed = result.runs.map(watchRunOf);
+      complete = result.coverage.complete === true;
     } catch {
       return;
+    }
+    if (complete && this.runBootstrapIncomplete) {
+      // First complete run listing after a partial bootstrap: emit the
+      // existing gap marker once so a mirror that kept preexisting rows
+      // re-lists and converges. Never for a complete bootstrap or routine
+      // partial polls, and never counted as buffer overflow.
+      this.runBootstrapIncomplete = false;
+      this.enqueue({
+        type: "dropped",
+        reason: WATCH_RUN_BOOTSTRAP_INCOMPLETE_REASON,
+        dropped: 1,
+      });
     }
     const current = new Map<string, WatchRun>();
     for (const run of listed) current.set(run.run_id, run);
@@ -518,6 +554,9 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
         this.enqueue({ type: "run", run });
       }
     }
+    // Absence from a partial observation is not a removal signal: keep the
+    // previously emitted truth set until a complete pass observes absence.
+    if (!complete) return;
     for (const id of [...this.runsById.keys()]) {
       if (!current.has(id)) {
         this.runsById.delete(id);
@@ -537,6 +576,11 @@ export class SessionWatch implements AsyncIterableIterator<WatchFrame> {
     if (this.runs === undefined) return;
     try {
       const peeked = this.runs.peekFindings();
+      // A findings frame replaces the previous set wholesale, so a partial
+      // observation must not produce one - the mirror keeps the previous
+      // set with its age instead of reading a partial pass as "these are
+      // all the findings".
+      if (peeked.coverage.complete !== true) return;
       this.enqueue({
         type: "findings",
         findings: peeked.findings.map(watchFindingOf),

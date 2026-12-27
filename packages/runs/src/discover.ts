@@ -7,11 +7,15 @@
  *
  * Fail-closed: a missing root, an unreadable directory, a malformed
  * `status.json` or an unrecognised shape is skipped and recorded - never
- * thrown, never a fabricated run, never a write.
+ * thrown, never a fabricated run, never a write. A skipped artifact or an
+ * unreadable directory also makes the observation partial (`complete:
+ * false`, with diagnostics in `errors`), so a caller can keep the valid
+ * subset without recording the pass as healthy.
  *
  * Windowing: `maxAgeMs` bounds only terminal runs. An active run older than
  * the window is still listed (ADR 0021 decision 1: no window drops live
- * work), and its age is reported, never rendered as failure.
+ * work), and its age is reported, never rendered as failure. An empty
+ * root listing and a window exclusion are complete observations.
  */
 
 import * as fs from "node:fs";
@@ -42,9 +46,23 @@ export interface SkippedRun {
   reason: string;
 }
 
+export interface DiscoveryError {
+  /** Directory, run directory or status file that could not be observed. */
+  path: string;
+  reason: string;
+}
+
 export interface DiscoverRunsResult {
   runs: RunRecord[];
   skipped: SkippedRun[];
+  /**
+   * True only when every run directory and status file underneath the root
+   * was observed without a read failure. An empty root listing and a
+   * terminal run excluded by the window are complete.
+   */
+  complete: boolean;
+  /** Read failures that made this observation partial (empty when complete). */
+  errors: DiscoveryError[];
 }
 
 const RUNS_SCOPE_PREFIX = "pi-subagents-";
@@ -65,6 +83,15 @@ function toNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof (error as { code?: unknown }).code === "string"
+    ? (error as { code: string }).code
+    : undefined;
+}
+
 function readDirEntries(dir: string): string[] | undefined {
   try {
     return fs
@@ -77,17 +104,25 @@ function readDirEntries(dir: string): string[] | undefined {
   }
 }
 
-function readStatusFile(runDir: string): unknown {
+type StatusReadResult =
+  | { kind: "ok"; value: unknown }
+  | { kind: "missing" }
+  | { kind: "unreadable" }
+  | { kind: "malformed" };
+
+function readStatusFile(runDir: string): StatusReadResult {
   let raw: string;
   try {
     raw = fs.readFileSync(path.join(runDir, STATUS_FILE), "utf8");
-  } catch {
-    return { __unreadable: true };
+  } catch (error) {
+    return errorCode(error) === "ENOENT"
+      ? { kind: "missing" }
+      : { kind: "unreadable" };
   }
   try {
-    return JSON.parse(raw);
+    return { kind: "ok", value: JSON.parse(raw) };
   } catch {
-    return { __malformed: true };
+    return { kind: "malformed" };
   }
 }
 
@@ -247,10 +282,20 @@ function isSkip(
  * newest-first by `lastUpdate ?? startedAt`, with `runId` breaking ties.
  */
 export function discoverRuns(options: DiscoverRunsOptions): DiscoverRunsResult {
-  const result: DiscoverRunsResult = { runs: [], skipped: [] };
+  const tmpPath = typeof options?.tmp === "string" ? options.tmp : "";
+  const result: DiscoverRunsResult = {
+    runs: [],
+    skipped: [],
+    complete: false,
+    errors: [],
+  };
+  const finish = (): DiscoverRunsResult => {
+    result.complete = result.errors.length === 0;
+    return result;
+  };
   try {
     if (
-      typeof options.tmp !== "string" ||
+      typeof options?.tmp !== "string" ||
       options.tmp === "" ||
       typeof options.now !== "number" ||
       !Number.isFinite(options.now) ||
@@ -258,11 +303,13 @@ export function discoverRuns(options: DiscoverRunsOptions): DiscoverRunsResult {
       !Number.isFinite(options.maxAgeMs) ||
       options.maxAgeMs < 0
     ) {
-      return result;
+      result.errors.push({ path: tmpPath, reason: "invalid-options" });
+      return finish();
     }
     const scopes = readDirEntries(options.tmp);
     if (scopes === undefined) {
-      return result;
+      result.errors.push({ path: options.tmp, reason: "unreadable-root" });
+      return finish();
     }
     for (const scope of scopes) {
       if (!scope.startsWith(RUNS_SCOPE_PREFIX)) {
@@ -271,28 +318,62 @@ export function discoverRuns(options: DiscoverRunsOptions): DiscoverRunsResult {
       const runsRoot = path.join(options.tmp, scope, RUNS_DIR_NAME);
       const entries = readDirEntries(runsRoot);
       if (entries === undefined) {
+        // A scope directory whose runs root cannot be read (missing or
+        // unreadable) is a partial observation: treating it as empty would
+        // silently hide that scope's runs.
+        result.errors.push({ path: runsRoot, reason: "unreadable-directory" });
         continue;
       }
       for (const entry of entries) {
         const runDir = path.join(runsRoot, entry);
-        const raw = readStatusFile(runDir);
-        if (!isRecord(raw)) {
-          result.skipped.push({ runDir, reason: "malformed-status.json" });
-          continue;
-        }
-        if ("__unreadable" in raw || "__malformed" in raw) {
-          result.skipped.push({
-            runDir,
-            reason:
-              "__malformed" in raw
-                ? "malformed-status.json"
-                : "missing-status.json",
+        const statusPath = path.join(runDir, STATUS_FILE);
+        const read = readStatusFile(runDir);
+        if (read.kind === "missing") {
+          result.skipped.push({ runDir, reason: "missing-status.json" });
+          result.errors.push({
+            path: statusPath,
+            reason: "missing-status.json",
           });
           continue;
         }
-        const mapped = mapRun(runDir, raw, options);
+        if (read.kind === "unreadable") {
+          result.skipped.push({
+            runDir,
+            reason: "unreadable-status.json",
+          });
+          result.errors.push({
+            path: statusPath,
+            reason: "unreadable-status.json",
+          });
+          continue;
+        }
+        if (read.kind === "malformed" || !isRecord(read.value)) {
+          result.skipped.push({ runDir, reason: "malformed-status.json" });
+          result.errors.push({
+            path: statusPath,
+            reason: "malformed-status.json",
+          });
+          continue;
+        }
+        // Preserve the original exclusion of status objects carrying the
+        // raw reader markers, in discovery as well as lookup.
+        if ("__unreadable" in read.value || "__malformed" in read.value) {
+          const reason =
+            "__malformed" in read.value
+              ? "malformed-status.json"
+              : "missing-status.json";
+          result.skipped.push({ runDir, reason });
+          result.errors.push({ path: statusPath, reason });
+          continue;
+        }
+        const mapped = mapRun(runDir, read.value, options);
         if (isSkip(mapped)) {
           result.skipped.push({ runDir, reason: mapped.skip });
+          // A terminal run outside the listing window was observed fully;
+          // every other skip is an unrecognised or failed observation.
+          if (mapped.skip !== "outside-window") {
+            result.errors.push({ path: statusPath, reason: mapped.skip });
+          }
           continue;
         }
         result.runs.push(mapped);
@@ -308,9 +389,10 @@ export function discoverRuns(options: DiscoverRunsOptions): DiscoverRunsResult {
       }
       return a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0;
     });
-    return result;
+    return finish();
   } catch {
-    return result;
+    result.errors.push({ path: tmpPath, reason: "discovery-failed" });
+    return finish();
   }
 }
 
@@ -350,14 +432,14 @@ export function findRunDirsById(tmp: string, runId: string): string[] {
       }
       for (const entry of entries) {
         const runDir = path.join(runsRoot, entry);
-        const raw = readStatusFile(runDir);
-        if (!isRecord(raw)) {
+        const read = readStatusFile(runDir);
+        if (read.kind !== "ok" || !isRecord(read.value)) {
           continue;
         }
-        if ("__unreadable" in raw || "__malformed" in raw) {
+        if ("__unreadable" in read.value || "__malformed" in read.value) {
           continue;
         }
-        const id = toNonEmptyString((raw as Record<string, unknown>)["runId"]);
+        const id = toNonEmptyString(read.value["runId"]);
         if (id === runId) {
           matches.push(runDir);
         }

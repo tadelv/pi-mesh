@@ -112,6 +112,11 @@ export interface RunCoverage {
   layout_recognised: boolean;
   last_success: string | null;
   last_error: string | null;
+  /**
+   * Explicit observation completeness: true only when every run artifact was
+   * observed; false for a partial observation and for never-evaluated state.
+   */
+  complete: boolean;
 }
 
 export interface WireFinding {
@@ -313,15 +318,17 @@ export function createRunsPlane(options: RunsPlaneOptions): RunsPlane {
   const clock = options.now ?? Date.now;
   let lastSuccess: string | null = null;
   let lastError: string | null = null;
+  let observationComplete = false;
   const suppressed = new Map<string, number>();
 
   const coverage = (): RunCoverage => ({
     layout_recognised: options.layoutRecognised,
     last_success: lastSuccess,
     last_error: lastError,
+    complete: observationComplete,
   });
 
-  const observe = (): RunRecord[] => {
+  const observe = (): { runs: RunRecord[]; complete: boolean } => {
     const now = clock();
     let discovered;
     try {
@@ -337,20 +344,29 @@ export function createRunsPlane(options: RunsPlaneOptions): RunsPlane {
       // A failed observation never counts as clearing: the suppression map
       // below is untouched on this path, and the error is recorded in
       // coverage rather than rendered as healthy-empty.
+      observationComplete = false;
       lastError = toIso(now);
       throw new PiMeshError(
         -32603,
         `run observation refused: cannot read runs under ${options.tmp} (${error instanceof Error ? error.message : String(error)})`,
       );
     }
-    lastSuccess = toIso(now);
-    return discovered.runs;
+    observationComplete = discovered.complete;
+    if (discovered.complete) {
+      lastSuccess = toIso(now);
+    } else {
+      // A partial observation returns the valid subset, but it is not a
+      // success: last_error records the failure and last_success does not
+      // advance (ADR 0021 decision 4).
+      lastError = toIso(now);
+    }
+    return { runs: discovered.runs, complete: discovered.complete };
   };
 
   return {
     listRuns() {
       const now = clock();
-      const runs = observe();
+      const { runs } = observe();
       const livenessDeps: ProbeLivenessDeps = {
         ...options.livenessDeps,
         now: () => now,
@@ -367,28 +383,41 @@ export function createRunsPlane(options: RunsPlaneOptions): RunsPlane {
       // finding is computed, so a bad file can never read as "no findings".
       const { config } = loadRulesConfig(rulesPath);
       const now = clock();
-      const runs = observe();
+      const { runs, complete } = observe();
       const current = evaluateRules(runs, config, now);
-      const currentKeys = new Set(current.map(suppressionKey));
-      // Re-arm: a finding that no longer fires clears, so the next crossing
-      // notifies again. This is the only removal path - a failed observation
-      // throws above and never reaches it.
-      for (const key of suppressed.keys()) {
-        if (!currentKeys.has(key)) suppressed.delete(key);
-      }
-      const firing = current.filter((finding) => {
-        const key = suppressionKey(finding);
-        if (suppressed.has(key)) return false;
-        suppressed.set(key, now);
-        // Bounded: forget the oldest suppression first, so an unbounded set
-        // of distinct findings cannot grow memory without limit.
-        while (suppressed.size > MAX_SUPPRESSED_FINDINGS) {
-          const oldest = suppressed.keys().next().value;
-          if (oldest === undefined) break;
-          suppressed.delete(oldest);
+      const firing: ModuleFinding[] = [];
+      if (complete) {
+        // Healthy/complete path unchanged: a finding that no longer fires
+        // clears, so the next crossing notifies again, and a new finding is
+        // recorded with oldest-first bounded eviction.
+        const currentKeys = new Set(current.map(suppressionKey));
+        for (const key of suppressed.keys()) {
+          if (!currentKeys.has(key)) suppressed.delete(key);
         }
-        return true;
-      });
+        for (const finding of current) {
+          const key = suppressionKey(finding);
+          if (suppressed.has(key)) continue;
+          suppressed.set(key, now);
+          while (suppressed.size > MAX_SUPPRESSED_FINDINGS) {
+            const oldest = suppressed.keys().next().value;
+            if (oldest === undefined) break;
+            suppressed.delete(oldest);
+          }
+          firing.push(finding);
+        }
+      } else {
+        // Partial observation: a failed observation never clears suppression
+        // (ADR 0021 decision 4) and must never evict an existing key. A new
+        // finding is notified only when it can be recorded; at capacity it
+        // is deferred until a complete pass (or space).
+        for (const finding of current) {
+          const key = suppressionKey(finding);
+          if (suppressed.has(key)) continue;
+          if (suppressed.size >= MAX_SUPPRESSED_FINDINGS) continue;
+          suppressed.set(key, now);
+          firing.push(finding);
+        }
+      }
       return {
         findings: firing.map(wireFinding),
         config,
@@ -405,7 +434,7 @@ export function createRunsPlane(options: RunsPlaneOptions): RunsPlane {
       // currently-firing set - the only shape a wholesale mirror may take.
       const { config } = loadRulesConfig(rulesPath);
       const now = clock();
-      const runs = observe();
+      const { runs } = observe();
       const current = evaluateRules(runs, config, now);
       return {
         findings: current.map(wireFinding),

@@ -192,12 +192,20 @@ export interface WatchFinding {
  * Per-agent observation coverage for one evaluation pass (ADR 0021 decision
  * 4): what the pass saw, so a reader can tell healthy-empty apart from
  * never-evaluated, a failed discovery, an unrecognised layout, or an
- * offline agent. All three fields are observations about the pass itself.
+ * offline agent. All fields are observations about the pass itself.
+ *
+ * `complete` is additive: new agents always emit an explicit boolean (true
+ * only when every artifact was observed; false for partial or never-
+ * evaluated). It is optional in the type because older peers omit it; a
+ * reader applies the documented fallback to those legacy shapes, accepting
+ * only strictly valid ISO 8601 instants with timezone (real calendar dates)
+ * for `last_success`/`last_error` and never clearing from malformed values.
  */
 export interface WatchFindingsCoverage {
   layout_recognised: boolean;
   last_success: string | null;
   last_error: string | null;
+  complete?: boolean;
 }
 
 /**

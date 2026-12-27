@@ -47,6 +47,7 @@ import {
   attentionRuns,
   buildFleet,
   findRun,
+  type DiscoveryOptions,
   type RunRecord,
 } from "./discovery.ts";
 import { fmtAge, fmtDuration, fmtTokens, fmtUsd, shortPath } from "./format.ts";
@@ -136,8 +137,14 @@ const OverseerParams = Type.Object({
   ),
 });
 
-function scan(config: OverseerConfig): PanelData {
-  const fleet = buildFleet({ maxAgeMs: config.maxAgeHours * 3_600_000 });
+function scan(
+  config: OverseerConfig,
+  discovery: DiscoveryOptions = {},
+): PanelData {
+  const fleet = buildFleet({
+    ...discovery,
+    maxAgeMs: config.maxAgeHours * 3_600_000,
+  });
   return {
     fleet,
     findings: config.rules.enabled ? evaluateRules(fleet, config.rules) : [],
@@ -179,13 +186,21 @@ function summaryText(data: PanelData): string {
 export interface OverseerExtensionOptions {
   /** Test seam for the local session-presence client. */
   presence?: PresenceDeps;
+  /** Test seam: discovery roots and fixed clock instead of machine defaults. */
+  discovery?: DiscoveryOptions;
+  /** Test seam: a complete config instead of reading the operator's file. */
+  config?: {
+    maxAgeHours: number;
+    autoSteerMessage: string;
+    rules: RulesConfig;
+  };
 }
 
 export default function (
   pi: ExtensionAPI,
   options: OverseerExtensionOptions = {},
 ) {
-  const config = loadConfig();
+  const config = options.config ?? loadConfig();
   const notified = new Set<string>();
   const outbound = new SessionOutbound();
   const presence = new SessionPresenceClient(
@@ -282,7 +297,7 @@ export default function (
     runId: string,
     text?: string,
   ): Promise<ControlOutcome> {
-    const run = findRun(runId);
+    const run = findRun(runId, options.discovery);
     if (!run)
       return {
         ok: false,
@@ -356,7 +371,7 @@ export default function (
         };
       }
 
-      const data = scan(config);
+      const data = scan(config, options.discovery);
       const { fleet, findings } = data;
       const now = fleet.generatedAt;
       const control = channel.status();
@@ -460,7 +475,10 @@ export default function (
       "Show all live pi sessions and subagent runs, and steering status",
     handler: async (_args, ctx) => {
       liveCtx = ctx;
-      const data = { ...scan(config), control: channel.status() };
+      const data = {
+        ...scan(config, options.discovery),
+        control: channel.status(),
+      };
       if (ctx.mode !== "tui") {
         ctx.ui.notify(summaryText(data), "info");
         return;
@@ -470,7 +488,10 @@ export default function (
           data,
           theme,
           () => done(),
-          () => ({ ...scan(config), control: channel.status() }),
+          () => ({
+            ...scan(config, options.discovery),
+            control: channel.status(),
+          }),
         );
       });
     },
@@ -493,7 +514,7 @@ export default function (
 
     let data: PanelData;
     try {
-      data = scan(config);
+      data = scan(config, options.discovery);
     } catch {
       return;
     }
@@ -526,7 +547,12 @@ export default function (
         });
       }
     }
-    for (const key of [...notified]) if (!live.has(key)) notified.delete(key);
+    // Only a complete observation proves absence: a partial fleet keeps
+    // suppression for findings it could not observe, so recovery never
+    // repeats a notification or an auto-action.
+    if (data.fleet.complete === true) {
+      for (const key of [...notified]) if (!live.has(key)) notified.delete(key);
+    }
 
     const control = channel.status();
     const bits = [`${data.fleet.liveRuns.length} live`];

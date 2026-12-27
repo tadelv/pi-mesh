@@ -85,6 +85,33 @@ history. A job stopped before its first turn was saved cannot be resumed.
 Resume opens the saved conversation under a new interactive job id; close any
 other writer first to avoid corrupting history. See [ADR 0029](../../../docs/adr/0029-pocket-session-lifecycle.md).
 
+## Node-owned subagents
+
+Pi on the execution node loads `pi-subagents` and owns its children. The
+client does not supply agent definitions. If a trusted same-user wrapper uses
+a separate `PI_CODING_AGENT_DIR`, it can expose the node's existing profiles
+without copying them or sharing session directories. With a version of
+`pi-subagents` that supports extra scan roots, set this before `exec`:
+
+```sh
+export PI_SUBAGENT_EXTRA_AGENT_DIRS="$HOME/.pi/agent/agents${PI_SUBAGENT_EXTRA_AGENT_DIRS:+:$PI_SUBAGENT_EXTRA_AGENT_DIRS}"
+```
+
+Use the node user's actual profile path, not a browsable project. The wrapper
+must already load the extension. A model override does not define a profile.
+New processes inherit this setting; an existing job does not change in place.
+
+To check a trusted wrapper after building, run an opt-in real Pi test:
+
+```sh
+POCKET_TEST_PI_BINARY=/absolute/path/to/wrapper POCKET_TEST_PROFILES=scout,worker \
+  node --test --test-name-pattern='managed Pi reports' experiments/pocket/service/agent.test.mjs
+```
+
+It starts a disposable loopback agent and requires a live `/subagents-models`
+result via the paired job, not just a command listing. The test checks profile
+discovery, not child execution, completion notifications or remote delegation.
+
 ## Optional mesh presence (ADR 0031)
 
 For a trusted same-user installation only. Leave this off to keep Pocket

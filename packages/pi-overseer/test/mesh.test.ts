@@ -7,7 +7,10 @@
  */
 
 import { readdirSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { sessionRead } from "@pi-mesh/agent";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
@@ -326,6 +329,32 @@ describe("mesh handoff validation", () => {
   });
 });
 
+describe("cross-host-only tool profile", () => {
+  it.each(["spawn", "handoff"])(
+    "%s rejects a configured local ID, missing peer or loopback record before dispatch",
+    async (action) => {
+      const { deps, sent } = makeDeps({
+        peers: [{ ...REMOTE_B, host: "127.0.0.1" }],
+      });
+      deps.remotePeers = new Set([
+        CREDS.identity.peerId,
+        REMOTE_B.id,
+        REMOTE_C.id,
+      ]);
+      const start = (peer: string) =>
+        executeMeshAction({ action, peer, task: "read", project: "p" }, deps);
+      expect((await start(CREDS.identity.peerId)).content[0].text).toContain(
+        "remote agent ID",
+      );
+      expect((await start(REMOTE_C.id)).content[0].text).toContain(
+        "unknown peer",
+      );
+      expect((await start(REMOTE_B.id)).content[0].text).toContain("loopback");
+      expect(sent.map((c) => c.skill)).toEqual(["mesh.peers", "mesh.peers"]);
+    },
+  );
+});
+
 describe("mesh peer refusals are results, not exceptions", () => {
   it("a peer's -32102 refusal surfaces as a stated refusal carrying that code, not a throw and not a success", async () => {
     const { deps, sent } = makeDeps({
@@ -610,6 +639,117 @@ describe("mesh positive controls", () => {
     expect(result.details).toMatchObject({ ok: true, loopback: true });
     expect(result.content[0]!.text).toMatch(/this machine, not.*remote/);
     expect(result.content[0]!.text).not.toMatch(/remote peer$/);
+  });
+
+  it("preview returns only the latest assistant text, with separate source and resume IDs", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mesh-follow-"));
+    const id = "123e4567-e89b-42d3-a456-426614174021";
+    const timestamp = new Date().toISOString();
+    const message = (id: string, role: string, ...content: unknown[]) => ({
+      type: "message",
+      id,
+      parentId: null,
+      timestamp,
+      message: { role, content },
+    });
+    const text = (value: string) => ({ type: "text", text: value });
+    const lines = [
+      { type: "session", version: 3, id, timestamp, cwd: root },
+      message("a", "assistant", text("old")),
+      message("b", "user", text("private-user")),
+      message(
+        "c",
+        "assistant",
+        { type: "thinking", thinking: "private-thought" },
+        text("worker-only"),
+        text("answer"),
+      ),
+      message("d", "assistant", {
+        type: "toolCall",
+        text: "private-call",
+        arguments: { secret: true },
+      }),
+      message("e", "toolResult", text("private-result")),
+    ];
+    try {
+      await mkdir(join(root, "--test--"));
+      await writeFile(
+        join(root, "--test--", `${id}.jsonl`),
+        lines.map((line) => JSON.stringify(line)).join("\n") + "\n",
+      );
+      const { deps } = makeDeps({
+        onSkill: ({ skill, input }) => {
+          expect(skill).toBe("session.read");
+          expect([{ id }, { id, since: "e" }]).toContainEqual(input);
+          return sessionRead(input as { id: string; since?: string }, {
+            sessionsRoot: root,
+          }).then((entries) => ({ entries }));
+        },
+      });
+      const params = { action: "follow", peer: REMOTE_B.id, session: id };
+      expect(
+        JSON.stringify(await executeMeshAction(params, deps)),
+      ).not.toContain("worker-only");
+      const result = await executeMeshAction(
+        { ...params, preview: true },
+        deps,
+      );
+      expect(result.content[0].text).toContain("worker-only");
+      expect(result.content[0].text).toMatch(/untrusted/i);
+      expect(result.details).toMatchObject({
+        entries: 5,
+        cursor: "e",
+        preview: {
+          entryId: "c",
+          text: "worker-only\nanswer",
+          truncated: false,
+        },
+      });
+      expect(JSON.stringify(result)).not.toMatch(/private-|secret|old/);
+      const next = await executeMeshAction(
+        { ...params, preview: true, since: "e" },
+        deps,
+      );
+      expect(next.details).toMatchObject({ ok: true, entries: 0 });
+      expect(next.details.preview).toBeUndefined();
+      expect(next.content[0].text).toContain("No assistant text");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preview bounds Unicode text without splitting a character or exposing a tool-only turn", async () => {
+    const text = "🍐".repeat(4096);
+    const entries = [
+      {
+        entryId: "answer",
+        type: "message",
+        data: {
+          type: "message",
+          id: "answer",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: text + "hidden" }],
+          },
+        },
+      },
+    ];
+    const { deps } = makeDeps({ onSkill: () => ({ entries }) });
+    const params = {
+      action: "follow",
+      peer: REMOTE_B.id,
+      session: "sess-9",
+      preview: true,
+    };
+    const result = await executeMeshAction(params, deps);
+    expect(result.details.preview?.truncated).toBe(true);
+    expect(result.details.preview?.text).toEqual(text);
+    expect(result.content[0].text).toContain("truncated");
+    expect(JSON.stringify(result)).not.toContain("hidden");
+    entries[0]!.data.message.content[0]!.type = "toolCall";
+    expect(
+      (await executeMeshAction(params, deps)).details.preview,
+    ).toBeUndefined();
   });
 
   it("follow reports how many entries the peer returned", async () => {

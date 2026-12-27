@@ -34,6 +34,17 @@ Each node's operator configures allowed workspace roots locally. In Pocket, choo
 
 The daemon enforces current authorization and containment for browsing, creation and launch, including favourites and recent paths. Reject traversal, escaping symlinks, revoked roots and existing-name collisions without modifying existing files. Pocket cannot add roots or fall back to its own filesystem. These are workspace controls, not a sandbox for Pi tools.
 
+## M3.5 — Cross-host cooperation and delegation
+
+[Implemented and verified on Artemis → Phobos](m3-5-verification.md) through the paired Pocket service. Native phone UI reconnect remains an M4 check.
+
+[Decision and implementation order](../docs/adr/0033-cross-host-cooperation.md). Test from an actual Pocket-managed planner, not just the CLI. Keep the execution and messaging services separate.
+
+1. **Read a result.** With a real `session.read` fixture, show that the planner sees a worker-only marker, its entry ID and the resume cursor. Read again from the cursor: no repeated marker. Test mixed content, tool-only entries, truncation and the default count-only response. Removing the assistant text must fail the marker assertion.
+2. **Delegate once.** On an authorized test pair, give B a disposable project with a marker not disclosed in A's prompt. From A hand off a read-only task to B, record all four handles and verify exactly one new job on B and none on A. Disconnect Pocket, reconnect to the same planner, retrieve B's marker, steer the same job for a second observation and verify repeated stop. No chat delivery or control plane is required for the result.
+3. **Cooperate without spawning.** Ask an existing session on B for an independent observation and receive its correlated reply on A. Verify no new managed job. Withdraw participation and verify live discovery, targeted delivery and outbound tools stop working while the originating client retains control. Re-enable and repeat the positive case.
+4. **Fail safely.** Exercise closed execution (`-32102`), ordinary rejection, offline peer and dropped acceptance reply. Check actual start counts, including one accepted job behind the dropped reply. Never resubmit or switch hosts. With only chat presence, check that the worker is not steerable via that lease.
+
 ## M4 — Daily-driver trial
 
 Plan on desktop, delegate to another node, disconnect, restart Pocket, answer a pending decision from a phone via WireGuard, steer the worker and continue the original conversation on desktop. Compare session identities, transcript and running processes before and after. Keep Paseo available until this passes without SSH or terminal intervention. Defer daemon restart recovery, simultaneous terminal writers and bundled distribution.

@@ -19,7 +19,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { sessionDirectory } from "../../../packages/agent/dist/index.js";
-import { callAgent } from "../../../packages/control-plane/dist/client.js";
+import {
+  callAgent,
+  streamAgent,
+} from "../../../packages/control-plane/dist/client.js";
 
 const runner = join(import.meta.dirname, "agent.mjs");
 const host = "127.0.0.1";
@@ -200,6 +203,80 @@ async function startService(t, maxJobs, setup) {
     target,
     options,
   };
+}
+
+// Opt in only on a trusted node. The wrapper supplies the real Pi installation;
+// the service, workspace, credentials and session log are disposable.
+if (process.env.POCKET_TEST_PI_BINARY) {
+  test(
+    "managed Pi reports the node's subagent profiles over the signed live stream",
+    { timeout: 50000 },
+    async (t) => {
+      const setup = await fixture(t);
+      setup.config.piBinary = process.env.POCKET_TEST_PI_BINARY;
+      const { call, config, target, options } = await startService(t, 1, setup);
+      const expected = process.env.POCKET_TEST_PROFILES?.split(",") ?? [
+        "scout",
+      ];
+      options.timeoutMs = 30000;
+      const cwd = config.workspaceRoot;
+      const { job_id, session_id } = await call("process.spawn", {
+        project: cwd,
+        cwd,
+        interactive: true,
+      });
+      try {
+        const { commands } = await call("session.commands", { job_id });
+        assert.ok(
+          commands.some(
+            (c) => c.name === "subagents-models" && c.source === "extension",
+          ),
+          "pi-subagents must register the diagnostic before sending slash text",
+        );
+        await call("session.steer", { job_id, message: "/subagents-models" });
+        // The service replays recent live frames, including a fast local reply.
+        for await (const frame of streamAgent(
+          target,
+          "session.stream",
+          { id: session_id },
+          options,
+          AbortSignal.timeout(10000),
+        )) {
+          if (frame.kind !== "message") continue;
+          const event = frame.value;
+          assert.equal(
+            event.source,
+            "live",
+            "a saved transcript is not a running extension",
+          );
+          if (
+            event.type !== "message_end" ||
+            event.message?.customType !== "subagent-slash-result"
+          )
+            continue;
+          const result = event.message.details?.result;
+          if (result?.details?.progress?.some((p) => p.status === "running"))
+            continue;
+          assert.equal(
+            result?.details?.mode,
+            "management",
+            "subagent inventory failed; check the node's Pi settings",
+          );
+          assert.equal(result.isError, false);
+          const lines = event.message.content.split("\n");
+          for (const name of expected)
+            assert.ok(
+              lines.includes(name),
+              `managed Pi did not discover profile: ${name}`,
+            );
+          return;
+        }
+        assert.fail("no live subagent model inventory for the managed job");
+      } finally {
+        await call("process.stop", { job_id });
+      }
+    },
+  );
 }
 
 test("signed named roots: interactive start and both resumes use the selected root until revoked", async (t) => {

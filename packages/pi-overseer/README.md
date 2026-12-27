@@ -89,6 +89,56 @@ controls its own runs; cross-window control goes quiet.
 
 - **Status line** — `N live · X finding(s) · steer ready`.
 
+## Cross-host cooperation (optional profile)
+
+Use `mesh_chat` for a live conversation and `mesh` for a new, managed job.
+A message may start a turn, but its delivery receipt is not a reply. Never
+retry an unknown start or send automatically. Example sequence of `mesh` inputs:
+
+```json
+{"action":"peers"}
+{"action":"handoff","peer":"<regular peer id>","project":"<destination path>","task":"Report the checked-out revision. Do not edit."}
+{"action":"follow","peer":"<same peer>","session":"<session id>","preview":true}
+{"action":"follow","peer":"<same peer>","session":"<session id>","since":"<cursor>","preview":true}
+{"action":"steer","peer":"<same peer>","job":"<job id>","message":"Check the working tree status too."}
+{"action":"stop","peer":"<same peer>","job":"<job id>"}
+```
+
+`follow` is one read, not a subscription. By default it returns a count and
+cursor only. Opting in includes the latest assistant text in the page, up to
+4096 Unicode code points, marked untrusted. Use `cursor`, not the preview's
+`entryId`, for the next read. A running process, empty page or assistant reply
+does not prove task success. Check the actual result separately.
+
+### Install in a trusted profile with a separate chat agent
+
+After building, load **one** profile entry point instead of stacking the full
+Overseer and the chat-only extension. From a trusted Pi extension, import
+`registerCooperation` from `packages/pi-overseer/cooperation.ts` and call
+`registerCooperation(pi, bridge, "pocket")` in the planner or
+`registerCooperation(pi, bridge, "regular")` in the regular daemon's worker.
+This registers the same mesh tool without enabling local fleet oversight.
+The ordinary Overseer entry point still supports local execution.
+
+`bridge` is a deployment dependency, not a new server. Supply the existing
+signed chat client's `port`, host table (`machine` is the regular agent ID,
+not its chat label), `local()` returning its chat credentials, and
+`chat(params, senderSessionId, enabled)` as specified by `ChatBridge`.
+The client must validate the configured host and unique live UUID, and check
+`enabled()` just before **each** request, especially after recipient lookup.
+Do not use a client that ignores the guard. Use the regular daemon's own
+loopback port for management; do not inject Pocket's paired credential.
+Only configured remote machine IDs discovered by that daemon are eligible.
+
+The Pocket profile registers secondary presence only with the chat service.
+The regular worker registers primary presence with both services. The job
+owner must support ADR 0024. Do not force a secondary broker via the environment
+in this profile. `/mesh` and `/mesh-chat` accept `on`, `off` and `status` and
+control both tools together. Opt-out is immediate locally; withdrawal is
+best effort. New Pi processes pick up installation changes; old jobs keep
+their loaded extensions. No job assignment, automatic forwarding, task
+scheduler or phone permission grant is added.
+
 ## Rules
 
 Deterministic thresholds in `config.json`:

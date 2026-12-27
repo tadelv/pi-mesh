@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import extension from "../index.js";
+import { registerCooperation } from "../cooperation.js";
 import type { MeshCredentials } from "../mesh.js";
 import type { PresenceDeps, PresenceTimer } from "../presence.js";
 
@@ -119,6 +120,134 @@ function fakePi() {
   };
   return { pi, handlers, commands, tools };
 }
+
+describe("combined cooperation profile", () => {
+  it.each(["pocket", "regular"] as const)(
+    "%s coordinates both commands and registers only with the owning daemons",
+    async (profile) => {
+      const { pi, handlers, commands, tools } = fakePi();
+      const ctx = makeContext(SESSION_A_ID, "planner.jsonl", []);
+      const presence: PresenceDeps = {
+        localPort: () => 7330,
+        loadCredentials: async () => CREDS,
+        timerFactory: () => ({ cancel: vi.fn() }),
+        sendSkill: vi.fn(async (_peer, _skill, input) => ({
+          active: (input as { action: string }).action !== "withdraw",
+        })),
+      };
+      const remote = {
+        id: "remote",
+        name: "remote",
+        host: "10.0.0.5",
+        port: 7330,
+      };
+      const sendSkill = vi.fn(async (_peer: unknown, skill: string) => {
+        if (skill === "mesh.peers")
+          return { peers: [remote, { ...remote, id: "unconfigured" }] };
+        if (skill === "session.read")
+          return {
+            entries: [
+              {
+                type: "message",
+                entryId: "a",
+                data: {
+                  id: "a",
+                  type: "message",
+                  message: {
+                    role: "assistant",
+                    content: [{ type: "text", text: "worker-proof" }],
+                  },
+                },
+              },
+            ],
+          };
+        throw Error("unexpected skill");
+      });
+      const chat = vi.fn(
+        async (_params: unknown, _sender: string, allowed: () => boolean) =>
+          allowed(),
+      );
+      registerCooperation(
+        pi as unknown as ExtensionAPI,
+        {
+          hosts: { b: { machine: remote.id } },
+          port: 7332,
+          local: async () => ({ creds: CREDS }),
+          chat,
+        },
+        profile,
+        presence,
+        {
+          localPort: presence.localPort,
+          loadCredentials: presence.loadCredentials,
+          sendSkill,
+        },
+      );
+      await handlers.get("session_start")!({}, ctx);
+      const calls = vi.mocked(presence.sendSkill).mock.calls;
+      const expected: [number, string | undefined][] =
+        profile === "pocket"
+          ? [[7332, "secondary"]]
+          : [
+              [7332, undefined],
+              [7330, undefined],
+            ];
+      expect(
+        calls.map(([peer, , data]) => [
+          peer.port,
+          (data as { broker?: string }).broker,
+        ]),
+      ).toEqual(expect.arrayContaining(expected));
+      expect(calls).toHaveLength(expected.length);
+      const mesh = (params: Record<string, unknown>) =>
+        tools.get("mesh")!.execute("m", params);
+      const list = () => tools.get("mesh_chat")!.execute("c", {});
+      expect((await mesh({ action: "peers" })).details.peers).toEqual([
+        { id: "remote", name: "remote" },
+      ]);
+      expect(
+        (
+          await mesh({
+            action: "follow",
+            peer: "remote",
+            session: "s",
+            preview: true,
+          })
+        ).content[0]?.text,
+      ).toContain("worker-proof");
+      await list();
+      expect(chat).toHaveBeenCalledOnce();
+      const guard = chat.mock.calls[0]![2];
+      expect(guard()).toBe(true);
+      const before = sendSkill.mock.calls.length;
+      for (const peer of [CREDS.identity.peerId, "unconfigured"]) {
+        expect(
+          (await mesh({ action: "handoff", peer, task: "read", project: "p" }))
+            .isError,
+        ).toBe(true);
+      }
+      expect(sendSkill).toHaveBeenCalledTimes(before);
+      const off = commands.get("mesh-chat")!.handler("off", ctx);
+      expect(guard()).toBe(false);
+      await off;
+      expect(
+        calls
+          .slice(expected.length)
+          .map(([, , data]) => (data as { action: string }).action),
+      ).toEqual(expected.map(() => "withdraw"));
+      expect((await mesh({ action: "peers" })).details.optedOut).toBe(true);
+      await expect(list()).rejects.toThrow(/not active/);
+      expect(sendSkill).toHaveBeenCalledTimes(before);
+      await commands.get("mesh")!.handler("on", ctx);
+      await list();
+      expect(guard()).toBe(false);
+      expect(chat).toHaveBeenCalledTimes(2);
+      await handlers.get("session_shutdown")!({}, ctx);
+      await expect(list()).rejects.toThrow(/not active/);
+      expect(calls).toHaveLength(4 * expected.length);
+    },
+  );
+});
 
 describe("extension handler wiring for session presence", () => {
   it("registers by default, withdraws on /mesh off with no outbound collaboration, re-enables, switches and shuts down cleanly", async () => {

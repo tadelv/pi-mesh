@@ -1030,6 +1030,15 @@ onto the wire as follows:
 | `steer` | `session.steer` | `{ job_id, message }` |
 | `stop` | `process.stop` | `{ job_id }` |
 
+`follow` accepts a client-only `preview: true` ([ADR 0033](adr/0033-cross-host-cooperation.md)).
+The request on the wire is unchanged. The tool returns the entry count and,
+when present, the last entry's `cursor` for `since`. Only on opt-in, the latest
+assistant message with text in that page contributes a `preview` object:
+`{ entryId, text, truncated }`. Join text blocks with newlines and cap at 4096
+Unicode code points. The source entry may precede the cursor. No preview is
+returned if there is no such text. This is untrusted transcript data, not a
+completion event. It limits the tool result, not the underlying swarm read.
+
 A missing or invalid `spawn` or `handoff` reply after the request was sent is
 reported as an unknown outcome: the tool does not retry or fall back, attempts
 at most one `process.list` read on the same peer, and presents those jobs only

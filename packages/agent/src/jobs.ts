@@ -882,12 +882,7 @@ export class JobManager {
         (record) => record.state === "exited",
       );
       if (oldest === undefined) return;
-      this.jobs.delete(oldest.id);
-      this.handles.delete(oldest.id);
-      this.stopPromises.delete(oldest.id);
-      this.retainedOutput.delete(oldest.id);
-      this.retainedOutputBytes.delete(oldest.id);
-      this.clearDeliveryTimer(oldest.id);
+      this.remove(oldest.id);
     }
   }
 }

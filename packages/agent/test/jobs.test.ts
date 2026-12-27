@@ -561,6 +561,64 @@ describe("JobManager", () => {
     await jobs.shutdown();
   });
 
+  it("drops live-event replay and subscribers with an evicted job record", async () => {
+    // The retention bound is only a bound if eviction releases every per-job
+    // map. evictExited used to delete the record, handle, output and timer
+    // only, so each evicted job left its replay ring and subscriber set behind.
+    const maxRetainedJobs = 3;
+    const totalJobs = maxRetainedJobs * 4 + 1;
+    const reports: JobReporter[] = [];
+    const jobs = new JobManager({
+      maxJobs: 1,
+      maxRetainedJobs,
+      perPeerStartLimit: { limit: totalJobs + 1, windowMs: 60_000 },
+      spawnJob: (_spec, report) => {
+        reports.push(report);
+        return {
+          pid: undefined,
+          argv: [],
+          stdioClosed: true,
+          command: async () => ({}),
+          close: async () => undefined,
+        };
+      },
+      logger: silentLogger,
+    });
+    const ids: string[] = [];
+    try {
+      for (let index = 0; index < totalJobs; index += 1) {
+        const record = jobs.start(spec());
+        ids.push(record.id);
+        const report = reports[index]!;
+        report.event!({ type: "turn_start" });
+        report.exited({ code: 0, signal: null });
+        // Real replay stays with the record until eviction crosses the bound.
+        expect(
+          jobs["liveEvents"].get(record.id)?.length,
+          "replay nonempty after exit",
+        ).toBe(1);
+      }
+      const retained = ids.slice(-maxRetainedJobs).sort();
+      // Exact retained keys. Separate assertions name the map that leaked.
+      expect(
+        jobs
+          .list()
+          .map((record) => record.id)
+          .sort(),
+      ).toEqual(retained);
+      expect(
+        [...jobs["liveEvents"].keys()].sort(),
+        "liveEvents retains evicted keys",
+      ).toEqual(retained);
+      expect(
+        [...jobs["liveSubscribers"].keys()].sort(),
+        "liveSubscribers retains evicted keys",
+      ).toEqual(retained);
+    } finally {
+      await jobs.shutdown();
+    }
+  });
+
   it("does not reap an acknowledged job at the delivery deadline", async () => {
     const reports: JobReporter[] = [];
     const jobs = new JobManager({

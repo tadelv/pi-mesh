@@ -71,8 +71,9 @@ export interface SkillRegistryOptions
   /** Liveness probe dependencies, so tests can inject the probe. */
   runsLiveness?: ProbeLivenessDeps;
   /**
-   * Installed pi-subagents version for the control version gate. Defaults
-   * to the package pin; inject another value to test the gate.
+   * Installed pi-subagents version override for the control version gate.
+   * Production omits this: the runs package resolves the version from the
+   * loaded pi-subagents package manifest.
    */
   runsInstalledVersion?: string;
   /** Deterministic steer request ids for tests; defaults to randomUUID. */

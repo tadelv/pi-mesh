@@ -14,6 +14,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const PINNED_PI_SUBAGENTS_VERSION = "0.78.0";
 
@@ -23,6 +24,15 @@ export const PINNED_PI_SUBAGENTS_VERSION = "0.78.0";
 // single source of truth - there is no separate range to drift.
 
 export type SupportCheck = { ok: true } | { ok: false; reason: string };
+
+function isErrno(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
+}
 
 function parseVersion(version: string): [number, number, number] | undefined {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version.trim());
@@ -64,13 +74,67 @@ export function assertSupportedVersion(installed: unknown): SupportCheck {
   return { ok: true };
 }
 
+function readInstalledVersion(): string | undefined {
+  try {
+    const resolver = (
+      import.meta as ImportMeta & { resolve?: (specifier: string) => string }
+    ).resolve;
+    // Vitest transforms import.meta and drops Node's resolve; the workspace
+    // dependency lives beside this package.
+    const entry =
+      typeof resolver === "function"
+        ? resolver("pi-subagents/control-channel")
+        : fileURLToPath(
+            new URL(
+              "../node_modules/pi-subagents/package.json",
+              import.meta.url,
+            ),
+          );
+    let dir = path.dirname(
+      entry.startsWith("file:") ? fileURLToPath(entry) : entry,
+    );
+    for (;;) {
+      const manifestPath = path.join(dir, "package.json");
+      if (fs.existsSync(manifestPath)) {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+          name?: unknown;
+          version?: unknown;
+        };
+        if (manifest.name === "pi-subagents") {
+          return typeof manifest.version === "string" && manifest.version.trim()
+            ? manifest.version.trim()
+            : undefined;
+        }
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) {
+        return undefined;
+      }
+      dir = parent;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+// Resolved once at module initialisation: the dependency actually loaded, not
+// the pin standing in for itself.
+const INSTALLED_PI_SUBAGENTS_VERSION = readInstalledVersion();
+
+/** Refuses the installed dependency when its version cannot be established or is outside the pin. */
+export function assertInstalledVersionSupported(): SupportCheck {
+  return assertSupportedVersion(INSTALLED_PI_SUBAGENTS_VERSION);
+}
+
 export const EXPECTED_STATUS_FILE = "status.json";
 
 /**
- * Recognise the expected run-directory shape: a directory holding a
- * `status.json` that parses to an object with a string `runId`.
- * Refuses (typed, never throws) anything else - a refusal, never a
- * fabricated run and never a write.
+ * Recognise the expected controllable run-directory shape: a directory
+ * holding a parseable `status.json` with a string `runId` AND an existing
+ * real `control/` directory. Request subdirectories (`stop-requests/`,
+ * `steer-requests/`) may be created lazily beneath `control/`, but the
+ * control facility itself must already exist. Refuses (typed, never throws)
+ * anything else - a refusal, never a fabricated run and never a write.
  */
 export function assertSupportedLayout(runDir: unknown): SupportCheck {
   try {
@@ -81,12 +145,7 @@ export function assertSupportedLayout(runDir: unknown): SupportCheck {
     try {
       stat = fs.statSync(runDir);
     } catch (error) {
-      if (
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        (error as { code?: unknown }).code === "ENOENT"
-      ) {
+      if (isErrno(error, "ENOENT")) {
         return { ok: false, reason: "missing-run-dir" };
       }
       return { ok: false, reason: "unreadable-run-dir" };
@@ -119,6 +178,19 @@ export function assertSupportedLayout(runDir: unknown): SupportCheck {
       (parsed as { runId: string }).runId === ""
     ) {
       return { ok: false, reason: "unrecognised-layout" };
+    }
+    const controlPath = path.join(runDir, "control");
+    try {
+      if (!fs.lstatSync(controlPath).isDirectory()) {
+        return { ok: false, reason: "unrecognised-control-inbox" };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        reason: isErrno(error, "ENOENT")
+          ? "missing-control-inbox"
+          : "unreadable-control-inbox",
+      };
     }
     return { ok: true };
   } catch {

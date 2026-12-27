@@ -5,11 +5,14 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { mkdtempSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -20,7 +23,7 @@ import {
 
 const NOW = 1_800_000_000_000;
 
-function makeRunDir(tag: string): string {
+function makeRunDir(tag: string, options: { control?: boolean } = {}): string {
   const runDir = path.join(
     mkdtempSync(path.join(tmpdir(), `runs-${tag}-`)),
     "run-1",
@@ -30,7 +33,58 @@ function makeRunDir(tag: string): string {
     path.join(runDir, "status.json"),
     JSON.stringify({ runId: "run-1", state: "running", startedAt: NOW - 1000 }),
   );
+  if (options.control !== false) {
+    mkdirSync(path.join(runDir, "control"), { recursive: true });
+  }
   return runDir;
+}
+
+const packageDir = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
+
+const BUILT_CONTROL_RUNNER = `
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const fixture = process.env.FIXTURE;
+const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "runs-built-"));
+const dist = ${JSON.stringify(packageDir)};
+try {
+  for (const file of ["control.js", "version.js"]) fs.copyFileSync(path.join(dist, "dist", file), path.join(root, file));
+  const pkg = path.join(root, "node_modules/pi-subagents");
+  fs.mkdirSync(path.join(pkg, "src/api"), { recursive: true });
+  const version = fixture === "unsupported" ? "0.79.0" : fixture === "missing-version" ? undefined : "0.78.0";
+  fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "pi-subagents", type: "module", ...(version === undefined ? {} : { version }), exports: { "./control-channel": "./src/api/control-channel.js" } }));
+  const upstream = pathToFileURL(path.join(dist, "node_modules/pi-subagents/src/api/control-channel.js")).href;
+  fs.writeFileSync(path.join(pkg, "src/api/control-channel.js"), "export * from " + JSON.stringify(upstream) + ";");
+  const api = await import(pathToFileURL(path.join(root, "control.js")).href);
+  const out = {};
+  for (const verb of ["stop", "steer"]) {
+    const run = path.join(root, verb);
+    fs.mkdirSync(run); fs.mkdirSync(path.join(run, "control"));
+    fs.writeFileSync(path.join(run, "status.json"), JSON.stringify({ runId: verb, state: "running", startedAt: 1 }));
+    const r = verb === "stop" ? api.stopRun(run) : api.writeSteerRequest(run, { message: "x", ts: 1 });
+    out[verb] = { ok: r.ok, code: r.ok ? null : r.code, published: fs.existsSync(path.join(run, "control", verb + "-requests")) };
+  }
+  console.log(JSON.stringify(out));
+} finally { fs.rmSync(root, { recursive: true, force: true }); }`;
+
+type BuiltFixture = "valid" | "unsupported" | "missing-version";
+type BuiltResult = Record<
+  "stop" | "steer",
+  { ok: boolean; code: string | null; published: boolean }
+>;
+
+function runBuiltControl(fixture: BuiltFixture): BuiltResult {
+  const child = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", BUILT_CONTROL_RUNNER],
+    { encoding: "utf8", env: { ...process.env, FIXTURE: fixture } },
+  );
+  expect(child.status, `built fixture failed: ${child.stderr}`).toBe(0);
+  return JSON.parse(child.stdout.trim()) as BuiltResult;
 }
 
 function steerFiles(runDir: string): string[] {
@@ -46,11 +100,11 @@ function stopFiles(runDir: string): string[] {
 describe("writeSteerRequest", () => {
   it("writes a file that parses and matches upstream's shape and bounds", () => {
     const runDir = makeRunDir("steer-ok");
-    const result = writeSteerRequest(
-      runDir,
-      { message: "  keep going  ", id: "req-1", ts: NOW },
-      { installedVersion: "0.78.0" },
-    );
+    const result = writeSteerRequest(runDir, {
+      message: "  keep going  ",
+      id: "req-1",
+      ts: NOW,
+    });
     expect(result.ok).toBe(true);
     if (!result.ok) {
       return;
@@ -174,9 +228,52 @@ describe("stopRun", () => {
   });
 });
 
+function refusalCode(
+  result: { ok: true } | { ok: false; code: string },
+): string {
+  return result.ok ? "ok" : result.code;
+}
+
+describe("control facility guard", () => {
+  it("requires a real control directory, allows lazy request subdirs, and keeps blocked leaves as I/O failures", () => {
+    const symlinked = makeRunDir("symlink-control", { control: false });
+    const target = path.join(path.dirname(symlinked), "elsewhere");
+    mkdirSync(target, { recursive: true });
+    symlinkSync(target, path.join(symlinked, "control"), "dir");
+    expect(refusalCode(stopRun(symlinked))).toBe("unrecognised-layout");
+    expect(
+      refusalCode(writeSteerRequest(symlinked, { message: "hello" })),
+    ).toBe("unrecognised-layout");
+    expect(readdirSync(target)).toEqual([]);
+    const lazy = makeRunDir("lazy-inbox");
+    expect(readdirSync(path.join(lazy, "control"))).toEqual([]);
+    expect(
+      writeSteerRequest(lazy, { message: "hello", id: "lazy-1", ts: NOW }).ok,
+    ).toBe(true);
+    expect(stopRun(lazy).ok).toBe(true);
+    expect(steerFiles(lazy)).toHaveLength(1);
+    expect(stopFiles(lazy)).toHaveLength(1);
+    const blocked = makeRunDir("blocked-leaf");
+    writeFileSync(path.join(blocked, "control", "steer-requests"), "blocked");
+    writeFileSync(path.join(blocked, "control", "stop-requests"), "blocked");
+    expect(refusalCode(writeSteerRequest(blocked, { message: "hello" }))).toBe(
+      "steer-failed",
+    );
+    expect(refusalCode(stopRun(blocked))).toBe("stop-failed");
+    expect(
+      readFileSync(path.join(blocked, "control", "steer-requests"), "utf8"),
+      "blocked steer leaf stays untouched",
+    ).toBe("blocked");
+    expect(
+      readFileSync(path.join(blocked, "control", "stop-requests"), "utf8"),
+      "blocked stop leaf stays untouched",
+    ).toBe("blocked");
+  });
+});
+
 describe("version gate", () => {
   it("an injected unsupported version refuses instead of writing", () => {
-    const runDir = makeRunDir("version-stop");
+    const runDir = makeRunDir("version-stop", { control: false });
     const stopped = stopRun(runDir, { installedVersion: "0.77.0" });
     expect(stopped.ok).toBe(false);
     expect(stopped.ok ? "" : stopped.code).toBe("unsupported-version");
@@ -188,6 +285,19 @@ describe("version gate", () => {
     expect(steered.ok).toBe(false);
     expect(steered.ok ? "" : steered.code).toBe("unsupported-version");
     expect(existsSync(path.join(runDir, "control"))).toBe(false);
+  });
+
+  it("production discovery refuses unsupported or missing installed metadata for both writers", () => {
+    expect(runBuiltControl("valid")).toEqual({
+      stop: { ok: true, code: null, published: true },
+      steer: { ok: true, code: null, published: true },
+    });
+    for (const fixture of ["unsupported", "missing-version"] as const) {
+      expect(runBuiltControl(fixture), fixture).toEqual({
+        stop: { ok: false, code: "unsupported-version", published: false },
+        steer: { ok: false, code: "unsupported-version", published: false },
+      });
+    }
   });
 
   it("an unrecognised layout refuses instead of writing", () => {

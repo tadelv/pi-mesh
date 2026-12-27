@@ -17,9 +17,9 @@ import { randomUUID } from "node:crypto";
 import { requestAsyncStop } from "pi-subagents/control-channel";
 
 import {
+  assertInstalledVersionSupported,
   assertSupportedLayout,
   assertSupportedVersion,
-  PINNED_PI_SUBAGENTS_VERSION,
 } from "./version.js";
 
 export const STEER_INBOX_CLOSED_FILE = "steer-inbox-closed.json";
@@ -33,8 +33,9 @@ const MAX_TARGET_INDEX = 1_000_000;
 
 export interface ControlOptions {
   /**
-   * Installed pi-subagents version. Defaults to the pin this package was
-   * built against; inject another value to test the version gate.
+   * Installed pi-subagents version override. Production omits this and uses
+   * the version resolved from the loaded pi-subagents package; inject
+   * another value to test the version gate.
    */
   installedVersion?: string;
   now?: () => number;
@@ -67,9 +68,10 @@ function checkWritable(
   runDir: string,
   installedVersion: string | undefined,
 ): { ok: true } | { ok: false; code: string; message: string } {
-  const version = assertSupportedVersion(
-    installedVersion ?? PINNED_PI_SUBAGENTS_VERSION,
-  );
+  const version =
+    installedVersion === undefined
+      ? assertInstalledVersionSupported()
+      : assertSupportedVersion(installedVersion);
   if (!version.ok) {
     return {
       ok: false,
@@ -86,6 +88,36 @@ function checkWritable(
     };
   }
   return { ok: true };
+}
+
+/** Publish a request atomically, never recreating the runner-owned control/. */
+function writeRequestFile(requestPath: string, payload: object): void {
+  const leafDir = path.dirname(requestPath);
+  const controlDir = path.dirname(leafDir);
+  if (!fs.lstatSync(controlDir).isDirectory()) {
+    throw new Error(`control inbox is not a directory: ${controlDir}`);
+  }
+  try {
+    fs.mkdirSync(leafDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EEXIST" || !fs.lstatSync(leafDir).isDirectory()) {
+      throw error;
+    }
+  }
+  const tempPath = path.join(
+    leafDir,
+    `.${path.basename(requestPath)}.${process.pid}.${randomUUID()}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), {
+      encoding: "utf-8",
+      flag: "wx",
+    });
+    fs.renameSync(tempPath, requestPath);
+  } finally {
+    fs.rmSync(tempPath, { force: true });
+  }
 }
 
 function closedMarkerPath(runDir: string): string {
@@ -138,7 +170,10 @@ export function stopRun(
       const requestPath = requestAsyncStop(
         runDir,
         {},
-        options.now !== undefined ? { now: options.now } : {},
+        {
+          ...(options.now !== undefined ? { now: options.now } : {}),
+          write: writeRequestFile,
+        },
       );
       return { ok: true, requestPath };
     } catch (error) {
@@ -268,20 +303,7 @@ export function writeSteerRequest(
     const dir = path.join(runDir, "control", "steer-requests");
     const fileName = `${String(ts).padStart(13, "0")}-${Buffer.from(id).toString("base64url")}.json`;
     const filePath = path.join(dir, fileName);
-    fs.mkdirSync(dir, { recursive: true });
-    const tempPath = path.join(
-      dir,
-      `.${fileName}.${process.pid}.${randomUUID()}.tmp`,
-    );
-    try {
-      fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2), {
-        encoding: "utf-8",
-        flag: "wx",
-      });
-      fs.renameSync(tempPath, filePath);
-    } finally {
-      fs.rmSync(tempPath, { force: true });
-    }
+    writeRequestFile(filePath, payload);
     if (closedMarkerPresent(runDir, options.isInboxClosed)) {
       fs.rmSync(filePath, { force: true });
       return {

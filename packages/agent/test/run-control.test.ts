@@ -146,10 +146,14 @@ async function writeRun(
   scope: string,
   runId: string,
   status: Record<string, unknown>,
+  options: { control?: boolean } = {},
 ): Promise<string> {
   const dir = join(tmp, scope, "async-subagent-runs", runId);
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "status.json"), JSON.stringify(status));
+  if (options.control !== false) {
+    await mkdir(join(dir, "control"), { recursive: true });
+  }
   return dir;
 }
 
@@ -989,6 +993,7 @@ describe("M8-8 run control behind the folded grant", () => {
         SCOPE,
         "run-versioned",
         liveStatus("run-versioned"),
+        { control: false },
       );
       const registry = createSkillRegistry({
         runsTmp: tmp,
@@ -1052,6 +1057,57 @@ describe("M8-8 run control behind the folded grant", () => {
         stop: [],
         steer: [],
       });
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("loss-of-control: missing, malformed or vanished control facilities refuse with -32109 without recreation", async () => {
+    const tmp = await makeLayoutTmp();
+    try {
+      const add = (id: string, control = false) =>
+        writeRun(tmp, SCOPE, id, liveStatus(id), { control });
+      const statusOnly = await add("run-status-only");
+      const malformed = await add("run-bad-control");
+      await writeFile(join(malformed, "control"), "not a directory");
+      const lost = await add("run-lost", true);
+      const registry = createSkillRegistry({
+        runsTmp: tmp,
+        runsNow: () => NOW,
+        runsBeforeWrite: (dir) => {
+          if (dir === lost) {
+            fsSync.rmSync(join(dir, "control"), {
+              recursive: true,
+              force: true,
+            });
+          }
+        },
+      });
+      for (const [label, runId] of [
+        ["status-only", "run-status-only"],
+        ["malformed", "run-bad-control"],
+        ["loss", "run-lost"],
+      ] as const) {
+        await expect(
+          registry.invoke("run.stop", { run_id: runId }),
+          `${label} stop is -32109`,
+        ).rejects.toMatchObject({ code: -32109 });
+        await expect(
+          registry.invoke("run.steer", { run_id: runId, message: "hi" }),
+          `${label} steer is -32109`,
+        ).rejects.toMatchObject({ code: -32109 });
+      }
+      for (const dir of [statusOnly, lost]) {
+        expect(
+          existsSync(join(dir, "control")),
+          `control not recreated: ${dir}`,
+        ).toBe(false);
+      }
+      expect(
+        await readFile(join(malformed, "control"), "utf8"),
+        "malformed path untouched",
+      ).toBe("not a directory");
+      expect(await allInboxFiles(tmp), "nothing published").toEqual([]);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

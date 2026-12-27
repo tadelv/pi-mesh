@@ -48,3 +48,5 @@ The daemon enforces current authorization and containment for browsing, creation
 ## M4 — Daily-driver trial
 
 Plan on desktop, delegate to another node, disconnect, restart Pocket, answer a pending decision from a phone via WireGuard, steer the worker and continue the original conversation on desktop. Compare session identities, transcript and running processes before and after. Keep Paseo available until this passes without SSH or terminal intervention. Defer daemon restart recovery, simultaneous terminal writers and bundled distribution.
+
+**Status (2026-12-27): in progress.** A planner is driven from a second Mac (`io`) with periodic phone checks, and the two sessions since the Pocket Traefik fix were steered from the phone. Not yet recorded for this gate: answering a pending decision from the phone over WireGuard, the before/after identity, transcript and process comparison, and counting how much still needs SSH.

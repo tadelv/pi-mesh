@@ -190,21 +190,11 @@ were condensed here; the operational lessons that came out of them are in
 Things the documents describe or the ADRs decided, but that the code does not
 do. Listed so a design is not read as a capability.
 
-- **Row deltas instead of "something changed, re-read it"** — the dashboard's
-  watch stream coalesces to at most one event per 150ms and patches the list in
-  place, so it is smooth, but each event still carries only *which agent
-  changed*: the browser answers by fetching the whole `/api/state` (690 sessions,
-  60-90ms) and diffing it against what it last rendered. On one trusted LAN at
-  this size that is invisible. The next step is to put the delta in the event -
-  the session row that appeared, changed or was removed, plus a monotonic
-  sequence number so a gap forces one full refetch - and let the client patch
-  without a request at all. Measured need: 311 changes in 20s from one busy node
-  before coalescing; the refetch rate is bounded now, the payload is not small.
-  Worth doing when a fleet is busy enough that the bound is hit continuously, or
-  when a node's session count makes a full state read expensive. ADR 0022's
-  frame vocabulary (`snapshot`/`added`/`updated`/`removed`) already carries the
-  shape; what is missing is a browser-facing sequence and the client's
-  apply-and-patch path.
+The control-plane browser dashboard is legacy: Pocket's UI is the client and
+evolves faster, so dashboard-only work (row deltas in the watch stream instead
+of a full `/api/state` refetch, a GitHub PR overview) is no longer tracked here.
+The dashboard still runs and keeps its tests; the session watch vocabulary in
+ADR 0022 is unchanged.
 
 - **`public` network profile** — a laptop on a hostile network (coffee shop,
   hotel, conference) participating without advertising or accepting inbound,
@@ -215,17 +205,14 @@ do. Listed so a design is not read as a capability.
   because the hostile-network case still requires the control plane to be
   reachable from that network, and this project's real deployments are three
 owned machines on one trusted LAN.
-- **Shared-runtime TUI attachment** — evaluate Pi Durable and upstream's
-  experimental service RPC so two clients/TUIs can observe and control one
-  session runtime with a single writer (ADR 0020). This is a scoped spike, not
-  a shipped feature; normal Pi stdin/stdout RPC does not provide these
-  attachments, and the upstream coding-agent server/client application is
-  currently source-only. Existing multi-tab dashboard streaming is unchanged.
-- **GitHub PR overview** — the dashboard shows sessions and projects, not pull
-  requests. There is no GitHub client, credential model, sync path or API field
-  for PRs anywhere in the repository, so the README no longer advertises them
-  (issue #4). Adding it means an optional integration with a defined offline
-  behaviour, its own state shape and its own tests - not a dashboard tweak.
+- **Pi Durable production migration** — ADR 0020 approved only a spike. The
+  [attachment spike](docs/research/pi-durable-attachment-spike.md) holds the
+  steady-state clauses on one Mac, with two attach-path limitations recorded.
+  The production decision and its gate list are still open: gate-closed
+  restart, `PI_MESH_*` filtering through every tool call, writer-lease
+  exclusion, the same harness on Linux and on the Mac/Raspberry Pi fleet, an
+  attach retry/error taxonomy, mesh identity and cursor mapping, and normal
+  extensions/skills/commands under the runtime.
 
 ## License
 

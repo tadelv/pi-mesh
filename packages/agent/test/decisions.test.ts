@@ -48,10 +48,19 @@ const SWARM_ID = "22222222-2222-4222-8222-222222222222";
 const OWNER_ID = "44444444-4444-4444-8444-444444444444";
 const DELEGATE_ID = "55555555-5555-4555-8555-555555555555";
 const STRANGER_ID = "66666666-6666-4666-8666-666666666666";
+/**
+ * Lettered UUIDs (ADR 0034): every position that has a case carries a hex
+ * letter, so the uppercase and lowercase spellings differ by bytes. The ids
+ * above are digits-only and cannot show a case-sensitivity defect at all.
+ */
+const LETTERED_OWNER_ID = "ABCDEF01-2345-4678-9ABC-DEF012345678";
+const LETTERED_DELEGATE_ID = "ABCDEF02-2345-4678-9ABC-DEF012345679";
 const KEY = Buffer.from("pi-mesh-vector-key-0123456789abc");
 const OWNER_KEY = Buffer.alloc(32, 11);
 const DELEGATE_KEY = Buffer.alloc(32, 12);
 const STRANGER_KEY = Buffer.alloc(32, 13);
+const LETTERED_OWNER_KEY = Buffer.alloc(32, 21);
+const LETTERED_DELEGATE_KEY = Buffer.alloc(32, 22);
 const logger = {
   debug: () => undefined,
   info: () => undefined,
@@ -86,6 +95,16 @@ const stranger: Signer = {
 const swarmCaller: Signer = {
   key: KEY,
   identity: { peerId: SWARM_ID, name: "swarm" },
+};
+const letteredOwner: Signer = {
+  // Signs with the uppercase spelling of its paired id.
+  key: LETTERED_OWNER_KEY,
+  identity: { peerId: LETTERED_OWNER_ID, name: "lettered-owner" },
+};
+const letteredDelegate: Signer = {
+  // Signs with the lowercase spelling while a grant names the uppercase one.
+  key: LETTERED_DELEGATE_KEY,
+  identity: { peerId: LETTERED_DELEGATE_ID.toLowerCase(), name: "delegate" },
 };
 
 type RpcResponse = {
@@ -199,6 +218,16 @@ async function writeCredentials(
   );
   const later = new Date(Date.now() + 5_000 * ++credentialTicks);
   await utimes(path, later, later);
+}
+
+/** A harness whose paired control credentials carry lettered ids. */
+async function startLetteredHarness(): Promise<Harness> {
+  const h = await startHarness();
+  await writeCredentials(h.credentialsPath, [
+    { controlId: LETTERED_OWNER_ID, credential: LETTERED_OWNER_KEY },
+    { controlId: LETTERED_DELEGATE_ID, credential: LETTERED_DELEGATE_KEY },
+  ]);
+  return h;
 }
 
 type Harness = {
@@ -1842,4 +1871,90 @@ describe("M2 interactive job decisions", () => {
       await insecure.stop();
     }
   }, 20_000);
+});
+
+describe("canonical control identity (ADR 0034)", () => {
+  it("delegates to a paired control whose id a grant spells in another case", async () => {
+    const h = await startLetteredHarness();
+    try {
+      const job = await spawnInteractive(h, "ASK confirm lettered delegate", {
+        signer: letteredOwner,
+      });
+      const item = await waitDecision(h, letteredOwner, job);
+      await classify(
+        h,
+        letteredOwner,
+        item.handle,
+        "confirm-harmless-action",
+        job,
+      );
+
+      // The grant names the delegate in the uppercase spelling of its paired
+      // id; the delegate signs with the canonical lowercase spelling.
+      const configured = await configure(h, letteredOwner, {
+        action: "set_standing",
+        grant: confirmGrant(h, { delegate_id: LETTERED_DELEGATE_ID }),
+      });
+      expect(configured.error).toBeUndefined();
+
+      const observed = await listDecisions(h, letteredDelegate, {
+        job_id: job,
+      });
+      expect(observed.error).toBeUndefined();
+      expect(observed.decisions[0]).toMatchObject({
+        authority: "delegate",
+        answerable: true,
+      });
+
+      const answered = await respond(h, letteredDelegate, item.handle, {
+        kind: "confirm",
+        value: true,
+      });
+      expect(answered.error).toBeUndefined();
+      expect(skillResult(answered).receipt).toMatchObject({
+        authority: "delegate",
+        actor: { kind: "control", id: LETTERED_DELEGATE_ID.toLowerCase() },
+      });
+      // Stored canonically: one spelling of the delegate in the grant too.
+      expect(skillResult(configured).standing).toContainEqual(
+        expect.objectContaining({
+          delegate_id: LETTERED_DELEGATE_ID.toLowerCase(),
+        }),
+      );
+      await post(
+        h.port,
+        swarmCaller,
+        sendMessage("process.stop", { job_id: job }),
+      );
+    } finally {
+      await h.stop();
+    }
+  }, 30_000);
+
+  it("rejects an owner alias as delegate_id whatever its case", async () => {
+    const h = await startLetteredHarness();
+    try {
+      // Positive control: a distinct lettered delegate is accepted, so the
+      // refusals below are about the owner's identity and not the grant shape.
+      const distinct = await configure(h, letteredOwner, {
+        action: "set_standing",
+        grant: confirmGrant(h, { delegate_id: LETTERED_DELEGATE_ID }),
+      });
+      expect(distinct.error).toBeUndefined();
+
+      for (const alias of [
+        LETTERED_OWNER_ID,
+        LETTERED_OWNER_ID.toLowerCase(),
+        "AbCdEf01-2345-4678-9aBc-DeF012345678",
+      ]) {
+        const selfDelegate = await configure(h, letteredOwner, {
+          action: "set_standing",
+          grant: confirmGrant(h, { delegate_id: alias }),
+        });
+        expect(selfDelegate.error?.code, `owner alias ${alias}`).toBe(-32602);
+      }
+    } finally {
+      await h.stop();
+    }
+  }, 30_000);
 });

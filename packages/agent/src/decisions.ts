@@ -2,6 +2,7 @@
 
 import { randomUUID } from "node:crypto";
 import { ErrorCode, PiMeshError } from "@pi-mesh/shared";
+import { canonicalId } from "./canonical-id.js";
 import type { PresencePrincipal, PresencePrincipalKind } from "./presence.js";
 
 /**
@@ -202,11 +203,15 @@ function parseGrant(
   if (Buffer.byteLength(JSON.stringify(raw), "utf8") > MAX_POLICY_BYTES) {
     throw inputError(`grant exceeds the ${MAX_POLICY_BYTES}-byte policy bound`);
   }
-  const delegate = raw.delegate_id;
-  if (!nonEmptyString(delegate)) {
+  const rawDelegate = raw.delegate_id;
+  if (!nonEmptyString(rawDelegate)) {
     throw inputError("grant.delegate_id must be a non-blank string");
   }
-  if (delegate === ownerId) {
+  // Canonical lowercase (ADR 0034) before both checks: a different spelling of
+  // the owner's id is still the owner (never a valid delegate), and a grant
+  // naming the delegate in another case still names that paired principal.
+  const delegate = canonicalId(rawDelegate);
+  if (delegate === canonicalId(ownerId)) {
     throw inputError("grant.delegate_id must differ from the owner");
   }
   const projects = raw.projects;

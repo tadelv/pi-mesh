@@ -80,6 +80,7 @@ import {
   loadControlCredentials,
   type ControlCredential,
 } from "./control-credentials.js";
+import { canonicalId } from "./canonical-id.js";
 import type { JobManager, LiveStreamEvent } from "./jobs.js";
 import {
   PI_MESH_CONFIDENTIAL_REQUIRED,
@@ -332,7 +333,21 @@ export class HttpAgentServer implements AgentServer {
   private listening = false;
   private actualPort: number | undefined;
   private swarmKey: Uint8Array | undefined;
-  private controlCredentials: readonly ControlCredential[] = [];
+  /**
+   * Paired control credentials keyed by canonical (lowercase) id. A null value
+   * marks an id named by more than one entry: a legacy save compared ids
+   * case-sensitively and appended the rotated entry, so picking either match
+   * would re-enable a retired secret. A null binding is neither usable nor
+   * paired.
+   */
+  private controlCredentials: ReadonlyMap<string, ControlCredential | null> =
+    new Map();
+  /**
+   * Set when the file generation could not be checked or parsed. The last known
+   * entries keep classifying their ids as control, but every one of them is
+   * refused until a valid generation is read (fail closed, no stale secret).
+   */
+  private controlCredentialsStale = false;
   /**
    * Set only when the credentials are file-backed: the absolute path to stat
    * and the mtime it was last loaded at. A pairing runs in a SEPARATE process
@@ -426,7 +441,7 @@ export class HttpAgentServer implements AgentServer {
     if (this.options.controlCredentials !== undefined) {
       // Injected credentials are the caller's to manage; there is no file to
       // watch and reloading would only undo an intentional override.
-      this.controlCredentials = this.options.controlCredentials;
+      this.setControlCredentials(this.options.controlCredentials);
       this.controlCredentialsPath = undefined;
       this.controlCredentialsMtimeMs = undefined;
     } else {
@@ -439,9 +454,9 @@ export class HttpAgentServer implements AgentServer {
       this.controlCredentialsMtimeMs = await controlCredentialsMtime(
         this.controlCredentialsPath,
       );
-      this.controlCredentials = await loadControlCredentials({
-        path: this.controlCredentialsPath,
-      });
+      this.setControlCredentials(
+        await loadControlCredentials({ path: this.controlCredentialsPath }),
+      );
     }
     if (this.swarmKey.byteLength === 0) {
       throw new Error("A swarm key is required to start the agent");
@@ -451,9 +466,14 @@ export class HttpAgentServer implements AgentServer {
     // the actual server-injected identity (never a caller label).
     const jobs = this.options.jobs;
     if (jobs?.decisions !== undefined) {
-      jobs.decisions.setIsControlPaired?.((id) =>
-        this.controlCredentials.some((entry) => entry.controlId === id),
-      );
+      jobs.decisions.setIsControlPaired?.((id) => {
+        const binding = this.controlCredentials.get(canonicalId(id));
+        return (
+          !this.controlCredentialsStale &&
+          binding !== undefined &&
+          binding !== null
+        );
+      });
       jobs.decisions.setNodeId?.(this.identity.peerId);
     }
     await new Promise<void>((resolve, reject) => {
@@ -572,24 +592,11 @@ export class HttpAgentServer implements AgentServer {
     }
 
     const rawBody = await readBody(request);
-    // A request claiming an already-paired control id is checked against the
-    // file FIRST. The retry below cannot see a revocation - a removed entry is
-    // still in the cache and still verifies - so without this, deleting a
-    // credential would keep working until the agent restarted. Swarm requests,
-    // the common case, are never looked up here and never touch the file.
-    const claimed = header(request, PI_MESH_HEADERS.peer);
-    if (
-      claimed !== undefined &&
-      this.controlCredentials.some((entry) => entry.controlId === claimed)
-    ) {
-      await this.refreshControlCredentials();
-    }
-    let principal = this.verifyRequest(request, rawBody);
-    if (principal === undefined && (await this.refreshControlCredentials())) {
-      // A pairing that completed while this process was running: the first
-      // attempt failed because the id was unknown, and the file now has it.
-      principal = this.verifyRequest(request, rawBody);
-    }
+    // Check the file generation before verifying, so even a swarm claim sees a
+    // pairing another process completed: refreshing only for ids already in the
+    // cache let the first swarm claim of a freshly paired id in as a peer.
+    await this.refreshControlCredentials();
+    const principal = this.verifyRequest(request, rawBody);
     if (principal === undefined) {
       this.unauthorized(response);
       return;
@@ -655,43 +662,61 @@ export class HttpAgentServer implements AgentServer {
   }
 
   /**
+   * Replace the control credentials keyed by canonical id, marking duplicate
+   * ids null. Also the one place a successful start clears a previous
+   * generation's stale state.
+   */
+  private setControlCredentials(entries: readonly ControlCredential[]): void {
+    const byId = new Map<string, ControlCredential | null>();
+    for (const entry of entries) {
+      const controlId = canonicalId(entry.controlId);
+      byId.set(controlId, byId.has(controlId) ? null : { ...entry, controlId });
+    }
+    this.controlCredentials = byId;
+    this.controlCredentialsStale = false;
+  }
+
+  /**
+   * Re-read the credentials file when its generation moved, so a pairing made
+   * by another process takes effect without a restart. Only the file's
+   * contents move: a known control id keeps its own credential and a swarm
+   * peer keeps the swarm key.
+   */
+  private async refreshControlCredentials(): Promise<void> {
+    const path = this.controlCredentialsPath;
+    if (path === undefined) return;
+    let mtimeMs: number | undefined;
+    try {
+      mtimeMs = await controlCredentialsMtime(path);
+    } catch {
+      // An uncheckable generation cannot vouch for the cached credentials.
+      this.controlCredentialsStale = true;
+      return;
+    }
+    if (
+      !this.controlCredentialsStale &&
+      mtimeMs === this.controlCredentialsMtimeMs
+    ) {
+      return;
+    }
+    try {
+      this.setControlCredentials(await loadControlCredentials({ path }));
+      this.controlCredentialsMtimeMs = mtimeMs;
+    } catch {
+      // An unreadable file is neither a revocation (dropping the list would let
+      // the swarm key authenticate a paired id) nor a reason to keep the cached
+      // entries in force (the file may have rotated them). Keep them for
+      // classification, deny them, and leave the generation so the next
+      // request retries the read.
+      this.controlCredentialsStale = true;
+    }
+  }
+
+  /**
    * Verify a signed request and return the peer it came from, or undefined if
    * the proof does not hold. The caller needs the identity, not just the
    * verdict: the spawn gate (ADR 0008) is keyed on it.
    */
-  /**
-   * Re-read the credentials file when it changed under us, so a pairing that
-   * completed while this process was running takes effect without a restart.
-   * Returns whether the list changed. Never falls back across signer kinds:
-   * the caller retries the same verification, with the same signer selection
-   * (a known control id still uses that control credential, a swarm peer the
-   * swarm key); only the file's contents move.
-   */
-  private async refreshControlCredentials(): Promise<boolean> {
-    const path = this.controlCredentialsPath;
-    if (path === undefined) return false;
-    // The generation is read BEFORE the contents and recorded only on a
-    // successful parse, so a write that lands mid-read is re-read next time
-    // rather than recorded as already loaded.
-    const mtimeMs = await controlCredentialsMtime(path);
-    if (mtimeMs === this.controlCredentialsMtimeMs) return false;
-    let next: readonly ControlCredential[];
-    try {
-      next = await loadControlCredentials({ path });
-    } catch {
-      // A file that exists but cannot be parsed must not leave the previous
-      // contents in force: for a revocation or a rotation that is fail-open.
-      // Drop the list, forget the generation so the next request retries, and
-      // let verification fail.
-      this.controlCredentials = [];
-      this.controlCredentialsMtimeMs = undefined;
-      return true;
-    }
-    this.controlCredentials = next;
-    this.controlCredentialsMtimeMs = mtimeMs;
-    return true;
-  }
-
   private verifyRequest(
     request: IncomingMessage,
     body: Uint8Array,
@@ -715,9 +740,14 @@ export class HttpAgentServer implements AgentServer {
     if (accepted === undefined) return undefined;
     const identity = this.identity;
     if (identity === undefined) return undefined;
-    const control = this.controlCredentials.find(
-      (entry) => entry.controlId === peerId,
-    );
+    // Lowercase lookup, the same rule the execution gate uses and the spelling
+    // entries are keyed by; the transcript below keeps the claimed bytes. A
+    // null binding is a duplicate id and a stale one an unreadable generation:
+    // both refuse rather than guess a credential or fall back to the swarm key.
+    const binding = this.controlCredentials.get(canonicalId(peerId));
+    if (binding === null) return undefined;
+    if (binding !== undefined && this.controlCredentialsStale) return undefined;
+    const control = binding;
     const key =
       control === undefined ? this.swarmKey : controlCredentialBytes(control);
     if (key === undefined) return undefined;
@@ -742,7 +772,10 @@ export class HttpAgentServer implements AgentServer {
       return undefined;
     }
     this.pruneReplay(now);
-    const replayKey = `${peerId}\u0000${nonce}`;
+    // A paired control is known by its canonical id; any other principal keeps
+    // the exact spelling it claimed.
+    const principalId = control === undefined ? peerId : control.controlId;
+    const replayKey = `${principalId}\u0000${nonce}`;
     if (this.replay.has(replayKey)) return undefined;
     // Hard cap: discard the OLDEST INSERTED nonce so an input flood cannot grow
     // memory. That is deliberately not "the entry nearest to expiring": a
@@ -758,7 +791,10 @@ export class HttpAgentServer implements AgentServer {
     // instant plus the window; expiring at receipt-plus-window would leave it
     // replayable after its documented acceptance window had already closed.
     this.replay.set(replayKey, Math.max(accepted, now) + REPLAY_WINDOW_MS);
-    return { id: peerId, kind: control === undefined ? "peer" : "control" };
+    return {
+      id: principalId,
+      kind: control === undefined ? "peer" : "control",
+    };
   }
 
   private pruneReplay(now: number): void {

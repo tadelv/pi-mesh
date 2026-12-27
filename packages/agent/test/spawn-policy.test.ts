@@ -12,6 +12,7 @@ import {
   servedSkills,
   signedHeaders,
   SkillRegistry,
+  type ControlCredential,
   type SpawnPolicy,
 } from "../src/index.js";
 
@@ -21,18 +22,32 @@ const testIdentity = {
 };
 const testKey = Buffer.from("pi-mesh-vector-key-0123456789abc");
 const callerIdentity = {
-  peerId: "33333333-3333-4333-8333-333333333333",
+  // A lettered UUID, so its spellings differ by case (ADR 0034).
+  peerId: "ABCDEF03-2345-4678-9ABC-DEF012345678",
   name: "caller",
 };
+/**
+ * A UUID with hex letters in every position that has a case, so its uppercase
+ * and lowercase spellings differ. A digits-only UUID (like testIdentity above)
+ * spells the same either way and cannot show a case-sensitivity bug at all.
+ */
+const letteredId = "ABCDEF01-2345-4678-9ABC-DEF012345678";
+const letteredLower = letteredId.toLowerCase();
+
+type Signer = { key: Uint8Array; identity: { peerId: string; name: string } };
 
 type HttpResult = {
   status: number;
   body: string;
 };
 
-function post(port: number, body: unknown): Promise<HttpResult> {
+function post(
+  port: number,
+  body: unknown,
+  signer: Signer = { key: testKey, identity: callerIdentity },
+): Promise<HttpResult> {
   const text = JSON.stringify(body);
-  const headers = signedHeaders(testKey, callerIdentity, {
+  const headers = signedHeaders(signer.key, signer.identity, {
     method: "POST",
     path: "/",
     body: text,
@@ -85,6 +100,7 @@ function sendMessage(skill: string, input: Record<string, unknown> = {}) {
 async function executionServer(
   policy: SpawnPolicy,
   includeSpawn = true,
+  controlCredentials?: readonly ControlCredential[],
 ): Promise<{ port: number; calls: unknown[]; stop: () => Promise<void> }> {
   const sessionsRoot = await mkdtemp(join(tmpdir(), "pi-mesh-gate-"));
   // M8-8 run-layout fact: the gate test must prove -32102 (gate closed),
@@ -176,6 +192,7 @@ async function executionServer(
     runsTmp,
     skillRegistry: skills,
     spawnPolicy: policy,
+    ...(controlCredentials === undefined ? {} : { controlCredentials }),
   });
   const listening = await server.start();
   return { port: listening.port, calls, stop: () => server.stop() };
@@ -251,11 +268,15 @@ describe("spawn policy parsing", () => {
     }
   });
 
-  it("matches listed peer ids case-insensitively", () => {
-    const policy = parseSpawnPolicy(callerIdentity.peerId.toUpperCase(), "");
-    expect(policy.enabled).toBe(true);
-    expect(policy.allows(callerIdentity.peerId)).toBe(true);
-    expect(policy.allows(callerIdentity.peerId.toUpperCase())).toBe(true);
+  it("matches listed peer ids case-insensitively, using an id that has letters", () => {
+    expect(letteredId).not.toBe(letteredLower);
+    expect(parseSpawnPolicy(letteredId, "").allows(letteredLower)).toBe(true);
+    expect(parseSpawnPolicy(letteredLower, "").allows(letteredId)).toBe(true);
+    // Positive control: a different lettered UUID is not admitted, so the
+    // assertions above are not satisfied by a policy that allows everything.
+    expect(
+      parseSpawnPolicy(letteredId, "").allows(letteredLower.slice(0, -1) + "9"),
+    ).toBe(false);
   });
 
   it("denies a value containing more than one wildcard", () => {
@@ -363,6 +384,142 @@ describe("the execution gate", () => {
       expect(unlisted.calls).toHaveLength(0);
     } finally {
       await unlisted.stop();
+    }
+  });
+
+  it("binds an execution grant for a paired control id to the control credential, not to a casing of its id", async () => {
+    // The grant is listed with a lettered UUID; the paired credential is
+    // injected in the other casing. Credential lookup compared ids
+    // case-sensitively while this gate compares them case-insensitively, so a
+    // swarm member claiming the other spelling was authenticated as a peer and
+    // inherited a grant that was meant for the paired control alone.
+    const controlKey = Buffer.alloc(32, 11);
+    const server = await executionServer(
+      parseSpawnPolicy(letteredId, ""),
+      true,
+      [
+        {
+          controlId: letteredId,
+          credential: controlKey.toString("base64"),
+          pairedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    );
+    try {
+      // Positive control: the paired credential in the other casing executes,
+      // so the refusals below are about which key was used, not about a
+      // malformed request or a gate that never opens.
+      const paired = await post(
+        server.port,
+        sendMessage("session.steer", { message: "paired" }),
+        {
+          key: controlKey,
+          identity: { peerId: letteredLower, name: "control" },
+        },
+      );
+      expect(JSON.parse(paired.body).error).toBeUndefined();
+      expect(server.calls).toHaveLength(1);
+
+      for (const claimed of [letteredLower, letteredId]) {
+        const swarmClaim = await post(
+          server.port,
+          sendMessage("session.steer", { message: "swarm claim" }),
+          { key: testKey, identity: { peerId: claimed, name: "swarm-claim" } },
+        );
+        expect(
+          JSON.parse(swarmClaim.body).error?.code,
+          `swarm key must not authenticate ${claimed}`,
+        ).toBe(-32100);
+      }
+      expect(server.calls, "no swarm claim reached the handler").toHaveLength(
+        1,
+      );
+
+      // Positive control: the gate itself still refuses an unlisted peer with
+      // -32102, so the refusals above are at authentication and the gate is
+      // not simply closed to everything.
+      const unlisted = await post(
+        server.port,
+        sendMessage("session.steer", { message: "unlisted" }),
+      );
+      expect(JSON.parse(unlisted.body).error?.code).toBe(-32102);
+      expect(server.calls).toHaveLength(1);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("refuses an injected control id held twice in different spellings", async () => {
+    // A legacy file can hold one principal twice; injected credentials come
+    // from a caller that can do the same. Picking the first match would accept
+    // the entry the second one retired.
+    const retiredKey = Buffer.alloc(32, 12);
+    const rotatedKey = Buffer.alloc(32, 13);
+    const otherKey = Buffer.alloc(32, 14);
+    const otherId = "11111111-1111-4111-8111-111111111111";
+    const pairedAt = "2026-01-01T00:00:00.000Z";
+    const server = await executionServer(parseSpawnPolicy("*", ""), true, [
+      {
+        controlId: letteredId,
+        credential: retiredKey.toString("base64"),
+        pairedAt,
+      },
+      {
+        controlId: letteredLower,
+        credential: rotatedKey.toString("base64"),
+        pairedAt,
+      },
+      {
+        controlId: otherId,
+        credential: otherKey.toString("base64"),
+        pairedAt,
+      },
+    ]);
+    try {
+      // Positive control: a control paired once still executes, so the
+      // refusals below are about the ambiguity and nothing else.
+      const paired = await post(
+        server.port,
+        sendMessage("session.steer", { message: "paired" }),
+        { key: otherKey, identity: { peerId: otherId, name: "other" } },
+      );
+      expect(JSON.parse(paired.body).error).toBeUndefined();
+      expect(server.calls).toHaveLength(1);
+
+      // Each key is refused under its own entry's spelling AND the other one:
+      // neither entry is usable while the id is ambiguous.
+      for (const [key, own, other] of [
+        [retiredKey, letteredId, letteredLower],
+        [rotatedKey, letteredLower, letteredId],
+      ] as const) {
+        for (const claimed of [own, other]) {
+          const ambiguous = await post(
+            server.port,
+            sendMessage("session.steer", { message: "ambiguous" }),
+            { key, identity: { peerId: claimed, name: "ambiguous" } },
+          );
+          expect(
+            JSON.parse(ambiguous.body).error?.code,
+            `ambiguous id must refuse ${claimed}`,
+          ).toBe(-32100);
+        }
+      }
+      // The swarm key cannot claim the ambiguous id either: an unreviewed
+      // duplicate must not downgrade to swarm authentication.
+      for (const claimed of [letteredId, letteredLower]) {
+        const swarmClaim = await post(
+          server.port,
+          sendMessage("session.steer", { message: "ambiguous swarm" }),
+          { key: testKey, identity: { peerId: claimed, name: "swarm" } },
+        );
+        expect(
+          JSON.parse(swarmClaim.body).error?.code,
+          `swarm key must not claim the ambiguous id ${claimed}`,
+        ).toBe(-32100);
+      }
+      expect(server.calls).toHaveLength(1);
+    } finally {
+      await server.stop();
     }
   });
 

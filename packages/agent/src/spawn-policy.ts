@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { ErrorCode, PiMeshError } from "@pi-mesh/shared";
+import { canonicalId } from "./canonical-id.js";
 import { isUuid } from "./identity.js";
 import { isClassifiedExecutionSkill } from "./skills.js";
 
@@ -103,11 +104,12 @@ export function parseSpawnPolicy(
       source,
     );
   }
-  // Case-insensitive, matching how the ID is validated: an operator writing a
-  // listed ID in uppercase should not get a silent refusal.
-  const allowed = new Set(entries.map((entry) => entry.toLowerCase()));
+  // Case-insensitive through the one canonical identity helper (ADR 0034),
+  // matching credential lookup: an operator writing a listed ID in uppercase
+  // should not get a silent refusal.
+  const allowed = new Set(entries.map(canonicalId));
   return {
-    allows: (peerId) => allowed.has(peerId.toLowerCase()),
+    allows: (peerId) => allowed.has(canonicalId(peerId)),
     enabled: true,
     source,
   };

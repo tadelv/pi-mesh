@@ -11,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { canonicalId } from "./canonical-id.js";
 
 export interface ControlCredential {
   controlId: string;
@@ -60,14 +61,18 @@ export async function saveControlCredential(
   entry: ControlCredential,
   options: { path?: string } = {},
 ): Promise<void> {
-  parseEntry(entry);
+  // Validated and canonicalised first: a rotation that spells the id in the
+  // other case must replace the one entry for that principal.
+  const canonical = parseEntry(entry);
   const path = defaultControlCredentialsPath(options.path);
   const directory = dirname(path);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
   const credentials = await loadControlCredentials({ path });
-  const next = credentials.filter((item) => item.controlId !== entry.controlId);
-  next.push(entry);
+  const next = credentials.filter(
+    (item) => item.controlId !== canonical.controlId,
+  );
+  next.push(canonical);
   const temporary = join(
     directory,
     `.control-credentials.${process.pid}.${randomUUID()}.tmp`,
@@ -117,7 +122,10 @@ function parseEntry(value: unknown): ControlCredential {
   )
     throw new Error("credential must be canonical base64");
   return {
-    controlId: entry.controlId,
+    // Canonical lowercase (ADR 0034), the spelling the spawn policy authorises:
+    // a UUID is case-insensitive, so storage, lookup and authorisation must
+    // agree on one spelling of the principal.
+    controlId: canonicalId(entry.controlId),
     credential: entry.credential,
     pairedAt: entry.pairedAt,
   };

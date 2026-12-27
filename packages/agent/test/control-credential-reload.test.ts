@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ErrorCode } from "@pi-mesh/shared";
 import {
   createAgentServer,
+  loadControlCredentials,
   saveControlCredential,
   sendSkill,
   type PeerRecord,
@@ -17,6 +18,14 @@ const agentIdentity = {
   peerId: "22222222-2222-4222-8222-222222222222",
   name: "agent",
 };
+/**
+ * A UUID whose hex letters give its upper- and lowercase spellings different
+ * bytes. A digits-only UUID is the same string in either case, so it cannot
+ * exercise a case-sensitive credential lookup at all.
+ */
+const mixedCaseControlId = "ABCDEF01-2345-4678-9ABC-DEF012345678";
+/** One spelling of a lettered id, so a single clause is under test at a time. */
+const lowerCaseControlId = mixedCaseControlId.toLowerCase();
 const swarmKey = Buffer.from("pi-mesh-vector-key-0123456789abc");
 const unauthorized = { code: ErrorCode.Unauthorized };
 
@@ -32,9 +41,13 @@ async function bumpMtime(path: string): Promise<void> {
 }
 
 /** A running agent whose control-credentials file the test writes underneath it. */
-async function running(label: string) {
+async function running(label: string, controlPeerId: string = randomUUID()) {
   const directory = await mkdtemp(join(tmpdir(), `pi-mesh-${label}-`));
-  const credentialsPath = join(directory, "control-credentials.json");
+  // Its own directory, so a test can make the credentials file unreadable
+  // without also breaking the sessions root the server reads.
+  const pairingDirectory = join(directory, "pairing");
+  await mkdir(pairingDirectory, { mode: 0o700 });
+  const credentialsPath = join(pairingDirectory, "control-credentials.json");
   const server = createAgentServer({
     port: 0,
     swarmKey,
@@ -52,23 +65,24 @@ async function running(label: string) {
     txt: { id: agentIdentity.peerId },
     lastSeen: Date.now(),
   };
-  const controlIdentity = { peerId: randomUUID(), name: "control" };
-  const request = (secret: Uint8Array) =>
+  const controlIdentity = { peerId: controlPeerId, name: "control" };
+  const request = (secret: Uint8Array, peerId = controlIdentity.peerId) =>
     sendSkill(
       peer,
       "session.list",
       {},
-      { swarmKey: secret, identity: controlIdentity },
+      { swarmKey: secret, identity: { peerId, name: "control" } },
     );
   return {
     peer,
     controlIdentity,
+    credentialsPath,
     request,
     /** What `pi-mesh-agent pair <token>` does, in its own process. */
-    async pair(secret: Uint8Array) {
+    async pair(secret: Uint8Array, controlId = controlIdentity.peerId) {
       await saveControlCredential(
         {
-          controlId: controlIdentity.peerId,
+          controlId,
           credential: Buffer.from(secret).toString("base64"),
           pairedAt: new Date().toISOString(),
         },
@@ -170,6 +184,257 @@ describe("pairing a running agent", () => {
           },
         ),
       ).rejects.toMatchObject(unauthorized);
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it("binds a paired control id in every casing and refuses a swarm claim of it", async () => {
+    // Paired in uppercase, claimed in lowercase: a case-sensitive lookup missed
+    // the entry, fell back to the swarm key, and authenticated a swarm-signed
+    // claim of the same principal as a peer.
+    const agent = await running("case", mixedCaseControlId);
+    const secret = randomBytes(32);
+    const lower = mixedCaseControlId.toLowerCase();
+    try {
+      // Positive control: before the pairing the swarm key may claim this id.
+      await expect(agent.request(swarmKey, lower)).resolves.toEqual({
+        sessions: [],
+      });
+
+      await agent.pair(secret, mixedCaseControlId);
+
+      await expect(agent.request(secret, mixedCaseControlId)).resolves.toEqual({
+        sessions: [],
+      });
+      await expect(agent.request(secret, lower)).resolves.toEqual({
+        sessions: [],
+      });
+      await expect(agent.request(swarmKey, lower)).rejects.toMatchObject(
+        unauthorized,
+      );
+      // Positive control: an unrelated swarm peer still authenticates.
+      await expect(
+        agent.request(swarmKey, agentIdentity.peerId),
+      ).resolves.toEqual({ sessions: [] });
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it("replaces the credential when the same control id is re-paired in another casing", async () => {
+    const agent = await running("rotate-case", mixedCaseControlId);
+    const original = randomBytes(32);
+    const rotated = randomBytes(32);
+    const lower = mixedCaseControlId.toLowerCase();
+    try {
+      await agent.pair(original, mixedCaseControlId);
+      await expect(agent.request(original, lower)).resolves.toEqual({
+        sessions: [],
+      });
+
+      // Re-pair the same principal with the other spelling of its own id.
+      await agent.pair(rotated, lower);
+      await expect(agent.request(rotated, lower)).resolves.toEqual({
+        sessions: [],
+      });
+      await expect(agent.request(original, lower)).rejects.toMatchObject(
+        unauthorized,
+      );
+      const records = await loadControlCredentials({
+        path: agent.credentialsPath,
+      });
+      expect(records.map((item) => item.controlId)).toEqual([lower]);
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it("refuses a control id a legacy save left twice in different spellings", async () => {
+    // The old upsert compared ids case-sensitively and appended the rotated
+    // entry, so such a file holds one principal twice with the retired secret
+    // first. Taking the first match would re-enable that secret.
+    const agent = await running("duplicate", mixedCaseControlId);
+    const retired = randomBytes(32);
+    const rotated = randomBytes(32);
+    const lower = mixedCaseControlId.toLowerCase();
+    const pairedAt = new Date().toISOString();
+    try {
+      await writeFile(
+        agent.credentialsPath,
+        `${JSON.stringify({
+          credentials: [
+            {
+              controlId: mixedCaseControlId,
+              credential: Buffer.from(retired).toString("base64"),
+              pairedAt,
+            },
+            {
+              controlId: lower,
+              credential: Buffer.from(rotated).toString("base64"),
+              pairedAt,
+            },
+          ],
+        })}\n`,
+        { mode: 0o600 },
+      );
+      await bumpMtime(agent.credentialsPath);
+
+      await expect(agent.request(retired, lower)).rejects.toMatchObject(
+        unauthorized,
+      );
+      await expect(agent.request(rotated, lower)).rejects.toMatchObject(
+        unauthorized,
+      );
+      await expect(agent.request(swarmKey, lower)).rejects.toMatchObject(
+        unauthorized,
+      );
+      // Positive control: unrelated swarm peers are unaffected.
+      await expect(
+        agent.request(swarmKey, agentIdentity.peerId),
+      ).resolves.toEqual({ sessions: [] });
+
+      // One entry for the principal again ends the refusal.
+      await agent.pair(rotated, lower);
+      await expect(agent.request(rotated, lower)).resolves.toEqual({
+        sessions: [],
+      });
+      await expect(agent.request(retired, lower)).rejects.toMatchObject(
+        unauthorized,
+      );
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "fails closed for a paired id when the credentials file cannot be stat-ed, without spurning unrelated peers",
+    async () => {
+      const agent = await running("stat-error", lowerCaseControlId);
+      const secret = randomBytes(32);
+      const directory = dirname(agent.credentialsPath);
+      try {
+        await agent.pair(secret, lowerCaseControlId);
+        // Positive control: the credential works before the directory denies
+        // traversal, so the refusals below are about the failed generation check.
+        await expect(
+          agent.request(secret, lowerCaseControlId),
+        ).resolves.toEqual({
+          sessions: [],
+        });
+
+        await chmod(directory, 0o000);
+        try {
+          await expect(
+            agent.request(secret, lowerCaseControlId),
+          ).rejects.toMatchObject(unauthorized);
+          await expect(
+            agent.request(swarmKey, agentIdentity.peerId),
+          ).resolves.toEqual({ sessions: [] });
+        } finally {
+          await chmod(directory, 0o700);
+        }
+
+        // Recovery once the generation is readable again.
+        await expect(
+          agent.request(secret, lowerCaseControlId),
+        ).resolves.toEqual({
+          sessions: [],
+        });
+      } finally {
+        await agent.stop();
+      }
+    },
+  );
+
+  it("fails closed while the credentials file is malformed, spares unrelated peers, and recovers without a stale key", async () => {
+    // One casing throughout: this test is about a broken reload, not about
+    // credential lookup case. The paired id is lowercase so that a failure
+    // here names the malformed-file clause and nothing else.
+    const agent = await running("malformed", lowerCaseControlId);
+    const secret = randomBytes(32);
+    const rotated = randomBytes(32);
+    try {
+      await agent.pair(secret, lowerCaseControlId);
+      // Positive control: the paired credential is live before the file
+      // breaks, so the refusals below cannot pass because nothing was paired.
+      await expect(agent.request(secret, lowerCaseControlId)).resolves.toEqual({
+        sessions: [],
+      });
+
+      // A malformed replacement. The file changed but cannot be read: dropping
+      // the known bindings lets the swarm key authenticate the paired id, and
+      // keeping the old credential verifies a key the file may have retired.
+      await writeFile(agent.credentialsPath, "{", { mode: 0o600 });
+      await bumpMtime(agent.credentialsPath);
+
+      await expect(
+        agent.request(secret, lowerCaseControlId),
+      ).rejects.toMatchObject(unauthorized);
+      await expect(
+        agent.request(swarmKey, lowerCaseControlId),
+      ).rejects.toMatchObject(unauthorized);
+      // Positive control: a malformed control-credentials file is the control
+      // plane's problem and must not take swarm authentication down for others.
+      await expect(
+        agent.request(swarmKey, agentIdentity.peerId),
+      ).resolves.toEqual({ sessions: [] });
+
+      // Recovery with a rotated credential: the new key works and the one from
+      // before the break is retired.
+      await writeFile(
+        agent.credentialsPath,
+        `${JSON.stringify({
+          credentials: [
+            {
+              controlId: lowerCaseControlId,
+              credential: Buffer.from(rotated).toString("base64"),
+              pairedAt: new Date().toISOString(),
+            },
+          ],
+        })}\n`,
+        { mode: 0o600 },
+      );
+      await bumpMtime(agent.credentialsPath);
+      await expect(agent.request(rotated, lowerCaseControlId)).resolves.toEqual(
+        {
+          sessions: [],
+        },
+      );
+      await expect(
+        agent.request(secret, lowerCaseControlId),
+      ).rejects.toMatchObject(unauthorized);
+      await expect(
+        agent.request(swarmKey, lowerCaseControlId),
+      ).rejects.toMatchObject(unauthorized);
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it("checks the credentials file before accepting a swarm claim of a newly paired id", async () => {
+    const agent = await running("first-claim", lowerCaseControlId);
+    const secret = randomBytes(32);
+    try {
+      // Positive control: before the pairing there is no credential for this
+      // id, so the swarm key may claim it. Without this the refusal below could
+      // be a transport fault rather than the pairing taking effect.
+      await expect(
+        agent.request(swarmKey, lowerCaseControlId),
+      ).resolves.toEqual({ sessions: [] });
+
+      await agent.pair(secret, lowerCaseControlId);
+
+      // The FIRST request after the pairing is the swarm claim: no control
+      // request warmed a cached binding first. Refreshing only when the claimed
+      // id was already cached let this claim authenticate as a peer.
+      await expect(
+        agent.request(swarmKey, lowerCaseControlId),
+      ).rejects.toMatchObject(unauthorized);
+      // Positive control: the pairing did take effect.
+      await expect(agent.request(secret, lowerCaseControlId)).resolves.toEqual({
+        sessions: [],
+      });
     } finally {
       await agent.stop();
     }

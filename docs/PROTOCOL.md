@@ -481,13 +481,15 @@ unclassified prompt stays pending for the owner. `projects` entries are matched
 against the job's canonical real `cwd`; `nodes` entries are matched against the
 actual server-injected node id. A **handle** grant must name `job_id` and
 `handle` and covers only that exact pending request; an explicit owner handle
-grant is allowed without `action_id` or classification. `delegate_id` must be a
-different identity and is matched only against an authenticated paired control
-principal's exact id - never a shared swarm label, and there is no onward
-delegation. Authority, scope, expiry and revocation are rechecked immediately
-before reserving/writing an answer, and again when listing: if the owner or
-delegate credential is no longer paired, delegation and observation stop
-immediately. Observer listing and receipt listing honor the grant's owner,
+grant is allowed without `action_id` or classification. `delegate_id` names a
+different principal, compared after the canonical lowercase normalization of
+[ADR 0034](adr/0034-canonical-control-identity.md), and is matched only against
+an authenticated canonical (case-insensitive) paired control principal id -
+never a shared swarm label, and there is no onward delegation. Authority,
+scope, expiry and revocation are rechecked immediately before
+reserving/writing an answer, and again when listing: if the owner or delegate
+credential is no longer paired, delegation and observation stop immediately.
+Observer listing and receipt listing honor the grant's owner,
 delegate, node, canonical project, job, handle and expiry scope on every item
 and receipt. Policy configuration is bounded: at most 32 standing grants per
 owner, 64 overrides, an 8 KiB grant payload and a 128-byte `action_id`;

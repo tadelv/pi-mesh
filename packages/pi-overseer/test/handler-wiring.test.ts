@@ -180,6 +180,7 @@ describe("combined cooperation profile", () => {
         {
           localPort: presence.localPort,
           loadCredentials: presence.loadCredentials,
+          verifyPeer: vi.fn(async () => ({ ok: true })),
           sendSkill,
         },
       );

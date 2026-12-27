@@ -25,6 +25,7 @@
  */
 
 import {
+  handshake as agentHandshake,
   loadOrCreateIdentity,
   loadSwarmKey,
   sendSkill as agentSendSkill,
@@ -135,9 +136,9 @@ export interface MeshCredentials {
 }
 
 /**
- * The seam the tests stub so no test touches the network. The default
- * implementation is the shipped client path: the agent's own loaders and
- * `sendSkill`, signed, over loopback for fleet reads.
+ * The seam the tests stub. The default implementation is the shipped client
+ * path: the agent's own loaders, `handshake` for destination verification,
+ * and `sendSkill`, signed, over loopback for fleet reads.
  */
 export interface MeshDeps {
   loadCredentials(): Promise<MeshCredentials>;
@@ -149,6 +150,13 @@ export interface MeshDeps {
   outboundEnabled?(): boolean;
   /** Optional cross-host profile: only these regular agent IDs may be targeted. */
   remotePeers?: ReadonlySet<string>;
+  /**
+   * Verify a remote destination's identity before a skill send. The default
+   * is the agent's existing handshake, which proves swarm membership for the
+   * advertised peer id. Local discovery (mesh.peers to this machine's own
+   * loopback agent) does not pass through this check.
+   */
+  verifyPeer(peer: PeerRecord, options: MeshCredentials): Promise<unknown>;
   sendSkill(
     peer: PeerRecord,
     skill: string,
@@ -168,6 +176,9 @@ export function defaultMeshDeps(): MeshDeps {
     },
     localPort(): number {
       return resolveLocalPort();
+    },
+    verifyPeer(peer, options): Promise<unknown> {
+      return agentHandshake(peer, options);
     },
     sendSkill(peer, skill, input, options): Promise<unknown> {
       return agentSendSkill(peer, skill, input, options);
@@ -526,17 +537,21 @@ interface ResolvedPeer {
   peer: PeerRecord;
   name: string;
   loopback: boolean;
+  discovered: boolean;
 }
 
 /**
  * Resolve a chosen peer id to an address. The fleet is read from the local
  * agent over loopback; a peer id equal to our own identity short-circuits
- * to loopback without a lookup.
+ * to loopback without a lookup. A discovered destination is verified with
+ * the agent's handshake before it is returned, with a consent check before
+ * and after that await. Internally constructed self targets are unchanged.
  */
 async function resolvePeer(
   deps: MeshDeps,
   creds: MeshCredentials,
   peerId: string,
+  action: MeshAction,
 ): Promise<{ resolved: ResolvedPeer } | { result: MeshToolResult }> {
   if (
     deps.remotePeers &&
@@ -552,7 +567,12 @@ async function resolvePeer(
   const local = localPeerRecord(creds, deps.localPort());
   if (peerId === creds.identity.peerId) {
     return {
-      resolved: { peer: local, name: creds.identity.name, loopback: true },
+      resolved: {
+        peer: local,
+        name: creds.identity.name,
+        loopback: true,
+        discovered: false,
+      },
     };
   }
   let listing: unknown;
@@ -600,11 +620,27 @@ async function resolvePeer(
       ),
     };
   }
+  const peer = toPeerRecord(found);
+  if (!outboundEnabled(deps)) return { result: optedOutResult(action) };
+  try {
+    await deps.verifyPeer(peer, creds);
+  } catch (error) {
+    return {
+      result: fail(
+        action,
+        `cannot send ${action} to ${found.name} (${shortId(found.id)}): peer verification failed: ${messageOf(error)}; nothing was sent.`,
+        { peer: found.id },
+      ),
+    };
+  }
+  // An opt-out while the handshake is in flight stops the action here.
+  if (!outboundEnabled(deps)) return { result: optedOutResult(action) };
   return {
     resolved: {
-      peer: toPeerRecord(found),
+      peer,
       name: found.name,
       loopback: isLoopbackHost(found.host),
+      discovered: true,
     },
   };
 }
@@ -616,7 +652,7 @@ async function resolveTarget(
   peerId: string,
   action: MeshAction,
 ): Promise<{ resolved: ResolvedPeer } | { result: MeshToolResult }> {
-  const outcome = await resolvePeer(deps, creds, peerId);
+  const outcome = await resolvePeer(deps, creds, peerId, action);
   if ("result" in outcome) {
     if (outcome.result.details.action === "peers") {
       outcome.result.details.action = action;
@@ -643,6 +679,7 @@ async function reportUnknownStart(
   creds: MeshCredentials,
   peer: PeerRecord,
   name: string,
+  discovered: boolean,
   action: "spawn" | "handoff",
   project: string,
   what: string,
@@ -664,8 +701,20 @@ async function reportUnknownStart(
     );
   } else {
     let listing: unknown;
+    let skipped = false;
     try {
-      listing = await deps.sendSkill(peer, "process.list", {}, creds);
+      if (discovered) {
+        await deps.verifyPeer(peer, creds);
+        if (!outboundEnabled(deps)) {
+          skipped = true;
+          lines.push(
+            `Outbound mesh tools are disabled for this Pi session, so the single process.list reconciliation read on ${label} was not sent; the outcome remains unknown.`,
+          );
+        }
+      }
+      if (!skipped) {
+        listing = await deps.sendSkill(peer, "process.list", {}, creds);
+      }
     } catch (error) {
       const code = codeOf(error);
       if (code !== undefined) {
@@ -681,7 +730,11 @@ async function reportUnknownStart(
         );
       }
     }
-    if (reconciliation !== "refused" && reconciliation !== "failed") {
+    if (
+      !skipped &&
+      reconciliation !== "refused" &&
+      reconciliation !== "failed"
+    ) {
       const jobs = parseJobs(listing);
       if (jobs === undefined) {
         reconciliation = "failed";
@@ -862,7 +915,7 @@ async function handoffAction(
   const outcome = await resolveTarget(deps, creds, peerId, "handoff");
   if ("result" in outcome) return outcome.result;
   if (!outboundEnabled(deps)) return optedOutResult("handoff");
-  const { peer, name, loopback } = outcome.resolved;
+  const { peer, name, loopback, discovered } = outcome.resolved;
   let result: unknown;
   try {
     result = await deps.sendSkill(
@@ -896,6 +949,7 @@ async function handoffAction(
       creds,
       peer,
       name,
+      discovered,
       "handoff",
       project,
       `the mesh.handoff request to ${name} (${shortId(peer.id)}) was sent but no usable reply arrived (${messageOf(error)})`,
@@ -909,6 +963,7 @@ async function handoffAction(
       creds,
       peer,
       name,
+      discovered,
       "handoff",
       project,
       `the mesh.handoff reply from ${name} (${shortId(peer.id)}) was invalid or missing accepted handles`,
@@ -1036,7 +1091,7 @@ async function spawnAction(
   const outcome = await resolveTarget(deps, creds, peerId, action);
   if ("result" in outcome) return outcome.result;
   if (!outboundEnabled(deps)) return optedOutResult(action);
-  const { peer, name, loopback } = outcome.resolved;
+  const { peer, name, loopback, discovered } = outcome.resolved;
   const modelFields =
     model === undefined
       ? {}
@@ -1070,6 +1125,7 @@ async function spawnAction(
       creds,
       peer,
       name,
+      discovered,
       action,
       project,
       `the process.spawn request to ${name} (${shortId(peer.id)}) was sent but no usable reply arrived (${messageOf(error)})`,
@@ -1083,6 +1139,7 @@ async function spawnAction(
       creds,
       peer,
       name,
+      discovered,
       action,
       project,
       `the process.spawn reply from ${name} (${shortId(peer.id)}) was invalid or missing accepted handles`,
@@ -1392,7 +1449,7 @@ async function followAction(
       "follow",
       "follow requires session (a session id from a handoff); nothing was sent.",
     );
-  const outcome = await resolvePeer(deps, creds, peerId);
+  const outcome = await resolvePeer(deps, creds, peerId, "follow");
   if ("result" in outcome) {
     if (outcome.result.details.action === "peers")
       outcome.result.details.action = "follow";
@@ -1508,7 +1565,7 @@ async function steerAction(
       `steer message exceeds ${STEER_MAX_BYTES} UTF-8 bytes; nothing was sent.`,
     );
   }
-  const outcome = await resolvePeer(deps, creds, peerId);
+  const outcome = await resolvePeer(deps, creds, peerId, "steer");
   if ("result" in outcome) {
     if (outcome.result.details.action === "peers")
       outcome.result.details.action = "steer";
@@ -1574,7 +1631,7 @@ async function stopAction(
       "stop",
       "stop requires job (a job id from a handoff); nothing was sent.",
     );
-  const outcome = await resolvePeer(deps, creds, peerId);
+  const outcome = await resolvePeer(deps, creds, peerId, "stop");
   if ("result" in outcome) {
     if (outcome.result.details.action === "peers")
       outcome.result.details.action = "stop";

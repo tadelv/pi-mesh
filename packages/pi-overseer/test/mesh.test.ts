@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /**
- * Mesh tool tests (M8-2). The client is injected as a stub object, so no
- * test touches the network: every clause below names the mesh behaviour it
- * protects, and each has a positive control elsewhere in this file proving
- * the stub can succeed (a refusal-only stub would pass trivially).
+ * Mesh tool tests (M8-2). Most tests inject the client as a stub object and
+ * never touch the network; the remote-verification tests drive the shipped
+ * dependency against a minimal loopback peer. Every clause below names the
+ * mesh behaviour it protects, and each has a positive control elsewhere in
+ * this file proving the stub can succeed (a refusal-only stub would pass
+ * trivially).
  */
 
+import { createHmac, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createServer, type Server } from "node:http";
 import { dirname, join } from "node:path";
 import { sessionRead } from "@pi-mesh/agent";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  defaultMeshDeps,
   executeMeshAction,
   type MeshActionParams,
   type MeshCredentials,
@@ -102,14 +107,17 @@ function makeDeps(
     credentials?: MeshCredentials | "unavailable";
     peers?: (typeof REMOTE_B)[];
     onSkill?: (call: SentCall) => unknown;
+    onVerify?: (peerId: string) => void;
     outboundEnabled?: () => boolean;
   } = {},
 ): {
   deps: MeshDeps;
   sent: SentCall[];
+  verified: string[];
   loadCredentials: ReturnType<typeof vi.fn>;
 } {
   const sent: SentCall[] = [];
+  const verified: string[] = [];
   const peers = options.peers ?? [REMOTE_B, REMOTE_C];
   const loadCredentials = vi.fn(async () => {
     if (options.credentials === "unavailable")
@@ -122,6 +130,11 @@ function makeDeps(
     ...(options.outboundEnabled === undefined
       ? {}
       : { outboundEnabled: options.outboundEnabled }),
+    verifyPeer: vi.fn(async (peer) => {
+      verified.push(peer.id);
+      options.onVerify?.(peer.id);
+      return undefined;
+    }),
     sendSkill: vi.fn(async (peer, skill, input) => {
       sent.push({
         peerId: peer.id,
@@ -142,7 +155,7 @@ function makeDeps(
       });
     }),
   };
-  return { deps, sent, loadCredentials };
+  return { deps, sent, verified, loadCredentials };
 }
 
 describe("mesh handoff validation", () => {
@@ -1075,6 +1088,33 @@ describe("mesh managed-job controls", () => {
 });
 
 describe("mesh unknown start outcome", () => {
+  it("the destination is verified before the spawn and again before the reconciliation read", async () => {
+    const { deps, verified } = makeDeps({
+      onSkill: (call) => {
+        if (call.skill === "process.spawn") throw new Error("socket closed");
+        if (call.skill === "process.list") return { jobs: [] };
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      ok: false,
+      outcomeUnknown: true,
+      reconciliation: "empty",
+    });
+    // Local discovery is not a remote send; the spawn and the one
+    // reconciliation read are both remote sends and both verify first.
+    expect(verified).toEqual([REMOTE_B.id, REMOTE_B.id]);
+  });
+
   it("a dropped spawn reply after one accepted job reports unknown and lists only unattributed candidates", async () => {
     const accepted = jobSummary({ job_id: "job-accepted" });
     const { deps, sent } = makeDeps({
@@ -1533,6 +1573,278 @@ describe("mesh unknown start outcome", () => {
       ["process.list", sameNameTwin.id, sameNameTwin.host, sameNameTwin.port],
     ]);
     expect(sent.some((call) => call.peerId === REMOTE_B.id)).toBe(false);
+  });
+});
+
+interface FakePeer {
+  port: number;
+  requests: string[];
+  close(): Promise<void>;
+}
+
+interface FakePeerOptions {
+  identity: { peerId: string; name: string };
+  key: Uint8Array;
+  /** When set, the handshake challenge HMAC uses this key instead of `key`. */
+  challengeKey?: Uint8Array;
+  /** Result returned for a JSON-RPC skill request; defaults to a model catalog. */
+  rpcResult?: unknown;
+}
+
+function listenFakeServer(server: Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        reject(new Error("fake peer did not expose a port"));
+      } else {
+        resolve(address.port);
+      }
+    });
+  });
+}
+
+function closeFakeServer(server: Server): Promise<void> {
+  return new Promise((resolve, reject) =>
+    server.close((error) => (error === undefined ? resolve() : reject(error))),
+  );
+}
+
+/** Minimal peer speaking the handshake wire and one fixed JSON-RPC result. */
+async function startFakePeer(options: FakePeerOptions): Promise<FakePeer> {
+  const requests: string[] = [];
+  const rpcResult = options.rpcResult ?? {
+    models: [{ provider: "provider-a", id: "model-a", name: "Model A" }],
+  };
+  const server = createServer(async (request, response) => {
+    let body = "";
+    request.setEncoding("utf8");
+    for await (const chunk of request) body += chunk;
+    const path = request.url ?? "";
+    requests.push(path);
+    response.setHeader("content-type", "application/json");
+    if (path === "/handshake") {
+      const hello = JSON.parse(body) as { peer_id: string; nonce: string };
+      const serverNonce = randomBytes(16).toString("base64");
+      const transcript = [
+        hello.nonce,
+        serverNonce,
+        hello.peer_id,
+        options.identity.peerId,
+      ].join("\u0000");
+      const hmac = createHmac("sha256", options.challengeKey ?? options.key)
+        .update(transcript)
+        .digest("base64");
+      response.end(
+        JSON.stringify({
+          peer_id: options.identity.peerId,
+          nonce: serverNonce,
+          hmac,
+        }),
+      );
+      return;
+    }
+    if (path === "/handshake/verify") {
+      response.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (path === "/") {
+      const requestBody = JSON.parse(body) as { id?: unknown };
+      response.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: requestBody.id ?? null,
+          result: {
+            message: {
+              messageId: "m-1",
+              role: "ROLE_AGENT",
+              parts: [{ data: { result: rpcResult } }],
+            },
+          },
+        }),
+      );
+      return;
+    }
+    response.statusCode = 404;
+    response.end(JSON.stringify({ error: "not_found" }));
+  });
+  const port = await listenFakeServer(server);
+  return { port, requests, close: () => closeFakeServer(server) };
+}
+
+/** Shipped deps with only local discovery stubbed; remote calls use the real client. */
+function shippedDeps(remote: {
+  id: string;
+  name: string;
+  port: number;
+}): MeshDeps {
+  const shipped = defaultMeshDeps();
+  return {
+    ...shipped,
+    loadCredentials: async () => CREDS,
+    localPort: () => 1,
+    sendSkill(peer, skill, input, options) {
+      if (peer.id === CREDS.identity.peerId && skill === "mesh.peers") {
+        return Promise.resolve({
+          peers: [
+            {
+              id: remote.id,
+              name: remote.name,
+              host: "127.0.0.1",
+              port: remote.port,
+            },
+          ],
+        });
+      }
+      return shipped.sendSkill(peer, skill, input, options);
+    },
+  };
+}
+
+describe("mesh remote peer verification (real client boundary)", () => {
+  it("refuses to send a remote skill when the destination fails handshake verification, even at a discovered loopback address", async () => {
+    const remote = await startFakePeer({
+      identity: { peerId: "peer-evil-id", name: "evil" },
+      key: CREDS.swarmKey,
+      // A responding endpoint without the expected swarm key must fail the
+      // challenge; the pre-fix tool still posted the skill to it.
+      challengeKey: new Uint8Array(32).fill(9),
+    });
+    try {
+      const result = await executeMeshAction(
+        {
+          action: "handoff",
+          peer: "peer-evil-id",
+          task: "do x",
+          project: "/tmp/proj",
+        },
+        shippedDeps({ id: "peer-evil-id", name: "evil", port: remote.port }),
+      );
+      // The named clause: no skill request may be sent to an unverified
+      // destination, and a discovered loopback host is not a bypass. A
+      // verification failure also must not look like a lost spawn reply, so
+      // no reconciliation read follows either.
+      expect(remote.requests.filter((path) => path === "/")).toEqual([]);
+      expect(remote.requests).toEqual(["/handshake"]);
+      expect(result.details.ok).toBe(false);
+      expect(result.details.outcomeUnknown).toBeUndefined();
+      expect(result.isError).toBe(true);
+      expect(result.content[0]!.text).toMatch(/peer verification failed/);
+      expect(result.content[0]!.text).toMatch(/nothing was sent/);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("verifies the destination with the handshake and then sends the remote skill (successful control)", async () => {
+    const remote = await startFakePeer({
+      identity: { peerId: "peer-b-id", name: "b" },
+      key: CREDS.swarmKey,
+    });
+    try {
+      const result = await executeMeshAction(
+        { action: "models", peer: "peer-b-id" },
+        shippedDeps({ id: "peer-b-id", name: "b", port: remote.port }),
+      );
+      expect(result.details).toMatchObject({
+        action: "models",
+        ok: true,
+        peer: "peer-b-id",
+        models: [{ provider: "provider-a", id: "model-a", name: "Model A" }],
+      });
+      expect(remote.requests).toEqual(["/handshake", "/handshake/verify", "/"]);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("preserves local discovery without a destination handshake", async () => {
+    const local = await startFakePeer({
+      identity: { peerId: CREDS.identity.peerId, name: CREDS.identity.name },
+      key: CREDS.swarmKey,
+      rpcResult: { peers: [] },
+    });
+    try {
+      const result = await executeMeshAction(
+        { action: "peers" },
+        {
+          ...defaultMeshDeps(),
+          loadCredentials: async () => CREDS,
+          localPort: () => local.port,
+        },
+      );
+      expect(result.details).toMatchObject({ action: "peers", ok: true });
+      expect(local.requests).toEqual(["/"]);
+    } finally {
+      await local.close();
+    }
+  });
+});
+
+describe("mesh outbound consent during verification", () => {
+  it("an opt-out while a discovered target is being verified stops the skill", async () => {
+    let enabled = true;
+    const { deps, sent } = makeDeps({
+      outboundEnabled: () => enabled,
+      onVerify: () => {
+        enabled = false;
+      },
+      onSkill: () => {
+        throw new Error("no skill may be sent after opt-out");
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "handoff",
+        peer: REMOTE_B.id,
+        task: "do x",
+        project: "/tmp/proj",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({ ok: false, optedOut: true });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toMatch(/disabled for this Pi session/);
+    expect(sent.map((call) => call.skill)).toEqual(["mesh.peers"]);
+  });
+
+  it("an opt-out during reconciliation verification skips the follow-up read", async () => {
+    let enabled = true;
+    let verifies = 0;
+    const { deps, sent } = makeDeps({
+      outboundEnabled: () => enabled,
+      onVerify: () => {
+        verifies += 1;
+        if (verifies === 2) enabled = false;
+      },
+      onSkill: (call) => {
+        if (call.skill === "process.spawn") throw new Error("socket closed");
+        throw new Error(`unexpected skill call: ${call.skill}`);
+      },
+    });
+    const result = await executeMeshAction(
+      {
+        action: "spawn",
+        peer: REMOTE_B.id,
+        project: "/tmp/proj",
+        task: "do x",
+      },
+      deps,
+    );
+    expect(result.details).toMatchObject({
+      ok: false,
+      outcomeUnknown: true,
+      reconciliation: "skipped",
+    });
+    expect(result.content[0]!.text).toMatch(
+      /disabled for this Pi session.*not sent/,
+    );
+    expect(sent.map((call) => call.skill)).toEqual([
+      "mesh.peers",
+      "process.spawn",
+    ]);
+    expect(verifies).toBe(2);
   });
 });
 

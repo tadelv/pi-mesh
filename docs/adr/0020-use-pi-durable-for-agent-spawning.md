@@ -1,6 +1,6 @@
 # ADR 0020 — Reuse Pi's durable runtime; prove shared-session attachment first
 
-Status: accepted (research-informed direction and spike scope; production runtime migration is not approved)
+Status: accepted for the baseline and spike. [ADR 0035](0035-roam-session-host.md) supersedes the experimental server/client target with Roam. The promotion checks below still apply; production migration is not approved.
 
 ## Context
 

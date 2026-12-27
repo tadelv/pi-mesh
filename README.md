@@ -6,6 +6,11 @@ Peers discover each other over mDNS, exchange work directly via the
 [A2A protocol](https://a2a-protocol.org), and can be observed and steered
 from an optional web control plane — no cloud, no central server required.
 
+**Direction:** [Roam will host managed sessions on each machine](docs/adr/0035-roam-session-host.md),
+with Pi Durable maintaining execution state and pi-mesh connecting hosts.
+[Evaluation](tasks/roam-roadmap.md) comes before any switch. Today's agent
+still uses Pi RPC; terminal Pi sessions can participate independently.
+
 ## Why
 
 Running Pi on multiple devices (workstation, laptop, Raspberry Pis) means
@@ -190,11 +195,9 @@ were condensed here; the operational lessons that came out of them are in
 Things the documents describe or the ADRs decided, but that the code does not
 do. Listed so a design is not read as a capability.
 
-The control-plane browser dashboard is legacy: Pocket's UI is the client and
-evolves faster, so dashboard-only work (row deltas in the watch stream instead
-of a full `/api/state` refetch, a GitHub PR overview) is no longer tracked here.
-The dashboard still runs and keeps its tests; the session watch vocabulary in
-ADR 0022 is unchanged.
+Pocket and the legacy control-plane dashboard remain available during the
+Roam trial. Neither is a target for new UI features. The dashboard keeps its
+tests; the session watch vocabulary in ADR 0022 is unchanged.
 
 - **`public` network profile** — a laptop on a hostile network (coffee shop,
   hotel, conference) participating without advertising or accepting inbound,
@@ -205,14 +208,10 @@ ADR 0022 is unchanged.
   because the hostile-network case still requires the control plane to be
   reachable from that network, and this project's real deployments are three
 owned machines on one trusted LAN.
-- **Pi Durable production migration** — ADR 0020 approved only a spike. The
-  [attachment spike](docs/research/pi-durable-attachment-spike.md) holds the
-  steady-state clauses on one Mac, with two attach-path limitations recorded.
-  The production decision and its gate list are still open: gate-closed
-  restart, `PI_MESH_*` filtering through every tool call, writer-lease
-  exclusion, the same harness on Linux and on the Mac/Raspberry Pi fleet, an
-  attach retry/error taxonomy, mesh identity and cursor mapping, and normal
-  extensions/skills/commands under the runtime.
+- **Roam production cutover** — requires fleet evidence against the
+  [promotion checks](docs/adr/0020-use-pi-durable-for-agent-spawning.md#promotion-gate)
+  and a separate decision. The earlier [attachment spike](docs/research/pi-durable-attachment-spike.md)
+  did not test Roam.
 
 ## License
 

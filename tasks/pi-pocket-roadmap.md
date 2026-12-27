@@ -1,4 +1,6 @@
-# Pi Pocket × pi-mesh — proposed acceptance roadmap
+# Pi Pocket × pi-mesh — acceptance roadmap
+
+**Transition:** [ADR 0035](../docs/adr/0035-roam-session-host.md) moves future work to the [Roam evaluation](roam-roadmap.md). Keep this track as a record of the Pocket baseline, including the unfinished M4 checks.
 
 [Vision](../docs/VISION.md) · [Evidence and constraints](../docs/research/pi-pocket-integration.md). Sequential gates, not shipped features. Resolve new protocol or authority decisions by ADR before implementation. Preserve existing native Pocket and dashboard behaviour.
 

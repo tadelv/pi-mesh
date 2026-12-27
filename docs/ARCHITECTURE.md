@@ -1,5 +1,8 @@
 # Architecture
 
+This describes the current implementation. [ADR 0035](adr/0035-roam-session-host.md)
+sets the target for managed sessions; Roam has not replaced the RPC backend.
+
 ## Nodes
 
 | Node | Role |

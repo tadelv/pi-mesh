@@ -1,0 +1,13 @@
+# pi-mesh
+
+Independent machines cooperate without transferring ownership of their sessions.
+
+## Language
+
+**Session host**: The machine and local service responsible for a managed session throughout its lifetime, even when no worker is running.
+
+**Participation**: A live session's choice to be discoverable and reachable on the mesh. It does not confer control or change the **session host**.
+
+**Delegation**: An explicit request for another machine to start work under its own authority, distinct from messaging an existing participant.
+
+**Federated navigation**: Finding sessions across machines and opening a managed session at its **session host**, rather than copying the conversation to the viewing machine.

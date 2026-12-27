@@ -1,0 +1,59 @@
+# Roam migration — acceptance roadmap
+
+[ADR 0035](../docs/adr/0035-roam-session-host.md) sets the direction. These
+are proposed gates, not shipped features. M5–M9 continue the [Pocket integration
+track](pi-pocket-roadmap.md), not the older dashboard milestones. Keep the
+current deployment usable throughout evaluation.
+
+## M5 — Evaluate stock Roam first (next)
+
+Before writing a plugin, determine whether the operator can use Roam directly.
+
+1. Record the pinned package, Node version and host. Start with Roam 1.12.0
+   (Node ≥26.15.1 for this trial only). Use isolated state, a disposable workspace
+   and new sessions. Do not import live Pi JSONL, reuse production services,
+   change default runtimes or expose a plaintext LAN endpoint.
+2. On Artemis, check credentials and the actual tools, extensions, skills and
+   commands used in daily work. Record missing or incompatible ones. Exercise
+   model selection, thinking changes and a real compaction with enough history.
+3. Open one session on desktop and phone over the operator's secure route.
+   Disconnect during a turn, reconnect, answer a pending question once, and
+   continue on desktop. Compare session identity, committed history and writer
+   count. Check that a second answer is refused. Record any SSH intervention.
+4. Check idle retirement, crash recovery and explicit stop separately. Repeat on
+   Phobos with its own local worker and storage. Confirm work there continues
+   without Artemis. Record what works without a cloud service.
+
+Report results, blockers and a go/no-go for federation. A passing stock UI trial
+is not evidence that mesh policy is enforced. If the UI fails, revisit the
+choice before building a replacement bridge.
+
+## M6 — Federate existing sessions
+
+Prove discovery, opt-out, mesh chat and navigation between independent hosts.
+Include a manually launched terminal Pi. Verify no spawn on failed chat, no
+control through presence, no credentials in links and no substitution for an
+offline host. Confirm the destination denies an unauthorized viewer.
+
+## M7 — Delegate work to the selected host
+
+Repeat the [cross-host proof](m3-5-verification.md) with a Roam worker, without
+Pi RPC supervision. Prove one authorized start, correlated result, steer,
+abort, terminal stop and approval scope. Test dropped replies, closed-gate
+restart, unattended requests and duplicate answers. A recent answer alone is
+not proof it belongs to a particular delegation.
+
+## M8 — Daily-driver trial and cutover decision
+
+Repeat the [M4 workflow](pi-pocket-roadmap.md#m4--daily-driver-trial) through
+Roam. Verify [ADR 0020's promotion checks](../docs/adr/0020-use-pi-durable-for-agent-spawning.md#promotion-gate)
+on macOS, Linux and the actual fleet. Record unresolved gaps, rollback steps
+and the code and operational burden added versus retired. Seek approval before
+switching production.
+
+## M9 — Retire proven replacements
+
+Only after cutover, remove unused RPC supervision (including the independent
+model catalog helper), Pocket bridge and legacy control plane in separate,
+verified steps. Account for existing readers, CLI users, pairing, deployment
+and recovery before deleting a path. Preserve access to historical sessions.

@@ -5452,6 +5452,40 @@ test("watch delivers a streamed session while sync stays forbidden", async ({
       Math.abs(kept - scrolled),
       "watch delivery preserves the list scroll position",
     ).toBeLessThanOrEqual(2);
+
+    // Scroll after the next watch request starts, in the same turn as its
+    // response. The scroll event won't fire until a later animation frame.
+    const duringRefresh = Math.round(scrolled / 2);
+    await listBox.evaluate((list, top) => {
+      const json = Response.prototype.json;
+      Response.prototype.json = async function () {
+        const body = await json.call(this);
+        if (
+          new URL(this.url).pathname === "/api/state" &&
+          body.sessions.some(
+            (row: { session_id: string }) => row.session_id === "session-race",
+          )
+        ) {
+          Response.prototype.json = json;
+          list.scrollTop = top;
+          list.dataset.duringRefresh = String(list.scrollTop);
+        }
+        return body;
+      };
+    }, duringRefresh);
+    const raced = { ...streamed, id: "session-race", name: "During refresh" };
+    sessions.push(raced);
+    for (const push of [...watchPushers])
+      push({ type: "added", session: raced });
+    await expect(listBox).toContainText(raced.name);
+    await expect(
+      listBox,
+      "positive control: scrolled during the state read",
+    ).toHaveAttribute("data-during-refresh", String(duringRefresh));
+    expect(
+      await listBox.evaluate((list) => list.scrollTop),
+      "watch delivery preserves a scroll made during the state read before the scroll event fires",
+    ).toBe(duringRefresh);
   } finally {
     await page.close().catch(() => undefined);
     try {

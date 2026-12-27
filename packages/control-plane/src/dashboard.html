@@ -2184,22 +2184,7 @@
   for(const type of ['input', 'keydown']) {
     document.addEventListener(type, invalidateRenderFingerprints, true);
   }
-  // A scroll the operator made during a refresh must win over the position
-  // captured when the refresh started. Restoring the captured value blindly
-  // wrote a stale 0 over a list the operator had just scrolled, which is the
-  // same class of fault as repainting under the pointer.
-  let lastOperatorScrollAt = 0;
-  document.addEventListener('DOMContentLoaded', () => {
-    const list = document.querySelector('#session-list');
-    if(list) list.addEventListener('scroll', () => { lastOperatorScrollAt = performance.now(); }, { passive: true });
-  });
   async function load(){
-    // A push re-render must not move the reader: save the list position
-    // across the rebuild (selection and composer drafts already live in
-    // memory outside the DOM, so they survive it unchanged).
-    const list = document.querySelector('#session-list');
-    const top = list ? list.scrollTop : 0;
-    const startedAt = performance.now();
     invalidateSpawnModels(); invalidateCommandHints();
     const next = await api('/api/state');
     // A refresh that returns the same document has nothing to paint: bail out
@@ -2208,9 +2193,11 @@
     const fingerprint = JSON.stringify(next);
     if(fingerprint === loadedFingerprint) { maybeWatch(); return; }
     loadedFingerprint = fingerprint;
+    // Read immediately before the synchronous render. A scroll during the
+    // request is already reflected in scrollTop even if its event is pending.
+    const top = sessionList.scrollTop;
     state = next; render();
-    const after = document.querySelector('#session-list');
-    if(after && lastOperatorScrollAt < startedAt) after.scrollTop = top;
+    sessionList.scrollTop = top;
     maybeWatch();
   }
   async function sync(){ await api('/api/sync','POST'); await load(); }

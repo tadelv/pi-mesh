@@ -131,3 +131,10 @@ compatibility, gate-closed restart, terminal stop, writer exclusion, secret
 filtering, overflow/reconnect and operation without a control plane on macOS and
 Linux, then on the actual Mac/Raspberry Pi fleet. The two-client/TUI demonstration
 is a required new check, not a capability we currently advertise.
+
+Evidence to date: the
+[shared-session attachment spike](../research/pi-durable-attachment-spike.md)
+satisfies the steady-state clauses and records two attach-path limitations, with
+the harness preserved for re-running. Pi Fabric was evaluated separately as a
+candidate upstream execution service and rejected
+([research](../research/pi-fabric.md)).

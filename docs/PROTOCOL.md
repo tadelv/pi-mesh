@@ -1298,3 +1298,45 @@ Reject extra report fields. Hold at most 128 latest projections in memory,
 expire at 15 seconds or sooner on withdrawal. Read age is time since agent
 receipt, not evidence of activity. The plugin checks host, exact endpoint
 and workspace against the current roster before display. No control grant.
+
+### Isolated preauthorized delegation (ADR 0050, M7.2 experiment only)
+
+Off by default. Only `AgentServerOptions.roamDelegation: { tls, place }` can
+add this separate operator-pinned native mTLS listener. It uses the same
+certificate and swarm-proof rules as the M6 TLS binding, with its own
+configured endpoint and exact profile: a hello can only be verified on the
+same binding. It is remote even on loopback. No card, discovery, CLI or
+environment enablement, dashboard, paired credential, identity fallback,
+plaintext, aliases, streaming, or task methods. M6 and the observer do not
+serve this skill; their existing surfaces are unchanged.
+
+- `POST /handshake`, `POST /handshake/verify`, and authenticated `POST /`
+  are the only routes. Send A2A `message/send` for `roam.delegate` with one
+  skill data part and no options, extra parts, or metadata. The input is
+  **exactly** `{ delegation_id, attempt_id }`, both canonical lowercase UUIDs.
+  The authenticated pinned peer is the principal. No prompt, path, model,
+  tools, origin override or callback is accepted.
+- `roam.delegate` is a gated execution skill and is never advertised. Wrong
+  RPC profile, principal or proof is `-32100`; invalid input is `-32602`.
+  The same execution gate used by ordinary skills can refuse before dispatch
+  with `-32102`. The destination-local `place(peerId, request, recheck)`
+  receives only the original authenticated peer, exact tuple and a synchronous
+  callback. The agent calls `recheck` immediately before invoking `place`.
+  The adapter must call it again at the actual worker claim before user code;
+  it throws if the original grant is lost or the listener is closed.
+- Independently of the agent gate, the destination operator must preinstall
+  a one-attempt approval tied to that peer, tuple, exact project, machine,
+  folder, model and a fresh private Roam session. The adapter verifies and
+  consumes it once, refuses every mismatch or replay, persists the reservation
+  before starting, and fences every start and recovery per [ADR 0049](adr/0049-isolated-roam-start-fence.md).
+  Chat, presence and observation give no grant. No attempt storage is added
+  to the agent.
+- The A2A response's data result is exactly
+  `{ delegation_id, attempt_id, session_id, submission_id }`: echoed tuple,
+  destination's canonical lowercase session UUID and a positive safe decimal
+  Durable submission ID string (no leading zeros). Only verified acceptance
+  may bind the origin. A throw or invalid reply after dispatch returns `-32603`
+  with unknown acceptance, not proof nothing started. A missing reply is also
+  unknown. Never retry, resend, or fall back on uncertainty. Acceptance is not
+  evidence of worker start or outcome. No transcript, approval, outcome,
+  steer or stop is available on this channel.

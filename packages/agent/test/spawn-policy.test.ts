@@ -523,10 +523,9 @@ describe("the execution gate", () => {
     }
   });
 
-  it("gates every execution skill on every dispatch path", async () => {
-    // message/send and message/stream are separate routes. A gate present in
-    // only one of them is a bypass waiting for the day a gated skill becomes
-    // streamable, so this iterates the list rather than naming one skill.
+  it("gates ordinary execution skills on both dispatch paths", async () => {
+    // message/send and message/stream are separate routes. Delegation is
+    // refused outright here; its TLS-only execution gate is tested separately.
     const server = await executionServer(
       parseSpawnPolicy(undefined, undefined),
     );
@@ -535,7 +534,7 @@ describe("the execution gate", () => {
       // an assertion that accepts either code passes even when a path has no
       // gate at all, which is exactly the bypass this test exists to catch.
       for (const skill of EXECUTION_SKILLS) {
-        const expected = -32102;
+        const expected = skill === "roam.delegate" ? -32100 : -32102;
         for (const method of ["message/send", "message/stream"]) {
           const request = sendMessage(skill);
           request.method = method;

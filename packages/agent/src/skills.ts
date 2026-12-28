@@ -131,6 +131,7 @@ export interface SkillClassification {
    */
   localOnly?: boolean;
   observerOnly?: boolean;
+  delegationOnly?: boolean;
 }
 
 /**
@@ -192,6 +193,11 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
     requires: "intercom",
     observerOnly: true,
   },
+  "roam.delegate": {
+    exposure: "gated",
+    requires: "none",
+    delegationOnly: true,
+  },
   "intercom.claim": { exposure: "peer", requires: "intercom", localOnly: true },
   "intercom.return": {
     exposure: "peer",
@@ -216,7 +222,8 @@ function classified(
       SKILL_CLASSIFICATION[skill]!.exposure === exposure &&
       SKILL_CLASSIFICATION[skill]!.requires === requires &&
       SKILL_CLASSIFICATION[skill]!.localOnly !== true &&
-      SKILL_CLASSIFICATION[skill]!.observerOnly !== true,
+      SKILL_CLASSIFICATION[skill]!.observerOnly !== true &&
+      SKILL_CLASSIFICATION[skill]!.delegationOnly !== true,
   );
 }
 
@@ -2312,7 +2319,8 @@ export function servedSkills(
     // Local-only skills (ADR 0024 session.presence) are never advertised to
     // LAN peers in the agent card or mDNS caps; their boundary is the local
     // loopback connection plus the local swarm identity.
-    if (entry.localOnly === true || entry.observerOnly === true) return false;
+    if (entry.localOnly || entry.observerOnly || entry.delegationOnly)
+      return false;
     if (entry.exposure === "gated" && !gateOpen) return false;
     if (entry.requires === "jobs" && !jobsAvailable) return false;
     if (entry.requires === "run-layout" && !runsAvailable) return false;

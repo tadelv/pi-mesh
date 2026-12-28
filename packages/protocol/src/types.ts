@@ -35,6 +35,7 @@ export type Skill =
   | "intercom.return"
   | "roam.observe"
   | "roam.report"
+  | "roam.delegate"
   | "session.decisions"
   | "session.decision.respond"
   | "session.decisions.configure";
@@ -110,6 +111,18 @@ export interface PeerSummary {
    * semantics (ADR 0006).
    */
   fingerprint?: string;
+}
+
+/** ADR 0050: only the destination operator's preinstalled attempt can be named. */
+export interface RoamDelegationRequest {
+  delegation_id: string;
+  attempt_id: string;
+}
+
+/** Verified acceptance, not evidence that a worker started or settled. */
+export interface RoamDelegationAcceptance extends RoamDelegationRequest {
+  session_id: string;
+  submission_id: string;
 }
 
 export interface HandoffPayload {

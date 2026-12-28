@@ -639,6 +639,13 @@ describe("process and session control skills", () => {
       "run.steer": "requires a recognised run layout",
     };
     for (const skill of EXECUTION_SKILLS) {
+      if (skill === "roam.delegate") {
+        expect(
+          skills.has(skill),
+          "delegation is never an ordinary registry skill",
+        ).toBe(false);
+        continue;
+      }
       // Registered, so the refusal below cannot be the registry's own "Skill is
       // not supported" - which is ALSO -32004, and would let an unregistered
       // skill satisfy this test without ever needing a manager.

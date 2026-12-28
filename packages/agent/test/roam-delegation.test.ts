@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import type { RequestOptions } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { checkServerIdentity } from "node:tls";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import {
+  computeHandshakeHmac,
+  createNonce,
+  encodeTranscript,
+  type RoamDelegationRequest,
+} from "@pi-mesh/protocol";
+import { signedHeaders } from "../src/auth.js";
+import { saveControlCredential } from "../src/control-credentials.js";
+import { loadRoamTlsConfig } from "../src/roam-tls.js";
+import { createAgentServer, type AgentServerOptions } from "../src/server.js";
+import {
+  EXECUTION_SKILLS,
+  servedSkills,
+  SkillRegistry,
+} from "../src/skills.js";
+import { parseSpawnPolicy } from "../src/spawn-policy.js";
+import {
+  loopback,
+  makeRoamPki,
+  refusal,
+  reserveLoopbackPort,
+  tlsJson,
+  writeRoamConfig,
+} from "./roam-tls-fixture.js";
+
+type Place = NonNullable<AgentServerOptions["roamDelegation"]>["place"];
+const identity = {
+  peerId: "aaaaaaaa-1111-4111-8111-111111111111",
+  name: "destination",
+};
+const peer = { peerId: "bbbbbbbb-1111-4111-8111-111111111111", name: "origin" };
+const paired = {
+  peerId: "cccccccc-1111-4111-8111-111111111111",
+  name: "control",
+};
+const swarmKey = Buffer.alloc(32, 54);
+const pairedKey = Buffer.alloc(32, 55);
+const session_id = "dddddddd-1111-4111-8111-111111111111";
+const newAttempt = () => ({
+  delegation_id: randomUUID(),
+  attempt_id: randomUUID(),
+});
+const accepted = (request: RoamDelegationRequest) => ({
+  ...request,
+  session_id,
+  submission_id: "9007199254740991",
+});
+const unknown = {
+  code: -32603,
+  message: "Roam delegation acceptance is unknown; do not retry",
+};
+const options = {
+  host: loopback,
+  port: 0,
+  swarmKey,
+  identity,
+  spawnPolicy: parseSpawnPolicy(peer.peerId, ""),
+};
+const controlCredential = {
+  controlId: paired.peerId,
+  credential: pairedKey.toString("base64"),
+  pairedAt: "2026-01-01T00:00:00Z",
+};
+
+let dir: string;
+let pki: Awaited<ReturnType<typeof makeRoamPki>>;
+const servers = new Set<ReturnType<typeof createAgentServer>>();
+beforeAll(async () => {
+  dir = await mkdtemp(join(tmpdir(), "m72-delegation-"));
+  pki = await makeRoamPki(dir);
+});
+afterEach(async () => {
+  await Promise.all([...servers].map((server) => server.stop()));
+  servers.clear();
+});
+afterAll(async () => {
+  if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+function credentials(
+  leaf: "client" | "terminal" | "unmapped" = "client",
+): RequestOptions {
+  return {
+    ca: pki.ca,
+    cert: pki[leaf].cert,
+    key: pki[leaf].key,
+    checkServerIdentity: (host, certificate) =>
+      checkServerIdentity(host, certificate) ??
+      (certificate.fingerprint256 !== pki.agent.fingerprint256
+        ? new Error("Wrong server pin")
+        : undefined),
+  };
+}
+
+async function start(
+  place?: Place,
+  settings: Pick<
+    AgentServerOptions,
+    "spawnPolicy" | "controlCredentialsPath"
+  > = {},
+) {
+  // Hold all three ports concurrently so fixture configs cannot collide.
+  const held = await Promise.all(
+    Array.from({ length: 3 }, reserveLoopbackPort),
+  );
+  const [relay, observer, delegation] = held.map(({ port }) => port) as [
+    number,
+    number,
+    number,
+  ];
+  const configs = await Promise.all(
+    [relay, observer, delegation].map(async (port) =>
+      loadRoamTlsConfig(
+        await writeRoamConfig(
+          dir,
+          "agent",
+          {
+            listen: { host: loopback, port },
+            peers: [
+              {
+                id: peer.peerId,
+                host: loopback,
+                port: relay,
+                fingerprint256: pki.client.fingerprint256,
+              },
+              {
+                id: paired.peerId,
+                host: loopback,
+                port: observer,
+                fingerprint256: pki.terminal.fingerprint256,
+              },
+            ],
+          },
+          `listener-${port}.json`,
+        ),
+      ),
+    ),
+  ).finally(() => Promise.all(held.map(({ close }) => close())));
+  const server = createAgentServer({
+    ...options,
+    ...(settings.controlCredentialsPath === undefined
+      ? { controlCredentials: [controlCredential] }
+      : {}),
+    ...settings,
+    sessionsRoot: dir,
+    runsTmp: dir,
+    roamTls: configs[0]!,
+    roamObserverTls: configs[1]!,
+    ...(place && { roamDelegation: { tls: configs[2]!, place } }),
+  });
+  servers.add(server);
+  const { port: ordinary } = await server.start();
+  return { ordinary, relay, observer, delegation, server };
+}
+
+function wire(
+  input: unknown,
+  skill = "roam.delegate",
+  method = "message/send",
+) {
+  return {
+    jsonrpc: "2.0",
+    id: randomUUID(),
+    method,
+    params: {
+      message: {
+        messageId: randomUUID(),
+        role: "ROLE_USER",
+        parts: [{ data: { skill, input } }],
+      },
+    },
+  };
+}
+
+function headers(body: unknown, who = peer, key = swarmKey) {
+  return {
+    "A2A-Version": "1.0",
+    ...signedHeaders(key, who, {
+      method: "POST",
+      path: "/",
+      body: JSON.stringify(body),
+      recipientPeerId: identity.peerId,
+    }),
+  };
+}
+
+async function plain(
+  port: number,
+  path: string,
+  value: unknown,
+  proof?: Record<string, string>,
+) {
+  const response = await fetch(`http://${loopback}:${port}${path}`, {
+    method: "POST",
+    body: JSON.stringify(value),
+    signal: AbortSignal.timeout(1500),
+    ...(proof && { headers: proof }),
+  });
+  return { status: response.status, body: (await response.json()) as unknown };
+}
+
+const unauthorized = { error: { code: -32100 } };
+const receipt = (request: RoamDelegationRequest) => ({
+  jsonrpc: "2.0",
+  id: expect.any(String),
+  result: {
+    message: {
+      messageId: expect.any(String),
+      role: "ROLE_AGENT",
+      parts: [{ data: { result: accepted(request) } }],
+    },
+  },
+});
+
+function rpc(
+  port: number,
+  body: unknown,
+  proof: Record<string, string> = headers(body),
+  tls = credentials(),
+) {
+  return tlsJson(port, tls, "/", body, proof);
+}
+
+async function hello(
+  send: (
+    path: string,
+    body: unknown,
+  ) => Promise<{ status: number; body: unknown }>,
+) {
+  const clientNonce = createNonce();
+  const response = await send("/handshake", {
+    peer_id: peer.peerId,
+    nonce: clientNonce,
+  });
+  expect(response.status, "positive hello on an approved profile").toBe(200);
+  const challenge = response.body as {
+    peer_id: string;
+    nonce: string;
+    hmac: string;
+  };
+  expect(challenge.peer_id, "server identifies the intended agent").toBe(
+    identity.peerId,
+  );
+  const hmac = computeHandshakeHmac(
+    swarmKey,
+    encodeTranscript({
+      clientPeerId: peer.peerId,
+      clientNonce,
+      serverPeerId: identity.peerId,
+      serverNonce: challenge.nonce,
+    }),
+  );
+  expect(
+    challenge.hmac,
+    "server proves the swarm key at the pinned endpoint",
+  ).toBe(hmac);
+  return { peer_id: peer.peerId, nonce: challenge.nonce, hmac };
+}
+
+it("M72 default-off: ordinary, relay and observer stay restricted without an injected adapter", async () => {
+  const ports = await start();
+  const plainRead = wire({}, "session.list");
+  expect(
+    (await plain(ports.ordinary, "/", plainRead, headers(plainRead))).body,
+    "ordinary positive control",
+  ).toHaveProperty("result");
+  for (const [label, port] of [
+    ["relay", ports.relay],
+    ["observer", ports.observer],
+  ] as const) {
+    const send = (path: string, body: unknown) =>
+      tlsJson(port, credentials(), path, body);
+    expect(
+      await send("/handshake/verify", await hello(send)),
+      `${label} TLS positive control`,
+    ).toEqual({ status: 200, body: { ok: true } });
+    expect(
+      (await rpc(port, wire(newAttempt()))).body,
+      `${label} has no default delegation`,
+    ).toMatchObject(unauthorized);
+  }
+  const request = wire(newAttempt());
+  expect(
+    (await plain(ports.ordinary, "/", request, headers(request))).body,
+    "loopback has no default delegation",
+  ).toMatchObject(unauthorized);
+  expect(
+    await refusal(rpc(ports.delegation, request)),
+    "absent delegation listener",
+  ).toMatchObject({ code: "ECONNREFUSED" });
+});
+
+it("M72 exact-profile: real pinned mTLS, same-binding handshake and only delegation RPC", async () => {
+  const place = vi.fn<Place>(async (_id, request, recheck) => {
+    recheck();
+    return accepted(request);
+  });
+  const ports = await start(place);
+  expect(
+    new Set([ports.ordinary, ports.relay, ports.observer, ports.delegation])
+      .size,
+    "distinct bound ports",
+  ).toBe(4);
+  const sendTls = (port: number) => (path: string, body: unknown) =>
+    tlsJson(port, credentials(), path, body);
+  const delegate = sendTls(ports.delegation);
+  for (const [label, other] of [
+    [
+      "ordinary",
+      (path: string, body: unknown) => plain(ports.ordinary, path, body),
+    ],
+    ["relay", sendTls(ports.relay)],
+    ["observer", sendTls(ports.observer)],
+  ] as const) {
+    for (const [fromName, toName, from, to] of [
+      ["delegation", label, delegate, other],
+      [label, "delegation", other, delegate],
+    ] as const) {
+      const proof = await hello(from);
+      expect(
+        await to("/handshake/verify", proof),
+        `handshake isolation: ${fromName} -> ${toName}`,
+      ).toMatchObject({ status: 401, body: { error: "invalid_proof" } });
+      expect(
+        await from("/handshake/verify", proof),
+        `same-binding verify after refusal (${fromName})`,
+      ).toEqual({ status: 200, body: { ok: true } });
+    }
+  }
+  const tuple = newAttempt();
+  const body = wire(tuple);
+  const proof = headers(body);
+  for (const [label, call] of [
+    [
+      "ordinary loopback",
+      () => plain(ports.ordinary, "/", body, headers(body)),
+    ],
+    ["relay", () => rpc(ports.relay, body)],
+    ["observer", () => rpc(ports.observer, body)],
+    ["no swarm proof", () => rpc(ports.delegation, body, {})],
+    [
+      "pinned leaf cannot claim a different peer",
+      () => rpc(ports.delegation, body, headers(body, identity)),
+    ],
+    [
+      "paired credential is refused even with a matching pinned leaf",
+      () =>
+        rpc(
+          ports.delegation,
+          body,
+          headers(body, paired, pairedKey),
+          credentials("terminal"),
+        ),
+    ],
+  ] as const) {
+    expect((await call()).body, label).toMatchObject(unauthorized);
+  }
+  for (const [skill, method] of [
+    ["intercom.list", "message/send"],
+    ["intercom.send", "message/send"],
+    ["roam.observe", "message/send"],
+    ["roam.report", "message/send"],
+    ["session.presence", "message/send"],
+    ["session.list", "message/send"],
+    ["roam.delegate", "message/stream"],
+    ["roam.delegate", "tasks/get"],
+    ["roam.delegate", "tasks/cancel"],
+    ["roam.delegate", "roam.delegate"],
+  ] as const) {
+    expect(
+      (await rpc(ports.delegation, wire({}, skill, method))).body,
+      `delegation refuses ${method} ${skill}`,
+    ).toMatchObject(unauthorized);
+  }
+  expect(
+    (
+      await tlsJson(
+        ports.delegation,
+        credentials(),
+        "/.well-known/agent-card.json",
+      )
+    ).status,
+    "no card on delegation binding",
+  ).toBe(404);
+  expect(
+    (await tlsJson(ports.delegation, credentials(), "/alias", body)).status,
+    "no alias route",
+  ).toBe(404);
+  expect(
+    (await tlsJson(ports.delegation, credentials("unmapped"), "/", body, proof))
+      .status,
+    "CA-valid but unpinned leaf refused",
+  ).toBe(403);
+  expect(
+    await refusal(rpc(ports.delegation, body, proof, { ca: pki.ca })),
+    "missing client certificate fails TLS",
+  ).toMatchObject({ code: expect.stringMatching(/^(ERR_SSL_|ECONNRESET)/) });
+  expect(
+    await refusal(plain(ports.delegation, "/", body, proof)),
+    "plaintext loopback fails TLS",
+  ).toMatchObject({ name: "TypeError" });
+  expect(
+    place,
+    "no cross-profile/proof refusal dispatches an adapter",
+  ).not.toHaveBeenCalled();
+  expect(
+    (await rpc(ports.delegation, body, proof)).body,
+    "accepted only on the dedicated binding",
+  ).toEqual(receipt(tuple));
+  expect(place.mock.calls, "exact adapter API").toEqual([
+    [peer.peerId, tuple, expect.any(Function)],
+  ]);
+  expect(
+    (await rpc(ports.delegation, body, proof)).body,
+    "signed nonce replay is refused before dispatch",
+  ).toMatchObject(unauthorized);
+  expect(place).toHaveBeenCalledTimes(1);
+  expect(EXECUTION_SKILLS).toContain("roam.delegate");
+  expect(
+    () => new SkillRegistry().register("roam.delegate", async () => ({})),
+    "cannot register as ungated",
+  ).toThrow("registerExecution");
+  expect(
+    ports.server.agentCard().skills.map(({ id }) => id),
+    "injected adapter is not advertised on the card",
+  ).not.toContain("roam.delegate");
+  expect(
+    servedSkills(true, true, true, true, true, true),
+    "injected-only skill excluded from the mDNS caps source",
+  ).not.toContain("roam.delegate");
+});
+
+it("M72 exact-input: refuse malformed UUIDs, extra fields, options and parts before place", async () => {
+  const place = vi.fn<Place>(async (_peer, request) => accepted(request));
+  const { delegation } = await start(place);
+  const tuple = newAttempt();
+  const inputErrors: Record<string, unknown> = {
+    "not an object": [],
+    "missing attempt": { delegation_id: tuple.delegation_id },
+    "uppercase UUID": {
+      ...tuple,
+      delegation_id: "AAAAAAAA-1111-4111-8111-111111111111",
+    },
+    "trailing space": { ...tuple, attempt_id: `${tuple.attempt_id} ` },
+    "non-UUID": { ...tuple, attempt_id: "a" },
+    ...Object.fromEntries(
+      ["prompt", "path", "model", "tools", "origin", "callback", "_peerId"].map(
+        (key) => [`extra ${key}`, { ...tuple, [key]: "not-authorized" }],
+      ),
+    ),
+  };
+  const badInput = { error: { code: -32602 } };
+  for (const [label, input] of Object.entries(inputErrors))
+    expect(
+      (await rpc(delegation, wire(input))).body,
+      `exact tuple: ${label}`,
+    ).toMatchObject(badInput);
+  const good = wire(tuple);
+  const withOptions = {
+    ...good,
+    params: {
+      ...good.params,
+      configuration: {
+        pushNotificationConfig: { url: "http://unused.invalid" },
+      },
+    },
+  };
+  const withText = {
+    ...good,
+    params: {
+      message: {
+        ...good.params.message,
+        parts: [...good.params.message.parts, { text: "not authorized" }],
+      },
+    },
+  };
+  expect(
+    (await rpc(delegation, withOptions)).body,
+    "exact envelope: callback options",
+  ).toMatchObject(badInput);
+  expect(
+    (await rpc(delegation, withText)).body,
+    "exact envelope: extra text part",
+  ).toMatchObject(badInput);
+  expect(place, "bad data never reaches the adapter").not.toHaveBeenCalled();
+  expect(
+    (await rpc(delegation, good)).body,
+    "valid exact-input positive control",
+  ).toMatchObject(receipt(tuple));
+});
+
+it("M72 execution-policy: check the original peer at handoff and again at claim", async () => {
+  let allowPeer = false;
+  const allows = vi.fn(
+    (id: string) => id === identity.peerId || (id === peer.peerId && allowPeer),
+  );
+  const starts: string[] = [];
+  const place = vi.fn<Place>(async (_id, request, recheck) => {
+    recheck();
+    starts.push(request.attempt_id);
+    return accepted(request);
+  });
+  const { delegation } = await start(place, {
+    spawnPolicy: { enabled: true, allows },
+  });
+  expect(
+    (await rpc(delegation, wire(newAttempt()))).body,
+    "handoff gate denies despite an authorized local identity",
+  ).toMatchObject({ error: { code: -32102 } });
+  expect(place, "handoff denial does not call adapter").not.toHaveBeenCalled();
+  expect(allows.mock.calls, "handoff gate checks original peer").toEqual([
+    [peer.peerId],
+  ]);
+
+  allowPeer = true;
+  const positive = newAttempt();
+  expect(
+    (await rpc(delegation, wire(positive))).body,
+    "authorized worker claim positive control",
+  ).toMatchObject(receipt(positive));
+  expect(starts).toEqual([positive.attempt_id]);
+
+  // Deliberately pause this distinct attempt after dispatch, before claim.
+  let atClaim!: () => void;
+  let releaseClaim!: () => void;
+  const claiming = new Promise<void>((resolve) => {
+    atClaim = resolve;
+  });
+  const released = new Promise<void>((resolve) => {
+    releaseClaim = resolve;
+  });
+  place.mockImplementationOnce(async (_id, request, recheck) => {
+    atClaim();
+    await released;
+    recheck();
+    starts.push(request.attempt_id);
+    return accepted(request);
+  });
+  allows.mockClear();
+  const pending = rpc(delegation, wire(newAttempt()));
+  await Promise.race([
+    claiming,
+    pending.then(() => {
+      throw new Error("adapter did not reach the paused worker claim");
+    }),
+  ]);
+  allowPeer = false;
+  releaseClaim();
+  expect(
+    (await pending).body,
+    "worker-claim recheck with revoked grant fails closed",
+  ).toMatchObject({ error: unknown });
+  expect(
+    allows.mock.calls,
+    "both checks bind the identical original peer",
+  ).toEqual([[peer.peerId], [peer.peerId]]);
+  expect(starts, "revoked claim did not start a second worker").toEqual([
+    positive.attempt_id,
+  ]);
+});
+
+it("M72 shutdown: retires a delayed worker-claim callback synchronously and across restart", async () => {
+  let check: (() => void) | undefined;
+  const { server, delegation } = await start(async (_id, request, recheck) => {
+    check = recheck;
+    return accepted(request);
+  });
+  const tuple = newAttempt();
+  expect(
+    (await rpc(delegation, wire(tuple))).body,
+    "Durable acceptance may precede the worker claim",
+  ).toMatchObject(receipt(tuple));
+  expect(check).toBeTypeOf("function");
+  expect(check, "claim would be allowed before shutdown").not.toThrow();
+  const closing = server.stop();
+  try {
+    expect(check, "shutdown revokes the old callback immediately").toThrow(
+      "not allowed",
+    );
+  } finally {
+    await closing;
+  }
+  await server.start();
+  expect(
+    check,
+    "restart cannot reactivate a retired binding's callback",
+  ).toThrow("not allowed");
+});
+
+it("M72 credential change: claim fails closed without an intervening RPC reload", async () => {
+  const path = join(dir, "paired-at-claim.json");
+  let check: (() => void) | undefined;
+  const { delegation } = await start(
+    async (_id, request, recheck) => {
+      check = recheck;
+      return accepted(request);
+    },
+    { controlCredentialsPath: path },
+  );
+  const tuple = newAttempt();
+  expect(
+    (await rpc(delegation, wire(tuple))).body,
+    "accepted while still an unpaired peer",
+  ).toEqual(receipt(tuple));
+  expect(check).toBeTypeOf("function");
+  expect(check, "unpaired worker claim positive control").not.toThrow();
+  await saveControlCredential(
+    { ...controlCredential, controlId: peer.peerId },
+    { path },
+  );
+  expect(
+    check,
+    "unrefreshed pairing generation cannot authorize the old peer claim",
+  ).toThrow("not allowed");
+  expect(
+    (await rpc(delegation, wire(newAttempt()))).body,
+    "new requests refuse paired peer after refresh",
+  ).toMatchObject(unauthorized);
+  expect(
+    check,
+    "refreshed paired identity does not reactivate the old peer claim",
+  ).toThrow("not allowed");
+});
+
+it("M72 adapter acceptance: exact result or unknown, no detail leak or retry", async () => {
+  const place = vi.fn<Place>(async (_id, request) => accepted(request));
+  const { delegation } = await start(place);
+  const success = newAttempt();
+  expect(
+    (await rpc(delegation, wire(success))).body,
+    "verified boundary-sized safe decimal",
+  ).toMatchObject(receipt(success));
+  const cases: Record<
+    string,
+    Partial<ReturnType<typeof accepted>> | Record<string, unknown>
+  > = {
+    "different delegation": { delegation_id: randomUUID() },
+    "different attempt": { attempt_id: randomUUID() },
+    "noncanonical session UUID": { session_id: session_id.toUpperCase() },
+    "not a session UUID": { session_id: "1" },
+    "leading zero": { submission_id: "01" },
+    zero: { submission_id: "0" },
+    negative: { submission_id: "-1" },
+    exponent: { submission_id: "1e1" },
+    whitespace: { submission_id: " 1" },
+    "unsafe decimal": { submission_id: "9007199254740992" },
+    "numeric value": { submission_id: 1 },
+    "extra private field": { transcript: "fixture private material" },
+    "missing field": { session_id: undefined },
+  };
+  for (const [label, overrides] of Object.entries(cases)) {
+    const request = newAttempt();
+    place.mockClear();
+    place.mockResolvedValueOnce({ ...accepted(request), ...overrides });
+    expect(
+      (await rpc(delegation, wire(request))).body,
+      `unknown acceptance: ${label}`,
+    ).toEqual({ jsonrpc: "2.0", id: expect.any(String), error: unknown });
+    expect(place, `no retry after ${label}`).toHaveBeenCalledTimes(1);
+  }
+  place.mockClear();
+  place.mockRejectedValueOnce(new Error("fixture private exception"));
+  expect(
+    (await rpc(delegation, wire(newAttempt()))).body,
+    "throw after dispatch is unknown, with no exception details",
+  ).toEqual({ jsonrpc: "2.0", id: expect.any(String), error: unknown });
+  expect(place, "no retry after dispatch throws").toHaveBeenCalledTimes(1);
+});
+
+it("M72 destination obligation: an independent one-attempt adapter declines mismatch and replay", async () => {
+  const approved = newAttempt();
+  const approvals = new Set([JSON.stringify([peer.peerId, approved])]);
+  const reservations: RoamDelegationRequest[] = [];
+  const starts: string[] = [];
+  const { delegation } = await start(async (id, tuple, recheck) => {
+    if (!approvals.delete(JSON.stringify([id, tuple])))
+      throw new Error("no matching unused local approval");
+    reservations.push(tuple);
+    recheck();
+    starts.push(tuple.attempt_id);
+    return accepted(tuple);
+  });
+  const mismatch = { ...approved, attempt_id: randomUUID() };
+  expect(
+    (await rpc(delegation, wire(mismatch))).body,
+    "mismatch with fresh proof cannot use approval",
+  ).toMatchObject({ error: unknown });
+  expect(reservations).toEqual([]);
+  expect(
+    (await rpc(delegation, wire(approved))).body,
+    "preapproved exact attempt accepted",
+  ).toMatchObject(receipt(approved));
+  // Deliberate replay of verified acceptance inside the disposable test, never a retry of an unknown send.
+  expect(
+    (await rpc(delegation, wire(approved))).body,
+    "fresh nonce does not rearm the local approval",
+  ).toMatchObject({ error: unknown });
+  expect(reservations).toEqual([approved]);
+  expect(starts).toEqual([approved.attempt_id]);
+});

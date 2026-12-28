@@ -162,63 +162,103 @@ export default defineFacet((host) => {
     ({ session }, principal, _admitted, self) => {
       const engine = self.registry(Engine);
       const runtime = self.registry(ServerRuntime);
+      const read = async (ctx: Ctx<PiRoamPrincipal>, share: boolean) => {
+        const check = () =>
+          authorize(ctx, principal, session, engine.value, runtime.value);
+        const { bridge, agentThing } = await check();
+        const active = share
+          ? bridge.guard(session, () => ctx.abortSignal?.throwIfAborted())
+          : undefined;
+        const agent = await ctx.get(AgentKind.contract, {
+          workspace: session,
+          thing: agentThing,
+        });
+        try {
+          const main = await until(agent.main, (v) => v !== null, ctx);
+          if (!main) throw forbidden("Missing main conversation");
+          const [{ rows }, children, runner] = await Promise.all([
+            until(agent.conversations, () => true, ctx),
+            until(agent.subagents, () => true, ctx),
+            runtime.value.runner(ctx),
+          ]);
+          const worker =
+            runner?.state()[session]?.status ??
+            (runner ? "not running" : "unknown");
+          const observed = Date.now();
+          const selected = [
+            ...rows.filter((r) => r.conversation === main),
+            ...children.rows.filter((r) => r.conversation !== main),
+          ];
+          const runs = selected.map((row) => ({
+            id: row.conversation,
+            name: row.conversation === main ? "Main" : row.name,
+            state: row.run.kind,
+            activity: row.lastActivityAt
+              ? new Date(row.lastActivityAt).toISOString()
+              : "not reported",
+            warnings:
+              row.run.kind === "busy" && row.run.work && worker === "running"
+                ? activityWarnings(
+                    row.conversation,
+                    row.run.work.startedAt,
+                    row.lastActivityAt,
+                    observed,
+                  )
+                : [],
+          }));
+          const latest = await check();
+          if (
+            latest.bridge !== bridge ||
+            latest.agentThing !== agentThing ||
+            (await until(agent.main, () => true, ctx)) !== main
+          )
+            throw forbidden("Session changed");
+          const published = active
+            ? await bridge.publish(
+                session,
+                {
+                  worker,
+                  main,
+                  runs: selected.map((row) => ({
+                    id: row.conversation,
+                    state: row.run.kind,
+                    activity: row.lastActivityAt,
+                    started:
+                      row.run.kind === "busy"
+                        ? (row.run.work?.startedAt ?? 0)
+                        : 0,
+                  })),
+                },
+                active,
+              )
+            : false;
+          return {
+            published,
+            main,
+            worker,
+            observed: new Date(observed).toISOString(),
+            runs,
+          };
+        } finally {
+          agent.release();
+        }
+      };
       return {
         snapshot: async (_input, ctx) => {
+          const { main, worker, runs, observed } = await read(ctx, false);
+          return { main, worker, runs, observed };
+        },
+        share: async (_input, ctx) => (await read(ctx, true)).published,
+        observe: async (_input, ctx) => {
           const check = () =>
             authorize(ctx, principal, session, engine.value, runtime.value);
-          const { bridge, agentThing } = await check();
-          const agent = await ctx.get(AgentKind.contract, {
-            workspace: session,
-            thing: agentThing,
-          });
-          try {
-            const main = await until(agent.main, (v) => v !== null, ctx);
-            if (!main) throw forbidden("Missing main conversation");
-            const [{ rows }, children, runner] = await Promise.all([
-              until(agent.conversations, () => true, ctx),
-              until(agent.subagents, () => true, ctx),
-              runtime.value.runner(ctx),
-            ]);
-            const worker =
-              runner?.state()[session]?.status ??
-              (runner ? "not running" : "unknown");
-            const observed = Date.now();
-            const runs = [
-              ...rows.filter((r) => r.conversation === main),
-              ...children.rows.filter((r) => r.conversation !== main),
-            ].map((row) => ({
-              id: row.conversation,
-              name: row.conversation === main ? "Main" : row.name,
-              state: row.run.kind,
-              activity: row.lastActivityAt
-                ? new Date(row.lastActivityAt).toISOString()
-                : "not reported",
-              warnings:
-                row.run.kind === "busy" && row.run.work && worker === "running"
-                  ? activityWarnings(
-                      row.conversation,
-                      row.run.work.startedAt,
-                      row.lastActivityAt,
-                      observed,
-                    )
-                  : [],
-            }));
-            const latest = await check();
-            if (
-              latest.bridge !== bridge ||
-              latest.agentThing !== agentThing ||
-              (await until(agent.main, () => true, ctx)) !== main
-            )
-              throw forbidden("Session changed");
-            return {
-              main,
-              worker,
-              observed: new Date(observed).toISOString(),
-              runs,
-            };
-          } finally {
-            agent.release();
-          }
+          const { bridge, current } = await check();
+          const active = bridge.guard(session, current);
+          const reports = await bridge.observe(session, active);
+          if ((await check()).bridge !== bridge)
+            throw forbidden("Provider changed");
+          active();
+          return reports;
         },
       };
     },

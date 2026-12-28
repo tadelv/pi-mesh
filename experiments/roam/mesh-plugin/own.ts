@@ -2,6 +2,7 @@
 import {
   arr,
   bool,
+  int,
   method,
   obj,
   opt,
@@ -44,11 +45,37 @@ export const MeshPanel = meshPlugin.remote("panel", {
 
 // Separate owner-only read contract. Navigation never exposes these reports.
 export const MeshOverseer = meshPlugin.remote("overseer", {
-  version: 1,
+  version: 2,
   hostAddress: () => Server(),
   params: { session: SessionId },
   admission: obj({}),
   methods: {
+    share: method(obj({}), bool()),
+    observe: method(
+      obj({}),
+      arr(
+        obj({
+          peer: str(),
+          available: bool(),
+          rows: arr(
+            obj({
+              session: str(),
+              worker: str(),
+              main: str(),
+              remaining: int(),
+              runs: arr(
+                obj({
+                  id: str(),
+                  activity: int(),
+                  started: int(),
+                  state: str(),
+                }),
+              ),
+            }),
+          ),
+        }),
+      ),
+    ),
     snapshot: method(
       obj({}),
       obj({

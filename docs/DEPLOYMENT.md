@@ -429,3 +429,13 @@ log and signed list before use. Re-export withdrawn sessions explicitly.
 Stopping the agent releases its scoped registrations; otherwise idle brokers
 may exit after five seconds. This is not a boot supervisor or a deployment
 approval. Do not blindly start a stock broker over an occupied socket.
+
+### Isolated Overseer snapshots (ADR 0047)
+
+Leave `PI_MESH_ROAM_OBSERVER_TLS_CONFIG` unset to disable. The isolated test
+agent uses an additional file in the existing Roam TLS format with a different
+private listen port and a separately approved observer peer map. Use the same
+local mesh identity and keep this audience narrow. Set `observerTlsConfig` in
+that installation's server-only `roam-mesh.json` to the absolute observer
+file path. Never expose or forward this binding to WAN. Removing the option
+and restarting disables the listener and drops its volatile reports.

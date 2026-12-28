@@ -295,7 +295,12 @@ async function start(
   let advertisement: Awaited<ReturnType<typeof publishAgent>> | undefined;
   let browser: ReturnType<typeof browsePeers> | undefined;
   let holders: Awaited<ReturnType<typeof holdRoamBrokers>> | undefined;
+  const observer = process.env.PI_MESH_ROAM_OBSERVER_TLS_CONFIG;
   const hold = process.env.PI_MESH_ROAM_HOLD_BROKERS === "1";
+  if (observer !== undefined && !roamTls) {
+    io.stderr.write("Observer requires Roam TLS\n");
+    return 1;
+  }
   if (hold && !roamTls) {
     io.stderr.write("Roam broker hold requires --roam-tls-config\n");
     return 1;
@@ -342,6 +347,9 @@ async function start(
         spawnPolicy,
         intercom,
         ...(roamTls === undefined ? {} : { roamTls }),
+        ...(observer === undefined
+          ? {}
+          : { roamObserverTls: await loadRoamTlsConfig(observer) }),
       });
       const listening = await server.start();
       advertisement = await publishAgent(

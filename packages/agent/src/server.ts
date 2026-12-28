@@ -117,6 +117,7 @@ export interface AgentServerOptions extends SkillRegistryOptions {
   identity?: PeerIdentity;
   taskStore?: TaskStore;
   roamTls?: RoamTlsConfig;
+  roamObserverTls?: RoamTlsConfig;
   /**
    * Bounded state limits, exposed so a test can exercise the bounds without
    * issuing 10,000 requests. Defaults are the documented constants.
@@ -340,7 +341,8 @@ export class HttpAgentServer implements AgentServer {
   private readonly skills: SkillRegistry;
   private listening = false;
   private actualPort: number | undefined;
-  private tlsServer: HttpsServer | undefined;
+  private readonly tlsServers: HttpsServer[] = [];
+  private readonly observerRequests = new WeakSet<IncomingMessage>();
   private readonly tlsSockets = new Set<Socket>();
   private swarmKey: Uint8Array | undefined;
   /**
@@ -396,7 +398,12 @@ export class HttpAgentServer implements AgentServer {
   private readonly presence: SessionPresence;
   private readonly pendingHandshakes = new Map<
     string,
-    { transcript: HandshakeTranscript; expiresAt: number; remoteTls: boolean }
+    {
+      transcript: HandshakeTranscript;
+      expiresAt: number;
+      remoteTls: boolean;
+      observer: boolean;
+    }
   >();
 
   constructor(options: AgentServerOptions = {}) {
@@ -459,7 +466,10 @@ export class HttpAgentServer implements AgentServer {
     response: ServerResponse,
     tlsPeerId?: string,
   ): void {
-    if (this.options.roamTls !== undefined && !this.listening) {
+    if (
+      (this.options.roamTls || this.options.roamObserverTls) &&
+      !this.listening
+    ) {
       response.writeHead(503, { connection: "close" }).end();
       return;
     }
@@ -515,35 +525,43 @@ export class HttpAgentServer implements AgentServer {
       });
       jobs.decisions.setNodeId?.(this.identity.peerId);
     }
-    const tls =
-      this.options.roamTls === undefined
-        ? undefined
-        : roamTlsListener(this.options.roamTls, this.identity.peerId);
-    if (tls !== undefined) {
-      this.tlsServer = createHttpsServer(tls.options, (request, response) => {
-        const peerId =
-          request.socket instanceof TLSSocket
-            ? tls.peerId(request.socket)
-            : undefined;
-        if (peerId === undefined) {
-          response.writeHead(403, { connection: "close" }).end();
-          return;
-        }
-        // This classification belongs to the listener, even for a loopback socket.
-        this.handle(request, response, peerId);
-      });
-      this.tlsServer.on("connection", (socket: Socket) => {
-        this.tlsSockets.add(socket);
-        socket.once("close", () => this.tlsSockets.delete(socket));
-      });
-    }
+    const bindings = [
+      this.options.roamTls,
+      this.options.roamObserverTls,
+    ].flatMap((config, index) =>
+      config
+        ? [
+            {
+              tls: roamTlsListener(config, this.identity!.peerId),
+              observer: index === 1,
+            },
+          ]
+        : [],
+    );
     await listen(this.server, this.port, this.host);
     try {
-      if (tls !== undefined)
-        await listen(this.tlsServer!, tls.listen.port, tls.listen.host);
+      for (const { tls, observer } of bindings) {
+        const server = createHttpsServer(tls.options, (request, response) => {
+          const peerId =
+            request.socket instanceof TLSSocket
+              ? tls.peerId(request.socket)
+              : undefined;
+          if (peerId === undefined) {
+            response.writeHead(403, { connection: "close" }).end();
+            return;
+          }
+          if (observer) this.observerRequests.add(request);
+          this.handle(request, response, peerId);
+        });
+        server.on("connection", (socket: Socket) => {
+          this.tlsSockets.add(socket);
+          socket.once("close", () => this.tlsSockets.delete(socket));
+        });
+        await listen(server, tls.listen.port, tls.listen.host);
+        this.tlsServers.push(server);
+      }
     } catch (error) {
-      await closeListener(this.server);
-      this.tlsServer = undefined;
+      await Promise.all([closeListener(this.server), ...this.closeTls()]);
       throw error;
     }
     const address = this.server.address();
@@ -554,16 +572,20 @@ export class HttpAgentServer implements AgentServer {
     return { address: this.host, port: address.port };
   }
 
+  private closeTls() {
+    const pending = this.tlsServers
+      .splice(0)
+      .map((server) => closeListener(server));
+    // HTTPS closeAllConnections misses sockets still negotiating TLS.
+    for (const socket of this.tlsSockets) socket.destroy();
+    return pending;
+  }
+
   async stop(): Promise<void> {
     const closing: Promise<void>[] = [];
     if (this.listening) {
       closing.push(closeListener(this.server));
-      if (this.tlsServer !== undefined) {
-        closing.push(closeListener(this.tlsServer));
-        // HTTPS closeAllConnections does not cover sockets still negotiating TLS.
-        for (const socket of this.tlsSockets) socket.destroy();
-        this.tlsServer = undefined;
-      }
+      closing.push(...this.closeTls());
     }
     // Retire in-flight Roam proofs before yielding to the listener close;
     // release all owned skill resources even if the listener never started.
@@ -940,6 +962,7 @@ export class HttpAgentServer implements AgentServer {
       transcript,
       expiresAt: now + REPLAY_WINDOW_MS,
       remoteTls: tlsPeerId !== undefined,
+      observer: this.observerRequests.has(request),
     });
     writeJson(response, 200, {
       peer_id: identity.peerId,
@@ -981,6 +1004,7 @@ export class HttpAgentServer implements AgentServer {
     if (
       pending === undefined ||
       pending.remoteTls !== (tlsPeerId !== undefined) ||
+      pending.observer !== this.observerRequests.has(request) ||
       !verifyHandshakeHmac(key, body.hmac, encodeTranscript(pending.transcript))
     ) {
       handshakeFailure(response, "invalid_proof");
@@ -1041,8 +1065,14 @@ export class HttpAgentServer implements AgentServer {
   ): Promise<unknown> {
     if (request.method === "message/send") {
       const call = invocation(objectParams(request.params).message);
+      const observer =
+        remoteTls === true && this.observerRequests.has(incoming);
+      if (call.skill === "roam.report" && !this.options.roamObserverTls)
+        throw restrictedTls();
+      if (observer !== (call.skill === "roam.observe")) throw restrictedTls();
       if (
         remoteTls &&
+        !observer &&
         call.skill !== "intercom.list" &&
         (call.skill !== "intercom.send" || !isExactIntercomInput(call.input))
       ) {
@@ -1050,6 +1080,7 @@ export class HttpAgentServer implements AgentServer {
       }
       const localPresence =
         call.skill === "session.presence" ||
+        call.skill === "roam.report" ||
         call.skill === "intercom.claim" ||
         call.skill === "intercom.return" ||
         call.skill === "intercom.ack";
@@ -1072,16 +1103,20 @@ export class HttpAgentServer implements AgentServer {
           !Array.isArray(call.input)
         ) {
           const allowed =
-            call.skill === "session.presence"
-              ? ["action", "session_id", "instance_id", "broker", "roam"]
-              : call.skill === "intercom.return"
-                ? ["endpoint_id", "instance_id", "peer_id", "destination"]
-                : [
-                    "notice_id",
-                    "endpoint_id",
-                    "instance_id",
-                    call.skill === "intercom.claim" ? "want_ack" : "ack_token",
-                  ];
+            call.skill === "roam.report"
+              ? ["endpoint_id", "instance_id", "report"]
+              : call.skill === "session.presence"
+                ? ["action", "session_id", "instance_id", "broker", "roam"]
+                : call.skill === "intercom.return"
+                  ? ["endpoint_id", "instance_id", "peer_id", "destination"]
+                  : [
+                      "notice_id",
+                      "endpoint_id",
+                      "instance_id",
+                      call.skill === "intercom.claim"
+                        ? "want_ack"
+                        : "ack_token",
+                    ];
           for (const key of Object.keys(call.input)) {
             if (!allowed.includes(key)) {
               throw new PiMeshError(
@@ -1129,6 +1164,7 @@ export class HttpAgentServer implements AgentServer {
               _peerId: principal.id,
               _principalKind: principal.kind,
               _localPeerId: this.identity?.peerId,
+              ...(call.skill === "roam.observe" ? { _observer: observer } : {}),
               ...(localPresence ? { _presenceLocal: true } : {}),
               ...(call.skill === "intercom.send" ||
               call.skill === "intercom.list"

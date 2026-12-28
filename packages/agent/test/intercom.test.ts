@@ -1303,6 +1303,36 @@ describe("ADR 0023 intercom as a local channel", () => {
         roamTls,
       )!;
       const opts = { identity: callerIdentity, swarmKey: testKey, roamTls };
+      const observerPort = await tempLoopbackPort();
+      const observerTls = await loadRoamTlsConfig(
+        await writeRoamConfig(
+          dir,
+          "client",
+          {
+            peers: [
+              {
+                id: testIdentity.peerId,
+                host: loopback,
+                port: observerPort,
+                fingerprint256: agent.fingerprint256,
+              },
+            ],
+          },
+          "observer-client.json",
+        ),
+      );
+      const observer = resolveRoamTlsPeer(
+        [
+          {
+            id: testIdentity.peerId,
+            serviceType: "mesh",
+            expiresAt: Date.now() + 30000,
+          },
+        ],
+        testIdentity.peerId,
+        observerTls,
+      )!;
+      const watchOpts = { ...opts, roamTls: observerTls };
       let allowed = false;
       server = createAgentServer({
         host: loopback,
@@ -1312,6 +1342,24 @@ describe("ADR 0023 intercom as a local channel", () => {
         controlCredentials: [],
         intercom: { secondarySocketPath: broker.socketPath, receiptWaitMs: 1 },
         spawnPolicy: { enabled: true, source: "cli", allows: () => allowed },
+        roamObserverTls: await loadRoamTlsConfig(
+          await writeRoamConfig(
+            dir,
+            "agent",
+            {
+              listen: { host: loopback, port: observerPort },
+              peers: [
+                {
+                  id: callerIdentity.peerId,
+                  host: loopback,
+                  port: observerPort,
+                  fingerprint256: client.fingerprint256,
+                },
+              ],
+            },
+            "observer-agent.json",
+          ),
+        ),
         roamTls: await loadRoamTlsConfig(
           await writeRoamConfig(dir, "agent", {
             listen,
@@ -1386,6 +1434,67 @@ describe("ADR 0023 intercom as a local channel", () => {
       ).resolves.toMatchObject({
         sessions: [{ id: target.id, roam_session_id: sessionId }],
       });
+      await handshake(observer, watchOpts);
+      const observe = () => sendSkill(observer, "roam.observe", {}, watchOpts);
+      expect(await observe(), "ordinary chat export is not a report").toEqual({
+        observations: [],
+      });
+      const publication = {
+        endpoint_id: target.id,
+        instance_id: instanceId,
+        report: {
+          main: "1",
+          worker: "running",
+          runs: [{ id: "1", state: "idle", activity: 123, started: 0 }],
+        },
+      };
+      await expect(
+        remote("roam.observe", { _observer: true }),
+        "M6 is never an observer",
+      ).rejects.toMatchObject({ code: -32100 });
+      expect(
+        (await local("roam.observe", { _observer: true })).parsed.error,
+        "loopback never confers observer identity",
+      ).toMatchObject({ code: -32100 });
+      for (const [skill, data] of [
+        ["roam.report", publication],
+        ["intercom.list", {}],
+        ["intercom.send", { target_id: target.id, message: "forbidden" }],
+        ["process.stop", { job_id: randomUUID() }],
+      ] as const)
+        await expect(
+          sendSkill(observer, skill, data, watchOpts),
+          `observer cannot invoke ${skill}`,
+        ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      expect(
+        (
+          await local("roam.report", {
+            ...publication,
+            instance_id: randomUUID(),
+          })
+        ).parsed.error,
+        "wrong export instance cannot publish",
+      ).toMatchObject({ code: -32101 });
+      expect(
+        (await local("roam.report", publication)).parsed.error,
+        "local owner proof publishes",
+      ).toBeUndefined();
+      expect(
+        await observe(),
+        "pinned observer sees only shared report",
+      ).toMatchObject({
+        observations: [
+          {
+            endpoint: target.id,
+            session: sessionId,
+            report: publication.report,
+          },
+        ],
+      });
+      expect(
+        server.agentCard().skills.filter((x) => x.id.startsWith("roam.")),
+        "no observer capabilities on LAN",
+      ).toEqual([]);
       const destination = ROAM_ENDPOINT_PREFIX + randomUUID();
       const address = {
         endpoint_id: target.id,

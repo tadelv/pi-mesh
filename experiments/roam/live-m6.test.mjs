@@ -79,10 +79,13 @@ async function transport(base) {
   const labels = { a: "agent", b: "client", twin: "unmapped", t: "terminal" };
   const ports = [];
   const bindings = new Map();
+  const observerPorts = new Map();
   try {
     for (const [label, leaf] of Object.entries(labels)) {
       const held = await reserveLoopbackPort();
-      ports.push(held);
+      const extra = await reserveLoopbackPort();
+      observerPorts.set(label, extra.port);
+      ports.push(held, extra);
       bindings.set(label, {
         id: randomUUID(),
         host: "127.0.0.1",
@@ -101,7 +104,24 @@ async function transport(base) {
       listen: { host, port },
       peers,
     });
-    return { file, id, roamTls: await loadRoamTlsConfig(file) };
+    const observerFile = await writeRoamConfig(
+      base,
+      labels[role],
+      {
+        listen: { host, port: observerPorts.get(role) },
+        peers: [...bindings]
+          .filter(([key]) => key !== role)
+          .map(([key, row]) => ({ ...row, port: observerPorts.get(key) })),
+      },
+      `obs-${role}.json`,
+    );
+    return {
+      file,
+      id,
+      roamObserverTls: await loadRoamTlsConfig(observerFile),
+      observerFile,
+      roamTls: await loadRoamTlsConfig(file),
+    };
   };
 }
 
@@ -193,6 +213,7 @@ async function machine(
     host: "127.0.0.1",
     port: 0,
     roamTls: tls.roamTls,
+    roamObserverTls: tls.roamObserverTls,
     swarmKey: key,
     identity,
     registry,
@@ -235,6 +256,7 @@ async function machine(
     socket,
     broker,
     tlsFile: tls.file,
+    observerFile: tls.observerFile,
     registry,
     allowed,
     peer,
@@ -407,6 +429,7 @@ async function setConfig(host, other, side) {
     JSON.stringify({
       agentPort: host.peer.port,
       roamTlsConfig: host.tlsFile,
+      observerTlsConfig: host.observerFile,
       secondarySocket: host.socket,
       identityFile: join(host.dir, "identity"),
       swarmKeyFile: join(host.dir, "key"),
@@ -588,11 +611,11 @@ test(
         },
         c,
       );
-      const overseer = async (side, who = side.admin) => {
+      const overseer = async (side, who = side.admin, method = "snapshot") => {
         const client = await side.roam.client(who, c);
         return client.root(
           async (ctx) =>
-            (await ctx.get(MeshOverseer, { session: side.session })).snapshot(
+            (await ctx.get(MeshOverseer, { session: side.session }))[method](
               {},
               ctx,
             ),
@@ -740,6 +763,41 @@ test(
         "fresh discovery restores the exact peer",
       );
       if (process.env.CHROMIUM_BIN) await browserLink(source, remote);
+      const observeB = async () =>
+        (await overseer(source, source.admin, "observe")).find(
+          (h) => h.peer === b.peer.id,
+        );
+      assert.deepEqual(
+        await observeB(),
+        { peer: b.peer.id, available: true, rows: [] },
+        "chat export alone shares no run state",
+      );
+      await assert.rejects(
+        overseer(destination, viewer, "share"),
+        /owner|forbidden/i,
+        "viewer cannot export observation",
+      );
+      assert.equal(
+        await overseer(destination, destination.admin, "share"),
+        true,
+        "destination owner explicitly shares status",
+      );
+      const shared = await observeB();
+      assert.equal(
+        shared?.rows[0]?.session,
+        destination.session,
+        "observer reads exact shared session",
+      );
+      assert.equal(
+        shared.rows[0].worker,
+        "not running",
+        "read does not wake destination",
+      );
+      assert.deepEqual(
+        destination.starts,
+        [],
+        "no worker demanded for observation",
+      );
       for (const [label, code] of [
         ["wrong-version", schema.replace("version: 1", "version: 2")],
         ["absent-provider", schema.replace('"navigation"', '"absent"')],

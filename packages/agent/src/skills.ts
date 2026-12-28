@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { RunReports } from "./roam-observer.js";
 import { RoamReturns } from "./roam-returns.js";
 
 import {
@@ -129,6 +130,7 @@ export interface SkillClassification {
    * so it is deliberately excluded from servedSkills (card and mDNS caps).
    */
   localOnly?: boolean;
+  observerOnly?: boolean;
 }
 
 /**
@@ -184,6 +186,12 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
     requires: "none",
     localOnly: true,
   },
+  "roam.report": { exposure: "peer", requires: "intercom", localOnly: true },
+  "roam.observe": {
+    exposure: "peer",
+    requires: "intercom",
+    observerOnly: true,
+  },
   "intercom.claim": { exposure: "peer", requires: "intercom", localOnly: true },
   "intercom.return": {
     exposure: "peer",
@@ -207,7 +215,8 @@ function classified(
     (skill) =>
       SKILL_CLASSIFICATION[skill]!.exposure === exposure &&
       SKILL_CLASSIFICATION[skill]!.requires === requires &&
-      SKILL_CLASSIFICATION[skill]!.localOnly !== true,
+      SKILL_CLASSIFICATION[skill]!.localOnly !== true &&
+      SKILL_CLASSIFICATION[skill]!.observerOnly !== true,
   );
 }
 
@@ -1727,6 +1736,39 @@ export function createSkillRegistry(
     );
     return lists.flat();
   };
+  const reports = new RunReports(presence);
+  skills.onClose(() => reports.close());
+  const liveEpoch = async () => {
+    const rows = await listEndpoints();
+    return (endpoint: string) => {
+      const matches = rows.filter((s) => s.id === endpoint);
+      return matches.length === 1 && matches[0]?.broker === "secondary"
+        ? matches[0].endpointEpoch
+        : undefined;
+    };
+  };
+  skills.register("roam.report", async (input) => {
+    if (input._presenceLocal !== true)
+      throw new PiMeshError(ErrorCode.Unauthorized, "Local report required");
+    const endpoint = requiredString(input, "endpoint_id"),
+      instance = requiredString(input, "instance_id");
+    const binding = presence.roamExport(endpoint, instance);
+    if (!binding || binding.endpointEpoch !== (await liveEpoch())(endpoint))
+      throw new PiMeshError(
+        ErrorCode.UnknownSession,
+        "Report export unavailable",
+      );
+    reports.publish(endpoint, binding, input.report);
+    return { published: true };
+  });
+  skills.register("roam.observe", async (input) => {
+    if (input._observer !== true || principalFromInput(input)?.kind !== "peer")
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "Observer profile required",
+      );
+    return { observations: reports.read(await liveEpoch()) };
+  });
   const returns = new RoamReturns(presence);
   const roamId = (value: string) =>
     value.startsWith(ROAM_ENDPOINT_PREFIX) &&
@@ -2270,7 +2312,7 @@ export function servedSkills(
     // Local-only skills (ADR 0024 session.presence) are never advertised to
     // LAN peers in the agent card or mDNS caps; their boundary is the local
     // loopback connection plus the local swarm identity.
-    if (entry.localOnly === true) return false;
+    if (entry.localOnly === true || entry.observerOnly === true) return false;
     if (entry.exposure === "gated" && !gateOpen) return false;
     if (entry.requires === "jobs" && !jobsAvailable) return false;
     if (entry.requires === "run-layout" && !runsAvailable) return false;

@@ -52,3 +52,9 @@ attributed to a task. Time warnings use the same evaluator as pi-overseer.
 Reports lack cost, token usage and consecutive attempt history; missing data is
 not a zero or an all-clear. Remote links require participation and still grant
 neither run visibility nor control. This pane cannot send or start work.
+
+With the separate observer binding configured, the owner of an exported
+session can choose **Share one snapshot**. This publishes only the worker
+state, conversation IDs, turn states and times to all approved observer peers
+for at most 15 seconds. The pane refreshes reads, never shares automatically.
+No observation is a control grant. Withdraw to invalidate the export.

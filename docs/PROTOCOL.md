@@ -1279,3 +1279,22 @@ specification defines them and are not redefined here.
   ticket lasts up to ten minutes, in memory only, with at most 128 per agent.
   Lost, withheld or stale proof is not a reason to resend. No other change to
   sender grants, admission, acceptance or terminal chat.
+
+### Isolated Overseer read profile (ADR 0047)
+
+No LAN card, mDNS or M6 method added. An independent observer TLS binding
+allows the same two-step handshake (both steps on the same profile), and
+only authenticated A2A `message/send` for `roam.observe` with `{}`. Return
+`{observations: [{session, endpoint, ageMs, report}]}` only for current exact
+shared exports. No stream. The ordinary listener and M6 refuse this method.
+
+`roam.report` requires the existing authenticated local presence boundary,
+observer configuration, `endpoint_id`, `instance_id` and a `report`. Return
+`{published:true}` on success. A report contains `main` (decimal conversation
+ID), `worker` (starting, running, stopping, failed, not running or unknown),
+`runs` (up to 64 distinct `{id, activity, started, state}` records, decimal
+conversation ID, epoch milliseconds or zero if unknown, busy/idle/stopped/failed).
+Reject extra report fields. Hold at most 128 latest projections in memory,
+expire at 15 seconds or sooner on withdrawal. Read age is time since agent
+receipt, not evidence of activity. The plugin checks host, exact endpoint
+and workspace against the current roster before display. No control grant.

@@ -33,6 +33,8 @@ export type Skill =
   | "intercom.claim"
   | "intercom.ack"
   | "intercom.return"
+  | "roam.observe"
+  | "roam.report"
   | "session.decisions"
   | "session.decision.respond"
   | "session.decisions.configure";

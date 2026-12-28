@@ -140,7 +140,11 @@ export class Bridge {
       timeoutMs: 5500,
     };
     await agent.handshake(local, options);
-    return { agent, broker, origins, local, options, tlsFile };
+    const observerFile =
+      config.observerTlsConfig === undefined
+        ? undefined
+        : path(config.observerTlsConfig);
+    return { agent, broker, origins, local, options, tlsFile, observerFile };
   }
 
   private ready() {
@@ -453,7 +457,98 @@ export class Bridge {
     }
   }
 
-  private async peers() {
+  async publish(session: SessionId, report: unknown, current: () => void) {
+    const active = this.guard(session, current);
+    const entry = this.exports.get(session)!;
+    const config = await this.ready();
+    active();
+    if (!config.observerFile) throw new Error("Observer not configured");
+    const answer = record(
+      await config.agent.sendSkill(
+        config.local,
+        "roam.report",
+        {
+          endpoint_id: entry.endpoint,
+          instance_id: entry.instance,
+          report: agent.parseRunReport(report),
+        },
+        config.options,
+      ),
+    );
+    active();
+    return answer?.published === true;
+  }
+
+  async observe(session: SessionId, current: () => void) {
+    const active = this.guard(session, current);
+    const { agent, peers, options, configured } = await this.peers(true);
+    const hosts = await this.roster(active);
+    const results = await Promise.allSettled(
+      peers.map(async (peer) => {
+        const host = hosts.find((h) => h.peer === peer.id && h.available);
+        if (!host) throw new Error("No current roster");
+        active();
+        await agent.handshake(peer, options);
+        active();
+        const start = performance.now();
+        const values = record(
+          await agent.sendSkill(peer, "roam.observe", {}, options),
+        )?.observations;
+        if (!Array.isArray(values) || values.length > 128)
+          throw new Error("Invalid status");
+        const seen = new Set<string>();
+        const rows = values.flatMap((value) => {
+          const v = record(value);
+          if (
+            !v ||
+            !uuid(v.session) ||
+            seen.has(v.session) ||
+            typeof v.ageMs !== "number" ||
+            !Number.isSafeInteger(v.ageMs) ||
+            v.ageMs < 0
+          )
+            throw new Error("Ambiguous status");
+          seen.add(v.session);
+          if (
+            !host.rows.some(
+              (r) => r.session === v.session && r.id === v.endpoint,
+            )
+          )
+            return [];
+          const report = agent.parseRunReport(v.report);
+          const expires = start + 15000 - v.ageMs;
+          return [
+            {
+              session: v.session,
+              expires,
+              worker: report.worker,
+              main: report.main,
+              runs: report.runs,
+            },
+          ];
+        });
+        return { peer: peer.id, rows };
+      }),
+    );
+    active();
+    const now = performance.now();
+    return configured.map((peer) => {
+      const host = results.flatMap((r) =>
+        r.status === "fulfilled" && r.value.peer === peer ? [r.value] : [],
+      )[0];
+      return {
+        peer,
+        available: !!host,
+        rows: (host?.rows ?? []).flatMap(({ expires, ...r }) =>
+          expires > now + 1
+            ? [{ ...r, remaining: Math.floor(expires - now) }]
+            : [],
+        ),
+      };
+    });
+  }
+
+  private async peers(observer = false) {
     const config = await this.ready();
     const raw = record(
       await config.agent.sendSkill(
@@ -467,7 +562,9 @@ export class Bridge {
     // Never dial an advertised host. Refresh operator bindings for every read
     // or send, including after certificate rotation. Local calls above and
     // presence/claims always retain the original loopback-only options.
-    const roamTls = await agent.loadRoamTlsConfig(config.tlsFile);
+    const binding = observer ? config.observerFile : config.tlsFile;
+    if (!binding) throw new Error("Observer not configured");
+    const roamTls = await agent.loadRoamTlsConfig(binding);
     const rows = raw.map((value) => {
       const p = record(value);
       if (!p || typeof p.id !== "string")

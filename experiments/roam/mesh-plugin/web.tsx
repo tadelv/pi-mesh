@@ -272,6 +272,47 @@ type Report = {
     warnings: string[];
   }[];
 };
+type RemoteStatus = {
+  peer: string;
+  available: boolean;
+  rows: {
+    session: string;
+    main: string;
+    worker: string;
+    remaining: number;
+    runs: { id: string; state: string; activity: number; started: number }[];
+  }[];
+};
+function remoteState(
+  hosts: RemoteStatus[] | undefined,
+  peer: string,
+  session: string,
+) {
+  const host = hosts?.find((h) => h.peer === peer);
+  if (!host?.available) return "observer unavailable";
+  const report = host.rows.find((row) => row.session === session);
+  if (!report) return "run state not shared";
+  return (
+    <>
+      <p>Worker: {report.worker} · last report</p>
+      {report.runs.length === 0 ? (
+        "No turns reported"
+      ) : (
+        <ul>
+          {report.runs.map((run) => (
+            <li key={run.id}>
+              {run.id === report.main ? "Main" : "Subagent"} · {run.id} —{" "}
+              {run.state} ·{" "}
+              {run.activity
+                ? new Date(run.activity).toLocaleString()
+                : "no entry reported"}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
 function OverseerView({ session }: { session: SessionId }) {
   const status = useHeld(MeshOverseer, { session }, []);
   const inbox = useHeld(RequestInbox, {}, []);
@@ -284,7 +325,9 @@ function OverseerView({ session }: { session: SessionId }) {
     local: Report;
     pending?: number;
     hosts?: NavigationHost[];
+    remote?: RemoteStatus[];
   }>();
+  const [sharing, setSharing] = useState("");
   const [message, setMessage] = useState("Checking session access…");
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
@@ -307,14 +350,27 @@ function OverseerView({ session }: { session: SessionId }) {
         BACKGROUND_CONTEXT,
       );
       try {
-        const [local, pending, hosts] = await Promise.all([
+        const started = performance.now();
+        const [local, pending, hosts, remote] = await Promise.all([
           api.snapshot({}, ctx),
           requests?.count({}, ctx).catch(() => undefined),
           roster?.list({}, ctx).catch(() => undefined),
+          api.observe({}, ctx).catch(() => undefined),
         ]);
         if (controller.signal.aborted || disposed) return;
+        const elapsed = performance.now() - started;
+        let lifetime = 15000;
+        const fresh = remote?.map((h) => ({
+          ...h,
+          rows: h.rows.filter((r) => r.remaining > elapsed),
+        }));
+        for (const h of fresh ?? []) {
+          for (const row of h.rows)
+            lifetime = Math.min(lifetime, row.remaining - elapsed);
+        }
         setSnapshot({
           local,
+          ...(fresh ? { remote: fresh } : {}),
           ...(pending === undefined ? {} : { pending }),
           ...(hosts ? { hosts } : {}),
         });
@@ -322,7 +378,7 @@ function OverseerView({ session }: { session: SessionId }) {
         stale = setTimeout(() => {
           setSnapshot(undefined);
           setMessage("Observation expired.");
-        }, 15000);
+        }, lifetime);
       } catch {
         if (controller.signal.aborted || disposed) return;
         setSnapshot(undefined);
@@ -389,6 +445,32 @@ function OverseerView({ session }: { session: SessionId }) {
               </li>
             ))}
           </ul>
+          <p>
+            Share worker state, conversation IDs, turn states and times with
+            configured observers. No messages or names.
+          </p>
+          <button
+            onClick={() => {
+              if (!api) return;
+              setSharing("Publishing…");
+              void api.share({}, BACKGROUND_CONTEXT).then(
+                (ok) =>
+                  setSharing(
+                    ok
+                      ? "Snapshot published for up to 15 seconds."
+                      : "Not shared.",
+                  ),
+                () =>
+                  setSharing(
+                    "Sharing unconfirmed. Check participation and observer configuration.",
+                  ),
+              );
+            }}
+            disabled={sharing === "Publishing…"}
+          >
+            Share one snapshot
+          </button>
+          <output>{sharing}</output>
           <h4>Other hosts</h4>
           {snapshot.hosts === undefined ? (
             <p>Navigation unavailable. Check participation.</p>
@@ -413,7 +495,8 @@ function OverseerView({ session }: { session: SessionId }) {
                         ) : (
                           row.title
                         )}{" "}
-                        · {row.session} · run state not shared
+                        · {row.session} ·{" "}
+                        {remoteState(snapshot.remote, h.peer, row.session)}
                       </li>
                     ))}
                   </ul>

@@ -401,3 +401,15 @@ permits execution nor prevents independent chat that is already authorized.
 The reverse `intercom.send` still requires its own live authorization. A
 withdrawal or restart invalidates pending routes. Issuing an address does not
 authorize sharing history, forwarding model answers or starting a delegation.
+
+### Overseer observer profile (ADR 0047)
+
+The optional separate observer certificate map is the operator-approved read
+audience for explicitly shared reports. A single share is visible to **all**
+those authorized observers; select that audience independently of chat. The
+observer listener denies all other skills, including ordinary list/send,
+publication and every execution path. It does not expose a card or accept
+streams. The local publication check still requires actual loopback, the
+local peer proof, current export instance and broker epoch. Never send inbox
+contents, error details, titles, costs or transcripts in a report. A person
+may have no eligible shared observations despite an active chat roster.

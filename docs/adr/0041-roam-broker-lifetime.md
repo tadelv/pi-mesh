@@ -1,13 +1,13 @@
 # ADR 0041 — Keep broker recovery separate from session participation
 
-**Proposed for the M6 canary, not deployment approval.** Stock Intercom 0.19.0
+**Accepted for the attended M6 canary only.** Stock Intercom 0.19.0
 can exit normally after its last registration disconnects. A temporary listing
 sender counts as a registration. With an idle primary and an active Roam
 secondary, the next request can therefore lose the primary after a successful
 list. After final withdrawal the secondary can also exit. A startup probe is
 not a lifetime guarantee. See the [physical evidence](../../tasks/roam-m6-phobos-verification.md).
 
-## Proposed bounded trial
+## Bounded trial
 
 - Keep a real, operator-owned terminal Pi connected to the primary broker on
   each Mac during the attended trial. It need not export a session. Do not

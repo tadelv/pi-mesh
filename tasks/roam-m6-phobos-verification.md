@@ -185,3 +185,33 @@ Both machines still had running mesh, Pocket, Roam and TLS launch jobs. No
 secondary socket variable was shown in the loaded mesh jobs. This is not a
 functional Pocket rollback proof or permission to restart. See proposed
 [ADR 0041](../docs/adr/0041-roam-broker-lifetime.md) before M6.6.
+
+## M6.6 attended canary — started 28 December 2026
+
+Approved under ADR 0041. Phobos and Artemis loaded the same `3ed49a7` plugin
+and CLI bundle. The prior research worker had completed its final turn; closed
+that idle worker and verified neither agent had live jobs before switching.
+The original launch files remain byte-for-byte unchanged. Temporary launchd
+jobs use the same labels, port 7330, worker settings and grants, plus a private
+secondary and a LAN-address-only mTLS listener on 17475. Each host generated
+its own key. Trial leaves expire **29 December 2026 at 14:29 UTC**.
+
+Both directions passed a signed mTLS list with no Roam exports. This empty
+read exercised stock broker shutdown; both trial-owned secondary brokers were
+restored and health-probed. Both primary brokers had real terminal clients.
+Both Roam servers reported `mesh.federation` loaded and enabled via Apply;
+Roam, browser TLS and Pocket process IDs stayed unchanged. Both HTTPS roots
+returned 200 with certificate verification. No existing session was opted in.
+
+**Pending:** one operator-selected disposable session per host; desktop and
+phone navigation, exact chat and withdrawal; rollback and functional checks.
+Export both before listing. On a missing broker, do not resend a chat.
+
+**Rollback notes:** operator withdraws first. Move only the canary plugin out
+of each private plugin root, apply and verify provider removal. Move its
+`roam-mesh.json` back out of the server data directory. On each host check
+jobs and restore the original launch job with the staged `switch.sh off` in
+`~/.pi-mesh/m6-canary/` (refuses live jobs or changed original plist). Check
+7330, absence of 17475, terminal, Pocket and HTTPS. End only the temporary
+broker and Phobos trial terminal, never the existing primary or user sessions.
+Do not treat a reboot as rollback: original plists persist but plugin files do too.

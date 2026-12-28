@@ -297,6 +297,12 @@ for (const active of [true, false])
         "stop never publishes a task result",
       );
       assert.deepEqual((await host.runner()).pids(), []);
+      await assert.rejects(
+        dest.stopAccepted(peer, receipt),
+        /approval unavailable/,
+        "a consumed stop grant cannot be reused",
+      );
+      dest.allowStop(peer, receipt);
       assert.equal(
         await dest.stopAccepted(peer, receipt),
         "exit-confirmed",
@@ -360,5 +366,195 @@ test(
       "passive recovery proves the irreversible fence",
     );
     assert.deepEqual(host.starts, [host.session]);
+  },
+);
+
+for (const operation of ["abort", "steer"])
+  test(
+    `ADR 0054 scoped held turn: ${operation}`,
+    { timeout: 25000 },
+    async (t) => {
+      const tuple = request();
+      const dest = await makeDestination(t, { peer, destinationId, ...tuple }, [
+        "\u0001call hold_test {}",
+        "Verified post-control answer",
+      ]);
+      const { host } = dest;
+      let revokeAtCheck = false;
+      const receipt = await dest.place(peer, tuple, () => {
+        if (revokeAtCheck) dest.revokeTurn();
+      });
+      const holding = () =>
+        host.root(async (ctx) =>
+          (await ctx.get(Placement, { session: host.session })).holding(
+            {},
+            ctx,
+          ),
+        );
+      for (let i = 0; i < 60 && !(await holding()); i++) await wait(25);
+      assert.equal(
+        await holding(),
+        true,
+        "test tool must block the admitted turn",
+      );
+      const pids = (await host.runner()).pids();
+      assert.equal(pids.length, 1);
+      dest.allowRead(peer, receipt);
+      dest.allowStop(peer, receipt);
+      const run = () => dest.act(peer, receipt, operation);
+      await assert.rejects(
+        run(),
+        /approval unavailable/,
+        "stop and read do not confer turn authority",
+      );
+      dest.allowTurn(peer, receipt, operation);
+      await assert.rejects(
+        dest.act(peer, receipt, operation === "abort" ? "steer" : "abort"),
+        /approval unavailable/,
+        "different control not granted",
+      );
+      await assert.rejects(
+        dest.act(peer, { ...receipt, submission_id: "999999" }, operation),
+        /approval unavailable/,
+        "different submission not granted",
+      );
+      const stale = run();
+      dest.revokeTurn();
+      dest.allowTurn(peer, receipt, operation);
+      await assert.rejects(
+        stale,
+        /approval unavailable/,
+        "replacement authority invalidates in-flight check",
+      );
+      assert.equal(
+        await holding(),
+        true,
+        "negative probes must preserve live work",
+      );
+      revokeAtCheck = true;
+      await assert.rejects(
+        run(),
+        /approval unavailable/,
+        "withdrawal in last grant callback refuses action",
+      );
+      revokeAtCheck = false;
+      dest.allowTurn(peer, receipt, operation);
+      const result = await run();
+      if (operation === "abort")
+        assert.equal(
+          result.reason,
+          "aborted",
+          "Durable confirms original input was aborted",
+        );
+      else {
+        assert.match(result.submission, /^[1-9][0-9]*$/);
+        assert.notEqual(result.submission, receipt.submission_id);
+      }
+      assert.equal(
+        await dest.observed(),
+        false,
+        "control is not a work report",
+      );
+      await assert.rejects(run(), /approval unavailable/, "one action only");
+      assert.deepEqual(
+        (await host.runner()).pids(),
+        pids,
+        "turn control preserves the original worker",
+      );
+      const answer = await host.root(async (ctx) =>
+        (await ctx.get(SessionControl, { session: host.session })).answer(
+          { conversation: host.conversation, entries: 30 },
+          ctx,
+        ),
+      );
+      assert.equal(answer.state, "idle");
+      assert.deepEqual(
+        answer.answers.map((a) => a.text),
+        operation === "abort" ? [] : ["Verified post-control answer"],
+      );
+      if (operation === "steer") {
+        const history = await host.root(async (ctx) =>
+          (await ctx.get(Placement, { session: host.session })).audit(
+            { conversation: host.conversation },
+            ctx,
+          ),
+        );
+        assert.equal(
+          history.inputs,
+          "2",
+          "exactly two inputs participated in the same answer",
+        );
+        assert.equal(history.text, "Apply the isolated correction.");
+      }
+      assert.equal(await dest.stopAccepted(peer, receipt), "exit-confirmed");
+      assert.deepEqual(host.starts, [host.session]);
+    },
+  );
+
+test(
+  "ADR 0054 released and restarted turns cannot be steered or aborted",
+  { timeout: 20000 },
+  async (t) => {
+    const tuple = request(),
+      dest = await makeDestination(t, { peer, destinationId, ...tuple });
+    const receipt = await dest.place(peer, tuple, () => {});
+    assert.equal(await dest.observed(), true);
+    for (const operation of ["steer", "abort"]) {
+      dest.allowTurn(peer, receipt, operation);
+      await assert.rejects(
+        dest.act(peer, receipt, operation),
+        /approval unavailable/,
+        "settled work is not a control target",
+      );
+    }
+    await dest.host.restart();
+    for (const operation of ["steer", "abort"]) {
+      dest.allowTurn(peer, receipt, operation);
+      await assert.rejects(
+        dest.act(peer, receipt, operation),
+        /approval unavailable/,
+        "an explicit grant cannot demand a new worker",
+      );
+    }
+    assert.deepEqual(dest.host.starts, [dest.host.session]);
+    assert.deepEqual((await dest.host.runner()).pids(), []);
+  },
+);
+
+test(
+  "ADR 0054 active worker lost before a control cannot be replaced",
+  { timeout: 20000 },
+  async (t) => {
+    const tuple = request(),
+      dest = await makeDestination(t, { peer, destinationId, ...tuple }, [
+        "\u0001call hold_test {}",
+        "Should not resume",
+      ]);
+    const receipt = await dest.place(peer, tuple, () => {});
+    const { host } = dest;
+    const holding = () =>
+      host.root(async (ctx) =>
+        (await ctx.get(Placement, { session: host.session })).holding({}, ctx),
+      );
+    for (let i = 0; i < 60 && !(await holding()); i++) await wait(25);
+    assert.equal(await holding(), true, "actual pending tool before restart");
+    dest.allowTurn(peer, receipt, "steer");
+    await host.restart();
+    assert.equal(
+      await dest.observed(),
+      false,
+      "lost held worker is not an outcome",
+    );
+    await assert.rejects(
+      dest.act(peer, receipt, "steer"),
+      /approval unavailable/,
+      "no surviving held route",
+    );
+    assert.deepEqual(
+      host.starts,
+      [host.session],
+      "restart refuses to resume the interrupted turn",
+    );
+    assert.deepEqual((await host.runner()).pids(), []);
   },
 );

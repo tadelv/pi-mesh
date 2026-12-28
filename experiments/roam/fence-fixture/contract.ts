@@ -53,6 +53,18 @@ export const Placement = fixture.remote("placement", {
   hostAddress: ({ session }) => Session({ session }),
   admission: obj({}),
   methods: {
+    active: method(
+      obj({ attempt: str(), submission: str(), conversation: ConversationKey }),
+      bool(),
+    ),
+    steer: method(
+      obj({ attempt: str(), submission: str(), conversation: ConversationKey }),
+      str(),
+    ),
+    verifyAbort: method(
+      obj({ attempt: str(), submission: str(), conversation: ConversationKey }),
+      str(),
+    ),
     holding: method(obj({}), bool()),
     audit: method(
       obj({ conversation: ConversationKey }),

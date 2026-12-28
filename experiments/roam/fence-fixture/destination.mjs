@@ -2,7 +2,10 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { until, Workspace } from "@earendil-works/pi-roam/v1";
-import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import {
+  SessionWorkspace,
+  SessionControl,
+} from "@earendil-works/pi-roam/v1/sessions";
 import { Fence, Placement, fixture } from "./contract.ts";
 import { makeHost } from "./host.mjs";
 
@@ -18,7 +21,8 @@ export async function makeDestination(
   let withdrawn = false,
     consumed = false,
     check;
-  let stopGeneration;
+  let stopGeneration, turnApproval, route, action;
+  let consumedControl = false;
   const host = await makeHost(
     t,
     async (target) => {
@@ -54,6 +58,7 @@ export async function makeDestination(
         target.submission !== accepted?.submission_id
       )
         return false;
+      stopGeneration = undefined;
       withdrawn = true;
       check = undefined;
       grant = undefined;
@@ -137,6 +142,66 @@ export async function makeDestination(
               : { kind },
         },
       };
+    },
+    allowTurn(caller, receipt, operation) {
+      if (
+        withdrawn ||
+        consumedControl ||
+        caller !== peer ||
+        !matches(accepted, receipt) ||
+        !["abort", "steer"].includes(operation)
+      )
+        return refuse();
+      turnApproval = { operation };
+    },
+    revokeTurn() {
+      turnApproval = undefined;
+    },
+    async act(caller, receipt, operation) {
+      const approval = turnApproval,
+        current = route;
+      if (
+        withdrawn ||
+        consumedControl ||
+        !current ||
+        !approval ||
+        approval.operation !== operation ||
+        caller !== peer ||
+        !matches(accepted, receipt)
+      )
+        return refuse();
+      const valid = () =>
+        !withdrawn &&
+        current === route &&
+        turnApproval === approval &&
+        !consumedControl;
+      await verifyTarget();
+      if (!valid()) return refuse();
+      const turn = {
+        attempt: attempt_id,
+        submission: accepted.submission_id,
+        conversation,
+      };
+      if (!(await current.placement.active(turn, current.ctx)) || !valid())
+        return refuse();
+      current.recheck();
+      if (!valid()) return refuse();
+      consumedControl = true;
+      action = (async () => {
+        if (operation === "steer")
+          return {
+            submission: await current.placement.steer(turn, current.ctx),
+          };
+        const result = await current.control.stop(
+          { conversation },
+          current.ctx,
+        );
+        if (!result.stopped) return refuse();
+        const reason = await current.placement.verifyAbort(turn, current.ctx);
+        if (reason !== "aborted") throw Error("Abort unconfirmed");
+        return { reason };
+      })();
+      return action;
     },
     allowStop(caller, receipt) {
       if (caller !== peer || !matches(accepted, receipt)) return refuse();
@@ -251,6 +316,8 @@ export async function makeDestination(
             session_id: session,
             submission_id: receipt.submissionId,
           };
+          const control = await ctx.get(SessionControl, { session });
+          route = { control, placement, ctx, recheck };
           resolve({ ...accepted });
           // Retain original demand only; no status read can start a worker.
           const evidence = await placement.audit({ conversation }, ctx);
@@ -274,6 +341,8 @@ export async function makeDestination(
             ctx,
           );
         } finally {
+          route = undefined;
+          if (action) await action.catch(() => {});
           check = undefined;
         }
       }).catch((error) => {

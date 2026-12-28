@@ -196,3 +196,17 @@ active tool signal and distinction between fenced and exited failed the
 corresponding named clauses. These calls use the isolated local adapter;
 no remote stop, general-purpose authorization or recovery of volatile grants
 is implied.
+
+## ADR 0054 — held-turn steering and abort
+
+On a real active scripted tool, placement, read and stop grants did not allow
+turn control. The requested operation, caller, tuple, original route, active
+submission and current approval must match. A replacement grant and revocation
+inside the last callback each refused control. Steer placed a second input
+on the same run and both submissions named the same answer; abort settled the
+original as unanswered/aborted with no additional input or queued work. Both
+kept the same worker. An idle attempt refused fresh controls. A separate
+server restart **during** the held tool lost its active route, reported no
+outcome, and admitted no replacement worker. Independent review also changed
+terminal stop to consume one grant; an authorized duplicate needs a new one.
+This is a held-turn test only, not a way to control an arbitrary session.

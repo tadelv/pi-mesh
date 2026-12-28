@@ -203,9 +203,15 @@ Both Roam servers reported `mesh.federation` loaded and enabled via Apply;
 Roam, browser TLS and Pocket process IDs stayed unchanged. Both HTTPS roots
 returned 200 with certificate verification. No existing session was opted in.
 
-**Pending:** one operator-selected disposable session per host; desktop and
-phone navigation, exact chat and withdrawal; rollback and functional checks.
-Export both before listing. On a missing broker, do not resend a chat.
+**Operator evidence:** each agent listed exactly one remote Roam export over
+mTLS. Vid confirmed that the Artemis link opened the intended Phobos session.
+The destination screenshots show separately submitted messages arriving in
+both directions, each attributed to the expected mesh peer, with local model
+answers. Neither sender had an authoritative receipt (`unknown`). The second
+message was an explicit reverse send, not an automatically routed model reply.
+
+**Pending:** phone navigation, withdrawal, rollback and functional checks.
+Do not resend a chat on an unknown result.
 
 **Rollback notes:** operator withdraws first. Move only the canary plugin out
 of each private plugin root, apply and verify provider removal. Move its

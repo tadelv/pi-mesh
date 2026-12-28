@@ -41,6 +41,7 @@ export type Skill =
   | "roam.stop"
   | "roam.abort"
   | "roam.outcome"
+  | "roam.pending"
   | "session.decisions"
   | "session.decision.respond"
   | "session.decisions.configure";

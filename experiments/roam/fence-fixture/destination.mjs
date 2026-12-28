@@ -137,6 +137,22 @@ export async function makeDestination(
         },
       };
     },
+    // Local test barrier only. No worker request, grant or answer handle.
+    async waitForHeldEvidence() {
+      const current = route;
+      if (!current?.placement.held) return refuse();
+      const evidence = await until(
+        current.placement.held,
+        (value) => value !== null,
+        current.ctx,
+      );
+      if (
+        !evidence ||
+        current !== route ||
+        evidence.submission !== accepted.submission_id
+      )
+        return refuse();
+    },
     allowPending(caller, receipt) {
       if (withdrawn || caller !== peer || !matches(accepted, receipt))
         return refuse();
@@ -156,6 +172,14 @@ export async function makeDestination(
       )
         return refuse();
       const valid = () => {
+        // Unlike a durable report, the original held grant cannot move to
+        // another listener, even if it admits the very same peer identity.
+        if (current.recheck.generation !== recheck.generation) return false;
+        try {
+          current.recheck();
+        } catch {
+          return false;
+        }
         if (
           withdrawn ||
           consumedControl ||

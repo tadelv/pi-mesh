@@ -29,7 +29,7 @@ export async function connect(
   controls,
   confirm,
 ) {
-  const { peer, options } = await listenTrial(
+  const { peer, options, close } = await listenTrial(
     t,
     caller,
     destinationId,
@@ -44,7 +44,7 @@ export async function connect(
     submission_id: receipt.submission_id,
   });
   assert.match(receipt.submission_id, /^[1-9][0-9]*$/);
-  return { receipt, peer, options };
+  return { receipt, peer, options, close };
 }
 export async function listenTrial(
   t,
@@ -88,7 +88,7 @@ export async function listenTrial(
     roamDelegation: {
       tls,
       ...(controls ? { controls } : {}),
-      ...(confirm ? { confirm } : {}),
+      ...(confirm ? { confirm, readPending: destination.readPending } : {}),
       place:
         destination.place ??
         (async () => assert.fail("read-only controller cannot place")),
@@ -116,5 +116,5 @@ export async function listenTrial(
     roamTls,
   );
   assert.equal(await agent.handshake(peer, options), destinationId);
-  return { peer, options };
+  return { peer, options, close: () => server.stop() };
 }

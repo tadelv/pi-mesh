@@ -560,13 +560,13 @@ test(
   },
 );
 
-async function heldConfirmation(t) {
+async function heldConfirmation(t, recheck = () => {}) {
   const tuple = request(),
     dest = await makeDestination(t, { peer, destinationId, ...tuple }, [
       "\u0001call confirm_test {}",
       "After tool",
     ]);
-  const receipt = await dest.place(peer, tuple, () => {});
+  const receipt = await dest.place(peer, tuple, recheck);
   let handle;
   for (let i = 0; i < 60 && !handle; i++) {
     handle = await dest.pendingConfirmation();
@@ -730,7 +730,10 @@ test(
   "ADR 0064 held evidence requires a separate current grant, not approval or a worker call",
   { timeout: 15000 },
   async (t) => {
-    const { dest, receipt, handle } = await heldConfirmation(t);
+    let original = true;
+    const { dest, receipt, handle } = await heldConfirmation(t, () => {
+      if (!original) throw Error("Original route revoked");
+    });
     const read = (recheck = () => {}) =>
       dest.readPending(peer, receipt, recheck);
     dest.allowRead(peer, receipt);
@@ -741,6 +744,13 @@ test(
     );
     dest.allowPending(peer, receipt);
     const first = await read();
+    original = false;
+    assert.equal(
+      first.authorizeRelease(),
+      false,
+      "withdrawn original placement blocks release",
+    );
+    original = true;
     const generation = dest.host.currentWorker;
     try {
       dest.host.currentWorker = () => undefined;

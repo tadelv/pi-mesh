@@ -96,6 +96,7 @@ import {
   delegationRequest,
   outcomeRequest,
   verifiedOutcome,
+  verifiedPending,
   confirmationRequest,
   controlReceipt,
   controls,
@@ -119,7 +120,10 @@ export interface Principal {
   kind: "peer" | "control";
 }
 
+// Opaque per-listener identity, never TLS configuration or a wire credential.
+type DelegationCheck = (() => void) & { readonly generation: symbol };
 interface RoamTlsBinding {
+  generation: symbol;
   profile: "relay" | "observer" | "delegation";
   tls: ReturnType<typeof roamTlsListener>;
 }
@@ -149,7 +153,7 @@ export interface AgentServerOptions extends SkillRegistryOptions {
     confirm?: (
       peerId: string,
       request: ReturnType<typeof confirmationRequest>,
-      recheck: () => void,
+      recheck: DelegationCheck,
     ) => Promise<unknown>;
     /** ADR 0055. No implicit controls. The adapter verifies its own one-action approval. */
     controls?: Partial<
@@ -158,7 +162,7 @@ export interface AgentServerOptions extends SkillRegistryOptions {
         (
           peerId: string,
           request: RoamDelegationAcceptance,
-          recheck: () => void,
+          recheck: DelegationCheck,
         ) => Promise<unknown>
       >
     >;
@@ -166,14 +170,20 @@ export interface AgentServerOptions extends SkillRegistryOptions {
     readOutcome?: (
       peerId: string,
       request: RoamDelegationAcceptance,
-      recheck: () => void,
+      recheck: DelegationCheck,
+    ) => Promise<{ projection: unknown; authorizeRelease: () => boolean }>;
+    /** ADR 0065. Not implied by outcome access. */
+    readPending?: (
+      peerId: string,
+      request: RoamDelegationAcceptance,
+      recheck: DelegationCheck,
     ) => Promise<{ projection: unknown; authorizeRelease: () => boolean }>;
     tls: RoamTlsConfig;
     /** Recheck at the actual worker claim; the adapter owns the one-use fence. */
     place: (
       peerId: string,
       request: RoamDelegationRequest,
-      recheck: () => void,
+      recheck: DelegationCheck,
     ) => Promise<RoamDelegationAcceptance>;
   };
   /**
@@ -488,7 +498,7 @@ export class HttpAgentServer implements AgentServer {
           const { peerId, request, recheck } = args as {
             peerId: string;
             request: RoamDelegationRequest;
-            recheck: () => void;
+            recheck: DelegationCheck;
           };
           recheck();
           try {
@@ -502,34 +512,48 @@ export class HttpAgentServer implements AgentServer {
           }
         },
       );
-      const read = options.roamDelegation.readOutcome;
-      if (read)
-        skills.register("roam.outcome", async (args) => {
-          const { peerId, request, recheck } = args as {
-            peerId: string;
-            request: RoamDelegationAcceptance;
-            recheck: () => void;
-          };
-          try {
-            recheck();
-            const pending = await read(peerId, { ...request }, recheck);
-            const report = verifiedOutcome(pending.projection, request);
-            // Linearize release after validation, without yielding between
-            // the binding and the adapter's independent grant check.
-            recheck();
-            if (pending.authorizeRelease() !== true) throw restrictedTls();
-            return report;
-          } catch {
-            throw new PiMeshError(-32004, "Roam outcome unavailable");
-          }
-        });
+      for (const [skill, read, verify, unavailable] of [
+        [
+          "roam.outcome",
+          options.roamDelegation.readOutcome,
+          verifiedOutcome,
+          "Roam outcome unavailable",
+        ],
+        [
+          "roam.pending",
+          options.roamDelegation.readPending,
+          verifiedPending,
+          "Roam pending observation unavailable",
+        ],
+      ] as const) {
+        if (read)
+          skills.register(skill, async (args) => {
+            const { peerId, request, recheck } = args as {
+              peerId: string;
+              request: RoamDelegationAcceptance;
+              recheck: DelegationCheck;
+            };
+            try {
+              recheck();
+              const pending = await read(peerId, { ...request }, recheck);
+              const report = verify(pending.projection, request);
+              // Linearize release after validation, without yielding between
+              // the binding and the adapter's independent grant check.
+              recheck();
+              if (pending.authorizeRelease() !== true) throw restrictedTls();
+              return report;
+            } catch {
+              throw new PiMeshError(-32004, unavailable);
+            }
+          });
+      }
       const confirm = options.roamDelegation.confirm;
       if (confirm)
         skills.registerExecution("roam.confirm", async (args) => {
           const { peerId, request, recheck } = args as {
             peerId: string;
             request: ReturnType<typeof confirmationRequest>;
-            recheck: () => void;
+            recheck: DelegationCheck;
           };
           recheck();
           try {
@@ -552,7 +576,7 @@ export class HttpAgentServer implements AgentServer {
           const { peerId, request, recheck } = args as {
             peerId: string;
             request: RoamDelegationAcceptance;
-            recheck: () => void;
+            recheck: DelegationCheck;
           };
           recheck();
           try {
@@ -688,7 +712,15 @@ export class HttpAgentServer implements AgentServer {
       ["delegation", this.delegation?.tls],
     ] as const;
     const bindings: RoamTlsBinding[] = profiles.flatMap(([profile, config]) =>
-      config ? [{ profile, tls: roamTlsListener(config, localId) }] : [],
+      config
+        ? [
+            {
+              generation: Symbol(),
+              profile,
+              tls: roamTlsListener(config, localId),
+            },
+          ]
+        : [],
     );
     await listen(this.server, this.port, this.host);
     try {
@@ -1474,7 +1506,13 @@ export class HttpAgentServer implements AgentServer {
     };
     return {
       message: messageFrom(
-        await skills.invoke(skill, { peerId, request, recheck }),
+        await skills.invoke(skill, {
+          peerId,
+          request,
+          recheck: Object.assign(recheck, {
+            generation: caller.binding.generation,
+          }),
+        }),
       ),
     };
   }

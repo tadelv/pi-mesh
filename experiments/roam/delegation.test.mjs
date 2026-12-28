@@ -10,7 +10,12 @@ import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
 import { watchContinuation } from "./fence-fixture/reconcile.ts";
 import { Fence, Placement } from "./fence-fixture/contract.ts";
 
-import { agent, connect, verifiedOutcome } from "./fence-fixture/transport.mjs";
+import {
+  agent,
+  connect,
+  verifiedOutcome,
+  listenTrial,
+} from "./fence-fixture/transport.mjs";
 for (const [kind, passive] of [
   ["input-required", false],
   ["completed", false],
@@ -424,6 +429,22 @@ for (const mode of ["approve", "decline", "lost"])
         undefined,
         confirm,
       );
+      const pending = () =>
+        agent.sendSkill(peer, "roam.pending", receipt, options);
+      await dest.waitForHeldEvidence();
+      await assert.rejects(
+        pending(),
+        { code: -32004 },
+        "placement cannot inspect pending confirmation",
+      );
+      dest.allowPending(caller, receipt);
+      // No request for the private handle, answer or steer yet.
+      const snapshot = await pending();
+      assert.deepEqual(
+        snapshot,
+        { ...receipt, state: "confirmation-pending" },
+        "only the accepted tuple and pending state cross the wire",
+      );
       let handle;
       for (let i = 0; i < 60 && !handle; i++) {
         handle = await dest.pendingConfirmation();
@@ -464,6 +485,11 @@ for (const mode of ["approve", "decline", "lost"])
         1,
         "one worker confirmation even on lost response",
       );
+      await assert.rejects(
+        pending(),
+        { code: -32004 },
+        "answer consumes the original pending observation",
+      );
       assert.equal(dest.confirmationReceipt().actor, caller);
       assert.equal(dest.confirmationReceipt().disposition, "confirmed");
       assert.equal(await dest.observed(), false);
@@ -473,3 +499,59 @@ for (const mode of ["approve", "decline", "lost"])
       assert.equal(verified, 1);
     },
   );
+
+test(
+  "ADR 0065 held evidence cannot move between live bindings of the same peer",
+  { timeout: 15000 },
+  async (t) => {
+    const caller = randomUUID(),
+      destinationId = randomUUID(),
+      tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
+    const dest = await makeDestination(
+      t,
+      { peer: caller, destinationId, ...tuple },
+      ["\u0001call confirm_test {}", "After tool"],
+    );
+    const replacement = await listenTrial(
+      t,
+      caller,
+      destinationId,
+      dest,
+      undefined,
+      dest.confirm,
+    );
+    const original = await connect(
+      t,
+      caller,
+      destinationId,
+      dest,
+      tuple,
+      undefined,
+      dest.confirm,
+    );
+    await dest.waitForHeldEvidence();
+    dest.allowPending(caller, original.receipt);
+    const read = ({ peer, options }) =>
+      agent.sendSkill(peer, "roam.pending", original.receipt, options);
+    assert.equal((await read(original)).state, "confirmation-pending");
+    await assert.rejects(
+      read(replacement),
+      { code: -32004 },
+      "parallel listener is not the original route",
+    );
+    assert.equal(
+      (await read(original)).state,
+      "confirmation-pending",
+      "original worker still held",
+    );
+    await original.close();
+    await assert.rejects(
+      read(replacement),
+      { code: -32004 },
+      "replacement cannot inherit retired placement",
+    );
+    assert.equal(await dest.stop(), true);
+    assert.equal(await dest.observed(), false);
+    assert.deepEqual(dest.host.starts, [dest.host.session]);
+  },
+);

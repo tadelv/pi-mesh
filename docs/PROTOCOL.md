@@ -1417,3 +1417,16 @@ no source clock evidence. Only `-32602` on the versioned read permits one
 freshly signed v1 read, never a fallback for malformed results or refused
 authority. No new method or advertisement. The receiver uses monotonic age
 for expiry, source time for snapshot advisories and neither for outcomes.
+
+### Isolated held evidence (ADRs 0064–0065)
+
+Optional `roam.pending` is only `message/send` on the injected delegation
+profile, with the exact four-field ADR 0052 acceptance as input. On a fresh
+independent observer grant and current positive held evidence, return just
+that tuple plus `state: "confirmation-pending"`. This is a point-in-time
+observation, not a handle or authorization. Never include a question, choice,
+expiry, marker, caller-selected field or decision ID. Unavailable or stale
+evidence, denied grant or invalid projection yields `-32004` without
+indicating absence. Wrong profile, omitted adapter and malformed input use
+the ADR 0052 refusals. No worker demand, durable projection, implicit read
+of outcomes, execution permission, automatic answer, retry or advertisement.

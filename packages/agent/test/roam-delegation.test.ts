@@ -112,6 +112,9 @@ async function start(
   >["readOutcome"],
   controls?: NonNullable<AgentServerOptions["roamDelegation"]>["controls"],
   confirm?: NonNullable<AgentServerOptions["roamDelegation"]>["confirm"],
+  readPending?: NonNullable<
+    AgentServerOptions["roamDelegation"]
+  >["readPending"],
 ) {
   // Hold all three ports concurrently so fixture configs cannot collide.
   const held = await Promise.all(
@@ -167,6 +170,7 @@ async function start(
         ...(readOutcome ? { readOutcome } : {}),
         ...(controls ? { controls } : {}),
         ...(confirm ? { confirm } : {}),
+        ...(readPending ? { readPending } : {}),
       },
     }),
   });
@@ -1020,5 +1024,87 @@ it("ADR 0058 exact held confirmation: gated, isolated and redacted", async () =>
     });
   }
   expect(confirm).toHaveBeenCalledTimes(5);
+  expect(place).not.toHaveBeenCalled();
+});
+
+it("ADR 0065 independent held observation is passive, redacted and reauthorized at release", async () => {
+  const place = vi.fn<Place>(async (_, request) => accepted(request));
+  const input = accepted(newAttempt()),
+    body = wire(input, "roam.pending");
+  const projection = { ...input, state: "confirmation-pending" };
+  const read = vi.fn<
+    NonNullable<
+      NonNullable<AgentServerOptions["roamDelegation"]>["readPending"]
+    >
+  >(async () => ({ projection, authorizeRelease: () => true }));
+  const absent = await start(place, {}, read);
+  expect(
+    (await rpc(absent.delegation, body)).body,
+    "outcome adapter cannot enable pending reads",
+  ).toMatchObject(unauthorized);
+  const ports = await start(
+    place,
+    { spawnPolicy: parseSpawnPolicy("", "") },
+    undefined,
+    undefined,
+    undefined,
+    read,
+  );
+  expect(
+    (await plain(ports.ordinary, "/", body, headers(body))).body,
+    "ordinary loopback cannot inspect pending",
+  ).toMatchObject(unauthorized);
+  for (const port of [ports.observer, ports.relay])
+    expect((await rpc(port, body)).body).toMatchObject(unauthorized);
+  for (const method of ["message/stream", "tasks/get", "roam.pending"])
+    expect(
+      (await rpc(ports.delegation, wire(input, "roam.pending", method))).body,
+    ).toMatchObject(unauthorized);
+  for (const bad of [
+    newAttempt(),
+    { ...input, handle: randomUUID() },
+    { ...input, answer: false },
+  ])
+    expect(
+      (await rpc(ports.delegation, wire(bad, "roam.pending"))).body,
+    ).toMatchObject({ error: { code: -32602 } });
+  expect(read).not.toHaveBeenCalled();
+  const proof = headers(body);
+  expect(
+    (await rpc(ports.delegation, body, proof)).body,
+    "pending read needs no execution gate",
+  ).toMatchObject({
+    result: { message: { parts: [{ data: { result: projection } }] } },
+  });
+  expect(read).toHaveBeenCalledWith(peer.peerId, input, expect.any(Function));
+  expect(
+    (await rpc(ports.delegation, body, proof)).body,
+    "no replay",
+  ).toMatchObject(unauthorized);
+  const unavailable = {
+    error: { code: -32004, message: "Roam pending observation unavailable" },
+  };
+  for (const bad of [
+    { ...projection, state: "confirmed" },
+    { ...projection, handle: randomUUID() },
+    { ...projection, answer: false },
+    { ...projection, submission_id: "999999" },
+    { ...projection, session_id: randomUUID() },
+    { ...projection, attempt_id: randomUUID() },
+  ]) {
+    read.mockResolvedValueOnce({
+      projection: bad,
+      authorizeRelease: () => true,
+    });
+    expect(
+      (await rpc(ports.delegation, body)).body,
+      "mismatched or excessive pending evidence withheld",
+    ).toMatchObject(unavailable);
+  }
+  read.mockResolvedValueOnce({ projection, authorizeRelease: () => false });
+  expect(
+    (await rpc(ports.delegation, body)).body,
+    "withdrawn before release",
+  ).toMatchObject(unavailable);
   expect(place).not.toHaveBeenCalled();
 });

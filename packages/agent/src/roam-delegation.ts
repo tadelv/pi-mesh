@@ -158,12 +158,13 @@ export function confirmationRequest(value: unknown): RoamConfirmation {
 export const controls = ["roam.stop", "roam.abort", "roam.steer"] as const;
 export type Control = (typeof controls)[number];
 export type DedicatedSkill =
-  Control | "roam.confirm" | "roam.delegate" | "roam.outcome";
+  Control | "roam.confirm" | "roam.delegate" | "roam.outcome" | "roam.pending";
 export function dedicatedSkill(skill: string): skill is DedicatedSkill {
   return (
     skill === "roam.confirm" ||
     skill === "roam.delegate" ||
     skill === "roam.outcome" ||
+    skill === "roam.pending" ||
     controls.some((k) => k === skill)
   );
 }
@@ -195,4 +196,29 @@ export function controlReceipt(
       return { ...accepted, state };
   }
   throw Error("Unverified control receipt");
+}
+
+export function verifiedPending(
+  value: unknown,
+  expected: RoamDelegationAcceptance,
+) {
+  if (
+    exactObject(value, [
+      "delegation_id",
+      "attempt_id",
+      "session_id",
+      "submission_id",
+      "state",
+    ])
+  ) {
+    const { state, ...tuple } = value;
+    const accepted = delegationAcceptance(tuple, expected);
+    if (
+      state === "confirmation-pending" &&
+      accepted.session_id === expected.session_id &&
+      accepted.submission_id === expected.submission_id
+    )
+      return { ...accepted, state } as const;
+  }
+  throw Error("Unverified pending observation");
 }

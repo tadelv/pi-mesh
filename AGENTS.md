@@ -165,3 +165,18 @@ rather than inventing a shape that suits the code.
   on an insecure origin cannot sign with it, so execution requires TLS or
   loopback (ADR 0014). `--allow-insecure-execution` is the only exception
   and it stays off by default.
+
+## Roam orchestration and Overseer testing
+
+When coordinating this project's delegated work, use only the owner-designated Roam conversation
+as an authorized test origin for the Mesh Overseer workflow. Check for existing
+writers and pending human decisions before spawning. Match exact job, session
+and attempt references. A running process is not evidence of an active turn;
+check the outcome and independently verify artifacts. Never repeat an uncertain
+send or execution to recover status. A refusal is not authorization to bypass a gate.
+
+Continue approved work through verification without waiting for routine
+checkpoints. Resolve questions from the requirements, ADRs and relevant prior
+history first; for ambiguity, obtain independent council review. Ask the owner
+only for unresolved decisions or required approval. This does not grant remote
+control, opt in other sessions, authorize production changes or relax release gates.

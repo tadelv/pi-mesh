@@ -34,3 +34,20 @@ The originating Roam conversation owns its delegation records, not the current m
 5. Test the default and opt-out across idle, busy, explicitly stopped and reconnected origins. Prove one follow-up for a current actionable outcome by default, none for opt-out, stale outcomes or repeated progress, and no bypass of human approval.
 
 Open an ADR for any gap before implementing. Keep M6 limited to federation.
+
+## Post-canary work and test origin
+
+Vid authorized the current Phobos Roam coordination conversation as an Overseer
+test origin. Use real project delegations alongside isolated fixtures, not a
+blanket export or control grant. Record a denied or unavailable observation as
+such. The first receipt implementation job was running on Artemis while its
+`session.steer` was refused for lack of an active lease. Neither fact proves
+completion or authorizes another launch.
+
+Keep three signals distinct: an authenticated **input acceptance** receipt,
+an **explicit chat reply** and a correlated **delegation outcome**. Ordinary
+chat does not copy a model response or authorize a new turn on the source by
+default. A reply requires a verified return address and a new reverse grant
+check; until verified, select the exact recipient explicitly. Automatic
+continuation applies to delegation outcomes under ADR 0038, never recursively
+to replies. Include the [Overseer pane](roam-roadmap.md) in the M7 proofs.

@@ -98,11 +98,31 @@ export default defineFacet((host) => {
     submission: string;
     conversation: ConversationKey;
   };
+  type NoticeProof = {
+    submissionId: string;
+    requestId: string;
+    firstEntry: string;
+    firstAnswer: string;
+    entry: string;
+    answer: string;
+    text: string;
+    plugin: string;
+  };
+  let finishBusy: ((turn: Turn, ctx: Context) => Promise<boolean>) | undefined;
+  let completeNotice:
+    | ((
+        turn: Turn,
+        requestId: string,
+        ctx: Context,
+        check: () => Promise<boolean>,
+      ) => Promise<NoticeProof>)
+    | undefined;
   let publishHeld: ((active: boolean) => void) | undefined;
   let matches: ((turn: Turn, ctx: Context) => Promise<boolean>) | undefined;
   let aborted: ((turn: Turn, ctx: Context) => Promise<string>) | undefined;
   let applySteer: ((turn: Turn, ctx: Context) => Promise<string>) | undefined;
   let admitted: number | undefined;
+  let busyOrigin: number | undefined;
   const reports: { id: string; kind: string }[] = [];
   contribute(host, fixture.id("reporter"), (part) => {
     part.contribute(HarnessPlugins, [
@@ -174,8 +194,13 @@ export default defineFacet((host) => {
             description: "Hold the disposable test turn until stopped.",
             parameters: obj({}),
             execute: async (_args, api, context) => {
-              if (!admitted || api.conversationId !== admitted)
+              if (
+                holding ||
+                api.caller !== "model" ||
+                api.conversationId !== (admitted ?? busyOrigin)
+              )
                 throw forbidden("Not this task");
+              busyOrigin = undefined;
               holding = true;
               try {
                 await new Promise<void>((resolve, reject) => {
@@ -247,6 +272,23 @@ export default defineFacet((host) => {
       const held = self.writable<Turn | null>(null);
       return {
         held: () => self.derive([held], ([value]) => value),
+        finishBusy: async (turn, ctx) =>
+          finishBusy ? finishBusy(turn, ctx) : false,
+        completeNotice: async ({ requestId, ...turn }, ctx) => {
+          if (!completeNotice) throw forbidden("Not a ready test origin");
+          const consume = completeNotice;
+          completeNotice = undefined;
+          return consume(turn, requestId, ctx, async () =>
+            (await ctx.get(Claim, { session })).notice(
+              {
+                attempt: turn.attempt,
+                conversation: turn.conversation,
+                requestId,
+              },
+              ctx,
+            ),
+          );
+        },
         pending: async (turn, ctx) =>
           matches &&
           (await matches(turn, ctx)) &&
@@ -296,8 +338,11 @@ export default defineFacet((host) => {
             conversationId(conversation),
             ctx,
           );
-          if (!found) throw forbidden("Missing test conversation");
+          if (!open || !found) throw forbidden("Missing test conversation");
           const settled = await proof?.(ctx);
+          const queued =
+            (await open.durable.snapshot(InboxDoc, found.id, ctx))?.items
+              .length ?? 0;
           return found.commit(async (tx) => {
             const page = await tx.scanEntries(
               { conversationId: found.id, order: "descending" },
@@ -380,6 +425,7 @@ export default defineFacet((host) => {
                     marker: confirmation.marker!,
                   }
                 : {}),
+              queued: String(queued),
               inputs: String(inputs.length),
               answers: String(answers.length),
               submissionId:
@@ -409,6 +455,8 @@ export default defineFacet((host) => {
           if (grant === "denied") throw forbidden("Attempt not permitted");
 
           if (grant === "task") admitted = conversationId(conversation);
+          if (grant === "busy-origin")
+            busyOrigin = conversationId(conversation);
           const requestId = `mesh.fence-fixture:${attempt}`;
           const id = await opened.submit(
             conversation,
@@ -419,6 +467,7 @@ export default defineFacet((host) => {
                 completed: "A delegated attempt completed.",
                 failed: "A delegated attempt failed.",
                 task: "Report the isolated test decision.",
+                "busy-origin": "Hold the original local turn.",
               }[grant],
               author: {
                 kind: "plugin",
@@ -470,6 +519,130 @@ export default defineFacet((host) => {
               );
             publishHeld(!!pending);
           }
+          if (grant === "busy-origin") {
+            finishBusy = async (turn, ctx) => {
+              const finish = release;
+              if (!finish || !(await live(turn, ctx))) return false;
+              const found = await opened.durable.conversation(
+                conversationId(conversation),
+                ctx,
+              );
+              if (
+                !found ||
+                (await opened.durable.snapshot(InboxDoc, found.id, ctx))?.items
+                  .length ||
+                !finishBusy ||
+                release !== finish
+              )
+                return false;
+              finishBusy = undefined;
+              finish();
+              const first = await submission!.wait(ctx);
+              if (
+                first.type !== "input" ||
+                first.status !== "done" ||
+                first.requestId !== requestId ||
+                holding
+              )
+                return false;
+              completeNotice = async (original, notice, context, check) => {
+                if (
+                  !exact(original) ||
+                  holding ||
+                  notice === attempt ||
+                  (await opened.durable.snapshot(InboxDoc, found.id, context))
+                    ?.items.length
+                )
+                  throw forbidden("Not ready");
+                if (
+                  !(await check()) ||
+                  opened.closing ||
+                  !settings.value?.known ||
+                  settings.value.main !== conversation ||
+                  settings.value.ended
+                )
+                  throw forbidden("Notice not permitted");
+                const key = `mesh.fence-fixture:${notice}`;
+                const next = await opened.submit(
+                  conversation,
+                  {
+                    requestId: key,
+                    text: "A delegated attempt completed.",
+                    author: {
+                      kind: "plugin",
+                      plugin: fixture.name,
+                      name: "Verified trial",
+                    },
+                  },
+                  context,
+                );
+                const queued = await opened.durable.submission(next, context);
+                if (
+                  !queued ||
+                  (await queued.status(context)).status === "queued"
+                )
+                  throw forbidden("Queued notice");
+                const second = await queued.wait(context);
+                if (
+                  second.type !== "input" ||
+                  second.status !== "done" ||
+                  second.requestId !== key ||
+                  second.conversationId !== first.conversationId ||
+                  second.id === id ||
+                  second.answer === first.answer ||
+                  second.entry === first.entry ||
+                  (await opened.durable.snapshot(InboxDoc, found.id, context))
+                    ?.items.length
+                )
+                  throw forbidden("Unverified notice");
+                return found.commit(async (tx) => {
+                  const page = await tx.scanEntries(
+                    { conversationId: found.id, order: "descending" },
+                    50,
+                  );
+                  const inputs = page.items.filter((e) => inputAuthor(e));
+                  const answers = page.items.filter(
+                    (e) => e.model?.[0]?.role === "assistant",
+                  );
+                  if (
+                    page.next ||
+                    inputs.length !== 2 ||
+                    inputs[0]?.id !== second.entry ||
+                    inputs[1]?.id !== first.entry ||
+                    answers[0]?.id !== second.answer ||
+                    answers[1]?.id !== first.answer
+                  )
+                    throw forbidden("Wrong entries");
+                  const msg = inputs[0].model?.[0],
+                    author = inputAuthor(inputs[0]);
+                  const part =
+                    msg?.role === "user" &&
+                    Array.isArray(msg.content) &&
+                    msg.content.length === 2
+                      ? msg.content[1]
+                      : undefined;
+                  if (
+                    author?.kind !== "plugin" ||
+                    author.plugin !== fixture.name ||
+                    part?.type !== "text" ||
+                    part.text !== "A delegated attempt completed."
+                  )
+                    throw forbidden("Missing author or text");
+                  return {
+                    submissionId: String(next),
+                    requestId: key,
+                    firstEntry: String(first.entry),
+                    firstAnswer: String(first.answer),
+                    entry: String(second.entry),
+                    answer: String(second.answer),
+                    text: part.text,
+                    plugin: author.plugin,
+                  };
+                }, context);
+              };
+              return true;
+            };
+          }
           aborted = async (turn, context) => {
             const status = await submission!.status(context);
             if (!exact(turn) || status.status !== "unanswered" || holding)
@@ -500,45 +673,46 @@ export default defineFacet((host) => {
             }, context);
             return inputs ? status.reason : "unexpected inputs";
           };
-          applySteer = async (turn, context) => {
-            if (!(await live(turn, context)) || !release)
-              throw forbidden("Not active");
-            const finish = release;
-            const steering = `${requestId}:steer`;
-            const next = await opened.submit(
-              conversation,
-              {
-                text: "Apply the isolated correction.",
-                requestId: steering,
-                author: {
-                  kind: "plugin",
-                  plugin: fixture.name,
-                  name: "Approved correction",
+          if (grant === "task")
+            applySteer = async (turn, context) => {
+              if (!(await live(turn, context)) || !release)
+                throw forbidden("Not active");
+              const finish = release;
+              const steering = `${requestId}:steer`;
+              const next = await opened.submit(
+                conversation,
+                {
+                  text: "Apply the isolated correction.",
+                  requestId: steering,
+                  author: {
+                    kind: "plugin",
+                    plugin: fixture.name,
+                    name: "Approved correction",
+                  },
+                  whenBusy: "steer",
                 },
-                whenBusy: "steer",
-              },
-              context,
-            );
-            if (!holding || finish !== release || next === id)
-              throw forbidden("Lost held turn");
-            finish();
-            const original = await submission!.wait(context);
-            const correction = await (
-              await opened.durable.submission(next, context)
-            )?.wait(context);
-            if (
-              original.type !== "input" ||
-              original.status !== "done" ||
-              correction?.type !== "input" ||
-              correction.status !== "done" ||
-              correction.requestId !== steering ||
-              correction.conversationId !== original.conversationId ||
-              original.answer !== correction.answer ||
-              original.entry === correction.entry
-            )
-              throw forbidden("No shared answer");
-            return String(next);
-          };
+                context,
+              );
+              if (!holding || finish !== release || next === id)
+                throw forbidden("Lost held turn");
+              finish();
+              const original = await submission!.wait(context);
+              const correction = await (
+                await opened.durable.submission(next, context)
+              )?.wait(context);
+              if (
+                original.type !== "input" ||
+                original.status !== "done" ||
+                correction?.type !== "input" ||
+                correction.status !== "done" ||
+                correction.requestId !== steering ||
+                correction.conversationId !== original.conversationId ||
+                original.answer !== correction.answer ||
+                original.entry === correction.entry
+              )
+                throw forbidden("No shared answer");
+              return String(next);
+            };
           proof = async (context) => {
             const record = await submission!.wait(context);
             if (record.type !== "input" || record.status !== "done")

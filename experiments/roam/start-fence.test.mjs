@@ -246,6 +246,7 @@ for (const terminal of [true, false])
               audit,
               {
                 outcome: "unknown",
+                queued: "0",
                 inputs: "1",
                 answers: "1",
                 text: "A delegated attempt needs input.",

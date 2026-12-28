@@ -388,3 +388,20 @@ Staging the inert facet in the protected copy failed the automatic-start
 refusal clause. Disabling process observation failed the positive-control
 fork assertion. The ordinary isolated suite passed 52 cases. No OS policy,
 production store, live plugin, broken-load transition or Apply was exercised.
+
+## ADR 0068 — real busy to ready
+
+On the sole-writer scripted origin, one worker held the original submission.
+An independently seeded completion became pending outside its inbox. After
+the original tool finished normally, the same watcher saw actual `busy`,
+`idle`, `idle` across its deferral and both eligibility checks. The fixed
+notice on that same worker had a different verified submission and distinct
+input/answer entries. No new start or delivery after restart. A separate
+post-reservation refusal left one original input, zero queued inputs and
+`unknown` without retry. This is not a shared-worker atomic idle gate.
+
+Review narrowed the special grant to the initial `hold_test`, excluded
+steering, checked denied queues and added ordinary-task negative controls.
+Scratch changes admitting ordinary tasks, ignoring the separate grant and
+reusing the answer ID failed their named clauses. The new queue count first
+broke two older exact audit comparisons; both now require zero explicitly.

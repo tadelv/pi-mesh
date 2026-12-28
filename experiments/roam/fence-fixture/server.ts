@@ -71,11 +71,45 @@ export default defineFacet((host) => {
         deadline: number;
       }
     | undefined;
+  let original:
+    | {
+        session: SessionId;
+        attempt: string;
+        conversation: string;
+        peer: string;
+        worker: unknown;
+      }
+    | undefined;
   host.serve(
     Claim,
     ({ session }, _principal, _admitted, self) => {
       const runtime = self.registry(ServerRuntime);
       return {
+        notice: async ({ attempt, conversation, requestId }, ctx) => {
+          const slot = original;
+          if (
+            !slot ||
+            slot.session !== session ||
+            slot.attempt !== attempt ||
+            slot.conversation !== conversation ||
+            !ctx.incarnation ||
+            slot.worker !== ctx.incarnation ||
+            ctx.incarnation !== runtime.value.currentWorker(session) ||
+            sealed
+          )
+            return false;
+          original = undefined;
+          const authority = await ctx.get(Authority, {});
+          const allowed = await authority.check(
+            { session, conversation, peer: slot.peer, attempt: requestId },
+            ctx,
+          );
+          return (
+            !sealed &&
+            ctx.incarnation === runtime.value.currentWorker(session) &&
+            allowed === "completed"
+          );
+        },
         consume: async ({ attempt, conversation }, ctx) => {
           if (
             !ctx.incarnation ||
@@ -96,11 +130,15 @@ export default defineFacet((host) => {
             { session, conversation, attempt, peer: current.peer },
             ctx,
           );
-          return !sealed &&
-            ctx.incarnation === runtime.value.currentWorker(session) &&
-            performance.now() < current.deadline
-            ? allowed
-            : "denied";
+          if (
+            sealed ||
+            ctx.incarnation !== runtime.value.currentWorker(session) ||
+            performance.now() >= current.deadline
+          )
+            return "denied";
+          if (allowed === "busy-origin")
+            original = { ...current, worker: ctx.incarnation };
+          return allowed;
         },
       };
     },

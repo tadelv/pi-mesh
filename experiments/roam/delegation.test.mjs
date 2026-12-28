@@ -789,6 +789,19 @@ test(
       i++
     )
       await wait(25);
+    await host.root(async (ctx) => {
+      const task = await ctx.get(Placement, { session: host.session });
+      assert.equal(
+        await task.finishBusy(turn, ctx),
+        false,
+        "ordinary task cannot release as busy-origin",
+      );
+      await assert.rejects(
+        task.completeNotice({ ...turn, requestId: randomUUID() }, ctx),
+        /Not a ready test origin/,
+        "ordinary task cannot request a local notice",
+      );
+    });
     const worker = host.currentWorker(host.session);
     assert.ok(
       worker && (await active()),
@@ -901,3 +914,224 @@ test(
     );
   },
 );
+
+for (const permitted of [true, false])
+  test(
+    `ADR 0068 real busy to ready: ${permitted ? "one verified notice" : "notice grant denied"}`,
+    { timeout: 20000 },
+    async (t) => {
+      const peer = randomUUID(),
+        attempt = randomUUID();
+      let allowed,
+        claims = 0;
+      const host = await makeHost(
+        t,
+        async (target) => {
+          if (
+            target.session !== host.session ||
+            target.conversation !== host.conversation ||
+            target.peer !== peer
+          )
+            return "denied";
+          if (target.attempt === attempt) return "busy-origin";
+          claims++;
+          if (!permitted || target.attempt !== allowed) return "denied";
+          allowed = undefined;
+          return "completed";
+        },
+        ["\u0001call hold_test {}", "Original settled", "Notice settled"],
+      );
+      const { session, conversation } = host;
+      const scope = { originSessionId: session, conversationId: conversation };
+      const use = (fn) =>
+        host.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+      const ref = await use(async (store) => {
+        const { attempt: row } = await store.create({
+          requestId: randomUUID(),
+          peerId: peer,
+          assignment: "Recorded sibling work",
+        });
+        return { delegationId: row.delegationId, attemptId: row.attemptId };
+      });
+      const binding = {
+        ...ref,
+        peerId: peer,
+        sessionId: randomUUID(),
+        submissionId: "3",
+      };
+      await use((store) => store.bind(binding));
+      const read = async () => ({
+        ...binding,
+        revision: 1,
+        outcome: { kind: "completed" },
+      });
+      const notice = () => use((store) => store.currentNotification(ref));
+      let proof,
+        pending,
+        calls = 0;
+      await host.root(async (ctx) => {
+        const fence = await ctx.get(Fence, {});
+        assert.equal(
+          await fence.reserve({ peer, attempt, session, conversation }, ctx),
+          true,
+        );
+        const placement = await ctx.get(Placement, { session });
+        const ack = await placement.place({ conversation, attempt }, ctx);
+        const worker = host.currentWorker(session);
+        assert.ok(worker);
+        const turn = { attempt, conversation, submission: ack.submissionId };
+        const active = () => placement.active(turn, ctx);
+        const reported = async () => (await host.root(host.inspect)).turn;
+        for (
+          let i = 0;
+          i < 60 && (!(await active()) || (await reported()) !== "busy");
+          i++
+        )
+          await wait(25);
+        assert.equal(await active(), true, "original real tool is held");
+        await assert.rejects(
+          placement.steer(turn, ctx),
+          /Not active/,
+          "busy origin has no steering grant",
+        );
+        const states = [];
+        const result = await watchContinuation(
+          async (pass) => {
+            const value = await use(pass);
+            if (states.length === 1) {
+              assert.equal(
+                value,
+                "busy",
+                "defer the fixed notice until the actual held turn finishes",
+              );
+              pending = await notice();
+              assert.equal(pending.state, "pending");
+              assert.equal(calls, 0, "no call to the original busy worker");
+              assert.equal(
+                await placement.finishBusy(
+                  { ...turn, submission: "999999" },
+                  ctx,
+                ),
+                false,
+                "wrong original submission cannot release held turn",
+              );
+              assert.equal(
+                await placement.finishBusy(turn, ctx),
+                true,
+                "original settled with no queued input",
+              );
+              for (let i = 0; i < 60 && (await reported()) !== "idle"; i++)
+                await wait(25);
+              assert.equal(
+                await reported(),
+                "idle",
+                "real original main now idle",
+              );
+            }
+            return value;
+          },
+          scope,
+          read,
+          async () => {
+            assert.equal(host.currentWorker(session), worker);
+            const state = await reported();
+            states.push(state);
+            if (state === "busy" && (await active())) return "busy";
+            return state === "idle" ? "ready" : "revoked";
+          },
+          async (offer) => {
+            calls++;
+            if (
+              offer.requestId !== pending.requestId ||
+              offer.originSessionId !== session ||
+              offer.conversationId !== conversation ||
+              offer.notice !== "A delegated attempt completed."
+            )
+              throw Error("wrong offer");
+            allowed = offer.requestId;
+            proof = await placement.completeNotice(
+              { ...turn, requestId: offer.requestId },
+              ctx,
+            );
+            return {
+              session,
+              conversation,
+              requestId: offer.requestId,
+              submissionId: proof.submissionId,
+            };
+          },
+          new AbortController().signal,
+          ref,
+        );
+        assert.deepEqual(
+          states,
+          ["busy", "idle", "idle"],
+          "fresh ready observations before reservation and actual handoff",
+        );
+        assert.equal(claims, 1, "one independent worker notice check");
+        assert.equal(calls, 1, "one handoff attempted after busy");
+        assert.equal(
+          result,
+          permitted ? "accepted" : "unknown",
+          "refused post-reservation notice is not reported as accepted",
+        );
+        if (permitted) {
+          assert.equal(proof.text, "A delegated attempt completed.");
+          assert.equal(proof.plugin, "mesh.fence-fixture");
+          assert.equal(
+            proof.requestId,
+            `mesh.fence-fixture:${pending.requestId}`,
+          );
+          assert.notEqual(proof.submissionId, turn.submission);
+          assert.equal(
+            new Set([
+              proof.firstEntry,
+              proof.firstAnswer,
+              proof.entry,
+              proof.answer,
+            ]).size,
+            4,
+            "original and notice have distinct committed input and answer IDs",
+          );
+        } else {
+          assert.equal(proof, undefined);
+          const audit = await placement.audit({ conversation }, ctx);
+          assert.equal(audit.queued, "0", "denied grant left no queued notice");
+          assert.equal(
+            audit.inputs,
+            "1",
+            "denied worker grant placed no second input",
+          );
+        }
+        await assert.rejects(
+          placement.completeNotice(
+            { ...turn, requestId: pending.requestId },
+            ctx,
+          ),
+          /Not a ready test origin/,
+          "no second handoff after consumption",
+        );
+      });
+      await host.restart();
+      assert.equal(
+        await watchContinuation(
+          use,
+          scope,
+          read,
+          async () => "ready",
+          async () => {
+            calls++;
+          },
+          new AbortController().signal,
+          ref,
+        ),
+        "not-reserved",
+      );
+      assert.deepEqual(await notice(), {
+        ...pending,
+        state: permitted ? "accepted" : "unknown",
+      });
+      assert.equal(calls, 1, "restart cannot submit again");
+      assert.deepEqual(host.starts, [session]);
+    },
+  );

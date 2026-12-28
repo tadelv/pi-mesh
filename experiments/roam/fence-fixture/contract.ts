@@ -53,13 +53,27 @@ const turn = {
   conversation: ConversationKey,
 };
 export const Placement = fixture.remote("placement", {
-  version: 2,
+  version: 3,
   state: { held: nullable(obj(turn)) },
   ticks: { read: { gives: ["held"] } },
   params: { session: SessionId },
   hostAddress: ({ session }) => Session({ session }),
   admission: obj({}),
   methods: {
+    finishBusy: method(obj(turn), bool()),
+    completeNotice: method(
+      obj({ ...turn, requestId: str() }),
+      obj({
+        submissionId: str(),
+        requestId: str(),
+        firstEntry: str(),
+        firstAnswer: str(),
+        entry: str(),
+        answer: str(),
+        text: str(),
+        plugin: str(),
+      }),
+    ),
     pending: method(obj(turn), nullable(str())),
     answer: method(obj({ ...turn, handle: str(), value: bool() }), bool()),
     active: method(
@@ -85,6 +99,7 @@ export const Placement = fixture.remote("placement", {
         outcome: str(),
         confirmed: opt(str()),
         marker: opt(str()),
+        queued: str(),
         inputs: str(),
         answers: str(),
         submissionId: str(),
@@ -111,13 +126,22 @@ const Assignment = oneOf(
   "completed",
   "failed",
   "task",
+  "busy-origin",
 );
 export const Claim = fixture.remote("claim", {
-  version: 1,
+  version: 2,
   params: { session: SessionId },
   hostAddress: () => Server(),
   admission: obj({}),
   methods: {
+    notice: method(
+      obj({
+        attempt: reference.attempt,
+        conversation: ConversationKey,
+        requestId: str(),
+      }),
+      bool(),
+    ),
     consume: method(
       obj({ attempt: reference.attempt, conversation: ConversationKey }),
       Assignment,

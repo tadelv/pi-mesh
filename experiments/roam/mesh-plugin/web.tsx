@@ -265,6 +265,15 @@ type Report = {
   worker: string;
   observed: string;
   more: boolean;
+  moreNotifications: boolean;
+  notifications: {
+    delegation: string;
+    attempt: string;
+    revision: number;
+    outcome: string;
+    decision?: string;
+    delivery: string;
+  }[];
   attempts: {
     delegation: string;
     attempt: string;
@@ -486,6 +495,31 @@ function OverseerView({ session }: { session: SessionId }) {
           </button>
           <output>{sharing}</output>
           <h4>Delegations · conversation {snapshot.local.main}</h4>
+          {snapshot.local.notifications.length > 0 && (
+            <section>
+              <h5>Recorded outcomes · not live</h5>
+              <ul>
+                {snapshot.local.notifications.map((n) => (
+                  <li key={`${n.delegation}:${n.attempt}:${n.revision}`}>
+                    <strong>{n.outcome}</strong>
+                    {n.decision && <> · Decision {n.decision}</>}
+                    <br />
+                    Attempt {n.attempt} · revision {n.revision}
+                    <br />
+                    Follow-up: {n.delivery}
+                    {n.delivery === "accepted"
+                      ? " (input only)"
+                      : n.delivery === "reserved" || n.delivery === "unknown"
+                        ? " · do not retry"
+                        : ""}
+                  </li>
+                ))}
+              </ul>
+              {snapshot.local.moreNotifications && (
+                <p>Showing only the first 50 notifications.</p>
+              )}
+            </section>
+          )}
           {!snapshot.local.attempts.length && <p>No recorded delegations.</p>}
           {snapshot.local.attempts.map((row) => (
             <details key={row.attempt}>

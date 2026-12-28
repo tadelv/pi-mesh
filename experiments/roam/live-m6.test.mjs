@@ -1629,12 +1629,53 @@ test(
         );
       const marker = `Scoped assignment ${randomUUID()}`;
       const { attempt } = await create(initial.main, marker);
-      await create(
+      const { attempt: other } = await create(
         "other-conversation",
         "Never show this unrelated assignment",
       );
+      const decision = randomUUID();
+      for (const row of [attempt, other])
+        await server.host.root(async (ctx) => {
+          const store = attemptsForOrigin(ctx, async () => ({
+            originSessionId: side.session,
+            conversationId: row.conversationId,
+          }));
+          const receipt = {
+            peerId: row.peerId,
+            delegationId: row.delegationId,
+            attemptId: row.attemptId,
+            sessionId: randomUUID(),
+            submissionId: randomUUID(),
+          };
+          await store.bind(receipt);
+          for (const revision of [1, 2])
+            await store.reviseOutcome({
+              ...receipt,
+              revision,
+              outcome: { kind: "input-required", requestId: decision },
+            });
+        }, c);
       const assertScope = async () => {
         const report = await snapshot();
+        assert.deepEqual(
+          report.notifications,
+          [
+            {
+              delegation: attempt.delegationId,
+              attempt: attempt.attemptId,
+              outcome: "input-required",
+              decision,
+              revision: 1,
+              delivery: "pending",
+            },
+          ],
+          "only the originating conversation sees its decision once, without consuming it",
+        );
+        assert.equal(
+          report.attempts[0].revision,
+          2,
+          "latest observation is independent of notification revision",
+        );
         assert.deepEqual(
           report.attempts.map((row) => [
             row.assignment,

@@ -58,3 +58,14 @@ session can choose **Share one snapshot**. This publishes only the worker
 state, conversation IDs, turn states and times to all approved observer peers
 for at most 15 seconds. The pane refreshes reads, never shares automatically.
 No observation is a control grant. Withdraw to invalidate the export.
+
+## Conversation records
+
+The owner-only **Mesh Overseer** snapshot shows the current main conversation's
+first 50 attempts and first 50 recorded notifications independently. A later
+revision of the same decision does not add another notification. Follow-up
+state describes delivery to the origin, not success at the destination.
+`pending` is outside the worker inbox; `reserved` and `unknown` must not be
+retried. `accepted` is evidence of input acceptance, not an answer. Reads do
+not consume notifications. These records are never sent by **Share one
+snapshot**. There is no live execution or continuation adapter in this package.

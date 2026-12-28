@@ -208,9 +208,9 @@ export default defineFacet((host) => {
                   )
                 : [],
           }));
-          const page = share
+          const store = share
             ? undefined
-            : await attemptsForOrigin(ctx, async () => {
+            : attemptsForOrigin(ctx, async () => {
                 const current = await check();
                 if (
                   current.bridge !== bridge ||
@@ -219,7 +219,19 @@ export default defineFacet((host) => {
                 )
                   return null;
                 return { originSessionId: session, conversationId: main };
-              }).list();
+              });
+          const page = await store?.list();
+          const notices = await store?.listNotifications();
+          const notifications = (notices?.rows ?? []).map((row) => ({
+            delegation: row.delegationId,
+            attempt: row.attemptId,
+            revision: row.revision,
+            outcome: row.outcome.kind,
+            delivery: row.state,
+            ...(row.outcome.kind === "input-required"
+              ? { decision: row.outcome.requestId }
+              : {}),
+          }));
           const attempts = (page?.rows ?? []).map((row) => ({
             delegation: row.delegationId,
             attempt: row.attemptId,
@@ -270,6 +282,8 @@ export default defineFacet((host) => {
           return {
             published,
             attempts,
+            notifications,
+            moreNotifications: notices?.next !== undefined,
             more: page?.next !== undefined,
             main,
             worker,
@@ -282,11 +296,26 @@ export default defineFacet((host) => {
       };
       return {
         snapshot: async (_input, ctx) => {
-          const { main, worker, runs, observed, attempts, more } = await read(
-            ctx,
-            false,
-          );
-          return { main, worker, runs, observed, attempts, more };
+          const {
+            main,
+            worker,
+            runs,
+            observed,
+            attempts,
+            more,
+            notifications,
+            moreNotifications,
+          } = await read(ctx, false);
+          return {
+            main,
+            worker,
+            runs,
+            observed,
+            attempts,
+            more,
+            notifications,
+            moreNotifications,
+          };
         },
         share: async (_input, ctx) => (await read(ctx, true)).published,
         observe: async (_input, ctx) => {

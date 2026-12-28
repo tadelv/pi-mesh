@@ -75,3 +75,25 @@ control, decision answers and unattended operation remain separate work.
 preauthorized boolean choices over the isolated binding. ADRs 0056–0058
 add bounded busy deferral and a custom held confirmation. No standing grant,
 remote pending discovery, general session control or production activation.
+
+## Native delegation evidence — M7.6 read-only slice
+
+The owner-only Mesh Overseer pane now separates recorded assignments and
+notifications, roster-authorized links, and expiring remote observations.
+Only the existing participation-checked navigation result supplies links.
+A recorded destination session string is not a workspace address or evidence
+of a current run. Uncertain dispatch warns against retry even when collapsed.
+No new contract, export, execution or approval control.
+
+Packaged Chromium seeded 52 attempts and 51 outcomes, including the same
+session string across peers and a visible notification whose attempt was
+outside its page. Verified separate first-50 warnings, exact delegation IDs,
+no controls or links on records, navigation without a shared run, wrapping a
+long assignment at phone width, clearing on simulated page hide and local
+history without links after withdrawal. Adding a fake assignment link to the
+scratch package failed the recorded-evidence clause. Both packaged cases and
+plugin typecheck passed. The transport tree also passed build, typecheck,
+lint, formatting, 910 workspace tests (4 skipped) and 33 browser tests.
+
+This is not a live action panel. Further work includes authority-preserving
+remote status, scope-aware paging and trusted controls under ADR 0046.

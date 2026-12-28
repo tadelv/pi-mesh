@@ -347,6 +347,7 @@ function OverseerView({ session }: { session: SessionId }) {
     pending?: number;
     hosts?: NavigationHost[];
     remote?: RemoteStatus[];
+    checked?: number;
   }>();
   const [sharing, setSharing] = useState("");
   const [message, setMessage] = useState("Checking session access…");
@@ -355,10 +356,12 @@ function OverseerView({ session }: { session: SessionId }) {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stale: ReturnType<typeof setTimeout> | undefined;
+    let expiry: ReturnType<typeof setTimeout> | undefined;
     let reading: AbortController | undefined;
     const clear = () => {
       clearTimeout(timer);
       clearTimeout(stale);
+      clearTimeout(expiry);
       reading?.abort();
       setSnapshot(undefined);
     };
@@ -375,29 +378,50 @@ function OverseerView({ session }: { session: SessionId }) {
         const [local, pending, observation] = await Promise.all([
           api.snapshot({}, ctx),
           requests?.count({}, ctx).catch(() => undefined),
-
-          api.observe({}, ctx).catch(() => undefined),
+          // Remote unavailability must not invalidate an authorized local snapshot.
+          api
+            .observe(
+              {},
+              withAbortSignal(
+                AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+                BACKGROUND_CONTEXT,
+              ),
+            )
+            .catch(() => undefined),
         ]);
         if (controller.signal.aborted || disposed) return;
+        if (ctx.abortSignal?.aborted) throw Error("Expired observation");
         const hosts = observation?.hosts,
           remote = observation?.status;
         const elapsed = performance.now() - started;
-        let lifetime = 15000;
+        const lifetime = 15000 - elapsed;
+        if (lifetime <= 0) throw Error("Expired observation");
+        let remaining = lifetime;
         const fresh = remote?.map((h) => ({
           ...h,
           rows: h.rows.filter((r) => r.remaining > elapsed),
         }));
         for (const h of fresh ?? []) {
           for (const row of h.rows)
-            lifetime = Math.min(lifetime, row.remaining - elapsed);
+            remaining = Math.min(remaining, row.remaining - elapsed);
         }
         setSnapshot({
           local,
-          ...(fresh ? { remote: fresh } : {}),
+          ...(fresh ? { remote: fresh, checked: Date.now() } : {}),
           ...(pending === undefined ? {} : { pending }),
           ...(hosts ? { hosts } : {}),
         });
         clearTimeout(stale);
+        clearTimeout(expiry);
+        if (remaining < lifetime)
+          expiry = setTimeout(() => {
+            if (controller.signal.aborted || disposed) return;
+            setSnapshot((previous) =>
+              previous?.remote === fresh && previous
+                ? { ...previous, remote: [] }
+                : previous,
+            );
+          }, remaining);
         stale = setTimeout(() => {
           setSnapshot(undefined);
           setMessage("Observation expired.");
@@ -494,106 +518,157 @@ function OverseerView({ session }: { session: SessionId }) {
             Share one snapshot
           </button>
           <output>{sharing}</output>
-          <h4>Delegations · conversation {snapshot.local.main}</h4>
-          {snapshot.local.notifications.length > 0 && (
-            <section>
-              <h5>Recorded outcomes · not live</h5>
-              <ul>
-                {snapshot.local.notifications.map((n) => (
-                  <li key={`${n.delegation}:${n.attempt}:${n.revision}`}>
-                    <strong>{n.outcome}</strong>
-                    {n.decision && <> · Decision {n.decision}</>}
-                    <br />
-                    Attempt {n.attempt} · revision {n.revision}
-                    <br />
-                    Follow-up: {n.delivery}
-                    {n.delivery === "accepted"
-                      ? " (input only)"
-                      : n.delivery === "reserved" || n.delivery === "unknown"
-                        ? " · do not retry"
-                        : ""}
-                  </li>
-                ))}
-              </ul>
-              {snapshot.local.moreNotifications && (
-                <p>Showing only the first 50 notifications.</p>
-              )}
-            </section>
-          )}
-          {!snapshot.local.attempts.length && <p>No recorded delegations.</p>}
-          {snapshot.local.attempts.map((row) => (
-            <details key={row.attempt}>
-              <summary>
-                {row.outcome ??
-                  (row.dispatch === "bound"
-                    ? "Outcome unknown"
-                    : row.dispatch)}{" "}
-                · {row.peer}
-              </summary>
-              <p>{row.assignment}</p>
-              <p>
-                {row.continuation} · {row.dispatch}
-              </p>
-              <p>
-                Delegation {row.delegation}
-                <br />
-                Attempt {row.attempt}
-              </p>
-              {row.session && (
-                <p>
-                  Session {row.session}
-                  <br />
-                  Submission {row.submission}
-                  {row.job && (
-                    <>
+          <section aria-label="Recorded delegations">
+            <h4>Delegations · conversation {snapshot.local.main}</h4>
+            <p>
+              Recorded here, not a live check. Worker activity does not
+              establish an outcome.
+            </p>
+            {snapshot.local.notifications.length > 0 && (
+              <details>
+                <summary>
+                  Recorded outcomes · {snapshot.local.notifications.length}
+                  {snapshot.local.moreNotifications ? "+" : ""} · not live
+                </summary>
+                <ul>
+                  {snapshot.local.notifications.map((n) => (
+                    <li key={`${n.delegation}:${n.attempt}:${n.revision}`}>
+                      <strong>{n.outcome}</strong>
+                      {n.decision && <> · Decision {n.decision}</>}
                       <br />
-                      Job {row.job}
-                    </>
-                  )}
-                </p>
-              )}
-              {row.revision !== undefined && (
-                <p>Recorded revision {row.revision} · not a live check</p>
-              )}
-              {row.dispatch === "uncertain" && (
-                <p>Dispatch unconfirmed. Do not retry.</p>
-              )}
-            </details>
-          ))}
-          {snapshot.local.more && <p>Showing only the first 50 attempts.</p>}
-          <h4>Other hosts</h4>
-          {snapshot.hosts === undefined ? (
-            <p>Navigation unavailable. Check participation.</p>
-          ) : snapshot.hosts.length === 0 ? (
-            <p>No configured hosts.</p>
-          ) : (
-            snapshot.hosts.map((h) => (
-              <section key={h.peer}>
-                <strong>{h.peer}</strong>
-                {!h.available ? (
-                  <p>Host unavailable</p>
-                ) : h.sessions.length === 0 ? (
-                  <p>No exported Roam sessions</p>
-                ) : (
-                  <ul>
-                    {h.sessions.map((row) => (
-                      <li key={row.session}>
-                        {row.href ? (
-                          <a href={row.href} target="_blank" rel="noreferrer">
-                            {row.title}
-                          </a>
-                        ) : (
-                          row.title
-                        )}{" "}
-                        · {row.session} ·{" "}
-                        {remoteState(snapshot.remote, h.peer, row.session)}
-                      </li>
-                    ))}
-                  </ul>
+                      Delegation {n.delegation}
+                      <br />
+                      Attempt {n.attempt} · revision {n.revision}
+                      <br />
+                      Follow-up: {n.delivery}
+                      {n.delivery === "accepted"
+                        ? " (input only)"
+                        : n.delivery === "reserved" || n.delivery === "unknown"
+                          ? " · do not retry"
+                          : ""}
+                    </li>
+                  ))}
+                </ul>
+                {snapshot.local.moreNotifications && (
+                  <p>Showing only the first 50 notifications.</p>
                 )}
-              </section>
-            ))
-          )}
+              </details>
+            )}
+            {!snapshot.local.attempts.length && <p>No recorded delegations.</p>}
+            {snapshot.local.attempts.map((row) => (
+              <details
+                data-mesh-attempt=""
+                key={JSON.stringify([row.delegation, row.attempt])}
+              >
+                <summary>
+                  {row.outcome ??
+                    (row.dispatch === "bound"
+                      ? "Outcome unknown"
+                      : row.dispatch)}{" "}
+                  · {row.peer}{" "}
+                  {row.dispatch === "uncertain" && "· Do not retry"}
+                </summary>
+                <p>
+                  Assignment: <bdi>{row.assignment}</bdi>
+                </p>
+                <p>
+                  Follow-up: {row.continuation} · Dispatch: {row.dispatch}
+                </p>
+                <p>
+                  Delegation {row.delegation}
+                  <br />
+                  Attempt {row.attempt}
+                </p>
+                {row.session && (
+                  <p>
+                    Session {row.session}
+                    <br />
+                    Submission {row.submission}
+                    {row.job && (
+                      <>
+                        <br />
+                        Job {row.job}
+                      </>
+                    )}
+                  </p>
+                )}
+                {row.revision !== undefined && (
+                  <p>Recorded revision {row.revision} · not a live check</p>
+                )}
+                {row.dispatch === "uncertain" && (
+                  <p>Dispatch unconfirmed. Do not retry.</p>
+                )}
+              </details>
+            ))}
+            {snapshot.local.more && <p>Showing only the first 50 attempts.</p>}
+          </section>
+          <section aria-label="Authorized navigation">
+            <h4>Open on the owning host</h4>
+            <p>
+              Exported sessions only. These links are not delegation bindings.
+            </p>
+            {snapshot.hosts === undefined ? (
+              <p>Navigation unavailable. Check participation.</p>
+            ) : snapshot.hosts.length === 0 ? (
+              <p>No configured hosts.</p>
+            ) : (
+              snapshot.hosts.map((h) => (
+                <section key={h.peer}>
+                  <strong>{h.peer}</strong>
+                  {!h.available ? (
+                    <p>Host unavailable</p>
+                  ) : h.sessions.length === 0 ? (
+                    <p>No exported Roam sessions</p>
+                  ) : (
+                    <ul>
+                      {h.sessions.map((row) => (
+                        <li key={row.session}>
+                          {row.href ? (
+                            <a href={row.href} target="_blank" rel="noreferrer">
+                              {row.title}
+                            </a>
+                          ) : (
+                            row.title
+                          )}{" "}
+                          · {row.session}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              ))
+            )}
+          </section>
+          <section aria-label="Current observations">
+            <h4>Remote observations</h4>
+            {snapshot.checked !== undefined && (
+              <p>
+                Checked {new Date(snapshot.checked).toLocaleTimeString()} ·
+                shared reports expire within 15 seconds.
+              </p>
+            )}
+            {!snapshot.remote?.length ? (
+              <p>No current observations.</p>
+            ) : (
+              snapshot.hosts?.map(
+                (h) =>
+                  h.available &&
+                  h.sessions.length > 0 && (
+                    <section key={h.peer}>
+                      <strong>{h.peer}</strong>
+                      <ul>
+                        {h.sessions.map((row) => (
+                          <li key={row.session}>
+                            {row.title} · {row.session} ·{" "}
+                            {remoteState(snapshot.remote, h.peer, row.session)}
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  ),
+              )
+            )}
+          </section>
         </>
       )}
     </section>

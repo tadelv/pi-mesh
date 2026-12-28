@@ -441,7 +441,7 @@ async function setConfig(host, other, side) {
   );
 }
 
-async function browserLink(source, remote) {
+async function browserLink(source, remote, history) {
   const page = await Browser.start();
   try {
     await page.size(DESKTOP);
@@ -506,6 +506,22 @@ async function browserLink(source, remote) {
           `document.querySelector('[aria-label="Mesh Overseer"]')?.textContent.includes('run state not shared')`,
         ),
     );
+    const recorded = `document.querySelector('[aria-label="Recorded delegations"]')`;
+    await untilClause(
+      "recorded assignments have independent page limits and never become controls or links",
+      () =>
+        page.evaluate(`(()=>{
+      const history=${recorded};
+      const navigation=document.querySelector('[aria-label="Authorized navigation"]');
+      const observations=document.querySelector('[aria-label="Current observations"]');
+      return history?.querySelectorAll('[data-mesh-attempt]').length===50 && history.querySelectorAll('li').length===50 &&
+      history.textContent.includes('first 50 attempts') && history.textContent.includes('first 50 notifications') &&
+      history.textContent.includes('Dispatch unconfirmed. Do not retry.') && history.textContent.includes(${JSON.stringify(history.marker)}) &&
+      history.textContent.includes(${JSON.stringify(history.delegation)}) && !history.querySelector('a,button') &&
+      Array.from(navigation?.querySelectorAll('a')??[]).some(a=>a.href===${JSON.stringify(remote.href)}) &&
+      observations?.textContent.includes('run state not shared') && !observations.querySelector('a');
+    })()`),
+    );
     await page.size(PHONE);
     await untilClause(
       "mobile pane keeps local observation and explicit host scope",
@@ -514,6 +530,34 @@ async function browserLink(source, remote) {
           `Array.from(document.querySelectorAll('[aria-label="Mesh Overseer"]')).some(x=>x.getBoundingClientRect().width>0&&x.textContent.includes('Inbox on this installation')&&x.textContent.includes('Worker:'))`,
         ),
     );
+    await untilClause(
+      "phone wraps an expanded long assignment within the pane",
+      () =>
+        page.evaluate(
+          `(()=>{const history=${recorded};if(!history)return false;const row=Array.from(history.querySelectorAll('details')).find(d=>d.textContent.includes(${JSON.stringify(history.marker)}));if(!row)return false;row.open=true;return row.clientWidth>0&&row.scrollWidth<=row.clientWidth+1&&row.querySelector('bdi')?.getBoundingClientRect().height>20})()`,
+        ),
+    );
+    await page.evaluate(
+      `Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));true`,
+    );
+    await untilClause("hiding the pane clears records and navigation", () =>
+      page.evaluate(
+        `!${recorded}&&!document.querySelector('[aria-label="Authorized navigation"]')`,
+      ),
+    );
+    await history.participate(false);
+    await page.evaluate(
+      `delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));true`,
+    );
+    await untilClause(
+      "withdrawal removes links without hiding authorized local history",
+      () =>
+        page.evaluate(`(()=>{
+      const nav=document.querySelector('[aria-label="Authorized navigation"]');
+      return ${recorded}?.textContent.includes(${JSON.stringify(history.marker)}) && nav?.textContent.includes('Navigation unavailable') && !nav.querySelector('a') && document.querySelector('[aria-label="Current observations"]')?.textContent.includes('No current observations');
+    })()`),
+    );
+    await history.participate(true);
   } finally {
     await page.close();
   }
@@ -763,7 +807,69 @@ test(
         expectedNav,
         "fresh discovery restores the exact peer",
       );
-      if (process.env.CHROMIUM_BIN) await browserLink(source, remote);
+      if (process.env.CHROMIUM_BIN) {
+        const { attemptsForOrigin } = await import(
+          pathToFileURL(join(M6_PLUGIN_ROOT, "attempts.ts"))
+        );
+        const main = (await overseer(source)).main;
+        const marker = "Fixture" + randomUUID().repeat(6);
+        await source.roam.host.root(async (ctx) => {
+          const store = attemptsForOrigin(ctx, async () => ({
+            originSessionId: source.session,
+            conversationId: main,
+          }));
+          for (let index = 0; index < 52; index++) {
+            const { attempt } = await store.create({
+              requestId: randomUUID(),
+              peerId: index === 1 ? b.peer.id : randomUUID(),
+              assignment: index === 1 ? marker : `Fixture ${index}`,
+            });
+            const ref = {
+              delegationId: attempt.delegationId,
+              attemptId: attempt.attemptId,
+            };
+            if (!index) {
+              await store.markDispatchUncertain(ref);
+              continue;
+            }
+            // Same session string across unrelated peers confers no navigation authority.
+            const receipt = {
+              ...ref,
+              peerId: attempt.peerId,
+              sessionId: destination.session,
+              submissionId: String(index),
+            };
+            await store.bind(receipt);
+            await store.reviseOutcome({
+              ...receipt,
+              revision: 1,
+              outcome: { kind: "completed" },
+            });
+          }
+        }, c);
+        const evidence = await overseer(source);
+        assert.ok(
+          evidence.more && evidence.moreNotifications,
+          "each projection exceeds its own page",
+        );
+        const unmatched = evidence.notifications.find(
+          (n) =>
+            !evidence.attempts.some((row) => row.delegation === n.delegation),
+        );
+        assert.ok(
+          unmatched,
+          "a recorded notification has no corresponding visible attempt",
+        );
+        await browserLink(source, remote, {
+          marker,
+          delegation: unmatched.delegation,
+          participate: async (enabled) =>
+            assert.equal(
+              await src((panel, ctx) => panel.participate({ enabled }, ctx)),
+              enabled,
+            ),
+        });
+      }
       const observeB = async () =>
         (await overseer(source, source.admin, "observe")).status.find(
           (h) => h.peer === b.peer.id,

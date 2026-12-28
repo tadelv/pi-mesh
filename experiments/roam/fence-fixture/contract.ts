@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   bool,
   method,
   obj,
   oneOf,
   plugin,
+  Server,
+  Session,
   SessionId,
   str,
 } from "@earendil-works/pi-roam/v1";
@@ -12,6 +15,7 @@ export const fixture = plugin("mesh.fence-fixture");
 // Only the isolated test controller holds this local. No wire or page surface.
 export const reference = {
   session: SessionId,
+  conversation: ConversationKey,
   attempt: str({ min: 1, max: 64 }),
   peer: str({ min: 1, max: 64 }),
 };
@@ -22,5 +26,38 @@ export const Fence = fixture.local("control", {
     reserve: method(obj(reference), bool()),
     terminal: method(obj(reference), bool()),
     phase: method(obj({}), oneOf("empty", "reserved", "stopped")),
+  },
+});
+
+// Only the server can call this on the fresh, single-use worker.
+export const Placement = fixture.remote("placement", {
+  version: 1,
+  params: { session: SessionId },
+  hostAddress: ({ session }) => Session({ session }),
+  admission: obj({}),
+  methods: {
+    place: method(
+      obj({ conversation: ConversationKey, attempt: reference.attempt }),
+      obj({
+        session: SessionId,
+        conversation: ConversationKey,
+        requestId: str(),
+        submissionId: str(),
+        status: str(),
+      }),
+    ),
+  },
+});
+
+export const Claim = fixture.remote("claim", {
+  version: 1,
+  params: { session: SessionId },
+  hostAddress: () => Server(),
+  admission: obj({}),
+  methods: {
+    consume: method(
+      obj({ attempt: reference.attempt, conversation: ConversationKey }),
+      bool(),
+    ),
   },
 });

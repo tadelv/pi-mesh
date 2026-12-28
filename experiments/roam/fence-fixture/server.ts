@@ -2,6 +2,9 @@
 // ADR 0049. Never install on a shared server: deliberately refuses ALL other workers.
 import {
   contribute,
+  allow,
+  deny,
+  constant,
   defineFacet,
   forbidden,
   str,
@@ -12,7 +15,7 @@ import {
   WorkerRunnerWraps,
   ServerRuntime,
 } from "@earendil-works/pi-roam/v1/server";
-import { Fence, fixture, reference } from "./contract.ts";
+import { Claim, Fence, fixture, reference } from "./contract.ts";
 const Slot = fixture.table("slot", {
   version: 1,
   columns: {
@@ -24,10 +27,55 @@ const Slot = fixture.table("slot", {
   },
   key: ["slot"],
 });
+const Target = fixture.table("target", {
+  version: 1,
+  columns: { slot: str(), conversation: str() },
+  key: ["slot"],
+});
 const key = { slot: "only" };
 export default defineFacet((host) => {
   let permit: { session: SessionId; deadline: number } | undefined;
   let sealed = false;
+  let claim:
+    | {
+        session: SessionId;
+        attempt: string;
+        conversation: string;
+        deadline: number;
+      }
+    | undefined;
+  host.serve(
+    Claim,
+    ({ session }, _principal, _admitted, self) => {
+      const runtime = self.registry(ServerRuntime);
+      return {
+        consume: async ({ attempt, conversation }, ctx) => {
+          if (
+            !ctx.incarnation ||
+            ctx.incarnation !== runtime.value.currentWorker(session) ||
+            sealed ||
+            permit ||
+            !claim ||
+            claim.session !== session ||
+            claim.attempt !== attempt ||
+            claim.conversation !== conversation ||
+            performance.now() >= claim.deadline
+          )
+            return false;
+          claim = undefined;
+          return true;
+        },
+      };
+    },
+    {
+      admit: ({ session }, principal) =>
+        constant(
+          principal.kind === "worker" && principal.session === session
+            ? allow({})
+            : deny("Worker mismatch"),
+        ),
+    },
+  );
   contribute(host, fixture.id("worker-fence"), (self) => {
     self.contribute(WorkerRunnerWraps, (inner) => ({
       start: async (address, context) => {
@@ -52,14 +100,22 @@ export default defineFacet((host) => {
     }));
   });
   host.serve(Fence, (_params, self) => {
-    const rows = self.table(Slot);
+    const rows = self.table(Slot),
+      targets = self.table(Target);
     const runtime = self.registry(ServerRuntime);
     return {
       reserve: async (ref, ctx) => {
         const deadline = performance.now() + 5000;
         const reserved = await self.tx(async (tx) => {
           if (await tx.get(rows, key)) return false;
-          tx.put(rows, { ...key, ...ref, stopped: false });
+          tx.put(targets, { ...key, conversation: ref.conversation });
+          tx.put(rows, {
+            ...key,
+            session: ref.session,
+            attempt: ref.attempt,
+            peer: ref.peer,
+            stopped: false,
+          });
           return true;
         }, ctx);
         if (
@@ -69,6 +125,7 @@ export default defineFacet((host) => {
           performance.now() >= deadline
         )
           return false;
+        claim = { ...ref, deadline };
         permit = { session: ref.session, deadline };
         return true;
       },
@@ -77,12 +134,14 @@ export default defineFacet((host) => {
           const row = await tx.get(rows, key);
           if (
             !row ||
+            (await tx.get(targets, key))?.conversation !== ref.conversation ||
             row.peer !== ref.peer ||
             row.attempt !== ref.attempt ||
             row.session !== ref.session
           )
             throw forbidden("Attempt mismatch");
           sealed = true;
+          claim = undefined;
           permit = undefined;
           if (!row.stopped) tx.update(rows, key, { stopped: true });
           return null;

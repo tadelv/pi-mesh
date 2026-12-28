@@ -88,3 +88,26 @@ The local test controller supplies the grant. It proves neither remote
 authorization nor exclusive input admission on a running worker; the stable
 request ID is not a verified submission receipt. No evidence yet for live
 plugin changes or mixed-host recovery.
+
+### Worker admission follow-up
+
+The second version of the disposable fixture bypasses no harness policy:
+it uses the public `SessionHarness` registry and `OpenHarness.submit` that
+stock `SessionControl.send` uses, retaining the ID the latter discards. A
+server-only worker contract consumes one short-lived permit via a reverse
+worker-only call checking the owning session, current worker incarnation,
+attempt and conversation. The worker checks the actual Durable `input`
+record's ID, request and conversation. The receipt carries the numeric ID
+as decimal text within that session. An unrelated first attempt was refused,
+the matching placement gave a verified ID, and a second placement failed.
+Terminal stop checks the persisted conversation as well. Both exit cases
+passed again. This is a fixed fixture input, not a generic execution route.
+An admitted input can still be queued. No task outcome is inferred.
+
+### Observer review
+
+`7c6ae85` joins reports and links to the same final roster and exact endpoint.
+The packaged two-server test passed. Independent scratch mutations failed at
+cross-profile proof rejection, wrong broker epoch, reply single-use, reply
+host mismatch and the exclusive ticket deadline. CLI tests cover missing M6,
+invalid observer config, second-bind failure, cleanup and no advertisement.

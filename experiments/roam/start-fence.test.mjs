@@ -38,7 +38,7 @@ import {
   testModelProvider,
   ids,
 } from "@earendil-works/pi-roam/v1/testing";
-import { Fence, fixture } from "./fence-fixture/contract.ts";
+import { Fence, fixture, Placement } from "./fence-fixture/contract.ts";
 
 for (const terminal of [true, false])
   test(
@@ -54,7 +54,7 @@ for (const terminal of [true, false])
           await rm(dir, { recursive: true, force: true });
         }
       });
-      for (const name of ["server.ts", "contract.ts"])
+      for (const name of ["server.ts", "contract.ts", "worker.ts"])
         await copyFile(
           new URL(`./fence-fixture/${name}`, import.meta.url),
           join(dir, name),
@@ -170,7 +170,12 @@ for (const terminal of [true, false])
         });
         return until(agent.main, (value) => value !== null, ctx);
       });
-      const ref = { session, attempt: randomUUID(), peer: randomUUID() };
+      const ref = {
+        session,
+        conversation,
+        attempt: randomUUID(),
+        peer: randomUUID(),
+      };
       const fence = (method, input = {}) =>
         root(async (ctx) => (await ctx.get(Fence, {}))[method](input, ctx));
 
@@ -196,20 +201,29 @@ for (const terminal of [true, false])
         "duplicate start refused",
       );
       await root(async (ctx) => {
-        const control = await ctx.get(SessionControl, { session });
-        await control.send(
-          {
-            conversation,
-            requestId: `work:${ref.attempt}`,
-            text: "Only test input",
-            author: {
-              kind: "plugin",
-              plugin: fixture.name,
-              name: "Verified trial",
-            },
-          },
-          ctx,
+        const placement = await ctx.get(Placement, { session });
+        const input = { conversation, attempt: ref.attempt };
+        await assert.rejects(
+          placement.place({ ...input, attempt: randomUUID() }, ctx),
+          /Attempt not permitted/,
+          "a fresh worker is not admission for another attempt",
         );
+        const receipt = await placement.place(input, ctx);
+        assert.equal(receipt.session, session);
+        assert.equal(receipt.conversation, conversation);
+        assert.equal(receipt.requestId, `mesh.fence-fixture:${ref.attempt}`);
+        assert.match(
+          receipt.submissionId,
+          /^[1-9][0-9]*$/,
+          "actual Durable submission, not the local request ID",
+        );
+        assert.ok(["queued", "placed", "done"].includes(receipt.status));
+        await assert.rejects(
+          placement.place({ ...input, attempt: randomUUID() }, ctx),
+          /Placement already consumed/,
+          "worker cannot admit a second attempt",
+        );
+        const control = await ctx.get(SessionControl, { session });
         for (let i = 0; i < 80; i++) {
           const answer = await control.answer(
             { conversation, entries: 10 },
@@ -238,6 +252,14 @@ for (const terminal of [true, false])
         fence("terminal", { ...ref, peer: randomUUID() }),
         /Attempt mismatch/,
         "different origin cannot stop",
+      );
+      await assert.rejects(
+        fence("terminal", {
+          ...ref,
+          conversation: String(Number(ref.conversation) + 1),
+        }),
+        /Attempt mismatch/,
+        "different conversation cannot stop",
       );
       assert.equal(running.pids().length, 1);
       if (terminal) {

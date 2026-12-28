@@ -87,3 +87,49 @@ an agent symlink or config environment override. Apply and server restart each
 cleared a proven active export. Re-export succeeded after both; withdrawal,
 removal and restart left the original session readable and no mesh provider.
 This was a synthetic, loopback-only run, **not** confidential LAN or canary evidence.
+
+## Integrated M6 transport and physical trial — 28 December 2026
+
+**Isolated pass; release gate still open.** Transport `ddf6737`, integration
+`c69fa01`, trial checkout `48b6f82`; the final merge `e0f29c5` adds only
+stronger test assertions. Both hosts used Node 26.15.1 and Roam 1.12.0. The
+controller checked matching builds of the server, client, TLS and skill modules
+before running. Disposable Roam, broker and agent on each Mac, independent
+identities, test swarm, fresh temporary CA and distinct IP-SAN client/server
+leaves. The normal listener was loopback; the optional remote-only listener
+bound the respective LAN address. Stock mDNS publish/browse populated each
+registry. SSH carried only harness setup, commands and results, **no forwards**.
+No persistent services or routes were changed. Both trial directories were
+removed. No live credentials or sessions went into the trial.
+
+- Both hosts listed the other, rejected an incorrect pinned fingerprint, and
+  listed the same destination after restoring the correct pin. Listing and
+  closed-grant chat did not wake either worker. After explicit grants, both
+  directions woke an idle-retired destination. Each owner read back exactly one
+  copy of the input, attributed to the expected peer; no refused text. No
+  substituted session or mesh job. Withdrawal removed the row and refused the
+  old endpoint. Stopping Artemis's disposable listener produced unavailable on
+  Phobos. The Chromium pane rendered the expected pinned HTTPS destination.
+  The public-facing browser origin was **not** redirected to a test server.
+- Merged Phobos gates: recursive build, typecheck, plugin typecheck, lint and
+  formatting passed. Workspace run with an isolated home and no `pi` executable:
+  882 passed, 4 skipped. Dashboard Chromium: 33 passed. Packaged integration
+  and lifecycle: 2 passed, Chromium and real manual terminal enabled. These
+  separate local tests include retirement overlap, a missing binding, stale
+  discovery, a deliberately wrong advertised address, and no HTTP fallback.
+  Artemis reported 11 named transport mutations caught. The CLI test's fixed
+  50 ms interruption raced the initial SSE task under load; now it waits for
+  peer-specific replay. macOS system LibreSSL generated unsuitable default
+  test certificates; explicit SHA-256 and named curves passed all 73 focused
+  tests with that binary, without weakening TLS validation.
+- Read-only inventory of both loaded launch jobs and agent plists found no
+  configured `PI_MESH_INTERCOM_SECONDARY_SOCKET`. Artemis had a primary broker
+  socket. This is not permission to claim any socket. Recheck live ownership,
+  active jobs and startup probes before any persistent changes.
+
+Outstanding: authorized Viewer vs unauthorized browser at the actual owner
+origin, coordinated certificate replacement (invalidating and restoring a pin
+is not rotation), physical retirement overlap and terminal controls, and live
+rollback readiness including Pocket. The two existing HTTPS routes lead to
+persistent Roam data, not these disposable workspaces. Do not repoint them or
+install the provider as a shortcut. M6.6 requires separate sign-off.

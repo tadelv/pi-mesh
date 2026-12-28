@@ -43,10 +43,12 @@ whose outcome is unknown.
 
 **Implemented for the isolated trial.** [ADR 0037](../docs/adr/0037-roam-m6-relay-admission.md)
 adds a one-use destination claim before an existing Roam session may wake.
-The [live test](../experiments/roam/README.md#live-relay-and-native-pane-about-7-seconds-on-artemis)
+The [live test](../experiments/roam/README.md#live-relay-and-native-pane-about-15-seconds-on-artemis)
 exercises two isolated stock Roam hosts and a manually launched terminal Pi
-on Artemis. Physical cross-host confidential transport and a coordinated
-retirement-overlapping-send proof remain unverified. No production cutover.
+on Artemis. The live test holds a real idle-retiring worker at the boundary
+and checks one input, one replacement worker, and refusal if consent is
+withdrawn while waiting. Physical cross-host confidential transport remains
+unverified here. No production cutover.
 
 ## M7 — Delegate work to the selected host
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { setTimeout as delay } from "node:timers/promises";
 import {
   BACKGROUND_CONTEXT,
   contribute,
@@ -52,13 +53,15 @@ export default defineFacet((host) => {
             if (!current() || stopped.has(session)) return false;
             await existing(ctx, session);
             const runner = await runtime.value.runner(ctx);
-            if (
-              !runner ||
-              runner.state()[session]?.status === "stopping" ||
-              !current() ||
-              stopped.has(session)
-            )
-              return false;
+            if (!runner) return false;
+            // Stock reports idle retirement and explicit stop as "stopping".
+            // Wait outside the demand route so withdrawal or an explicit stop
+            // during retirement still refuses before any replacement is started.
+            while (runner.state()[session]?.status === "stopping") {
+              if (!current() || stopped.has(session)) return false;
+              await delay(25, undefined, { signal: ctx.abortSignal });
+            }
+            if (!current() || stopped.has(session)) return false;
             // SessionControl is a demand route. Do not even hold it before admission.
             const control = await ctx.get(SessionControl, { session });
             if (!current() || stopped.has(session)) return false;

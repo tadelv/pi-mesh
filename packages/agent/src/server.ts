@@ -14,6 +14,7 @@ import type { Socket } from "node:net";
 import { TLSSocket } from "node:tls";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { statSync } from "node:fs";
 import type {
   AgentCard,
   AgentSkill,
@@ -22,6 +23,8 @@ import type {
   JsonRpcRequest,
   Message,
   Part,
+  RoamDelegationAcceptance,
+  RoamDelegationRequest,
   StreamResponse,
 } from "@pi-mesh/protocol";
 import {
@@ -51,12 +54,12 @@ import {
   type SpawnPolicy,
 } from "./spawn-policy.js";
 import {
+  assertSkillRequirement,
   createSkillRegistry,
   servedSkills,
-  type SkillRegistry,
+  SkillRegistry,
   type SkillRegistryOptions,
 } from "./skills.js";
-import { assertSkillRequirement } from "./skills.js";
 import { hasIntercom } from "./intercom.js";
 import {
   isLoopbackRemoteAddress,
@@ -88,6 +91,7 @@ import {
 } from "./control-credentials.js";
 import { canonicalId } from "./canonical-id.js";
 import { roamTlsListener, type RoamTlsConfig } from "./roam-tls.js";
+import { delegationAcceptance, delegationRequest } from "./roam-delegation.js";
 import type { JobManager, LiveStreamEvent } from "./jobs.js";
 import {
   PI_MESH_CONFIDENTIAL_REQUIRED,
@@ -104,6 +108,16 @@ export interface Principal {
   kind: "peer" | "control";
 }
 
+interface RoamTlsBinding {
+  profile: "relay" | "observer" | "delegation";
+  tls: ReturnType<typeof roamTlsListener>;
+}
+
+interface RoamTlsCaller {
+  binding: RoamTlsBinding;
+  peerId: string;
+}
+
 export interface AgentServerOptions extends SkillRegistryOptions {
   controlCredentials?: readonly ControlCredential[];
   controlCredentialsPath?: string;
@@ -118,6 +132,16 @@ export interface AgentServerOptions extends SkillRegistryOptions {
   taskStore?: TaskStore;
   roamTls?: RoamTlsConfig;
   roamObserverTls?: RoamTlsConfig;
+  /** ADR 0050: only for an isolated, preauthorized destination fixture. */
+  roamDelegation?: {
+    tls: RoamTlsConfig;
+    /** Recheck at the actual worker claim; the adapter owns the one-use fence. */
+    place: (
+      peerId: string,
+      request: RoamDelegationRequest,
+      recheck: () => void,
+    ) => Promise<RoamDelegationAcceptance>;
+  };
   /**
    * Bounded state limits, exposed so a test can exercise the bounds without
    * issuing 10,000 requests. Defaults are the documented constants.
@@ -342,7 +366,8 @@ export class HttpAgentServer implements AgentServer {
   private listening = false;
   private actualPort: number | undefined;
   private readonly tlsServers: HttpsServer[] = [];
-  private readonly observerRequests = new WeakSet<IncomingMessage>();
+  private readonly delegation?: { tls: RoamTlsConfig; skills: SkillRegistry };
+  private delegationBinding: RoamTlsBinding | undefined;
   private readonly tlsSockets = new Set<Socket>();
   private swarmKey: Uint8Array | undefined;
   /**
@@ -401,8 +426,7 @@ export class HttpAgentServer implements AgentServer {
     {
       transcript: HandshakeTranscript;
       expiresAt: number;
-      remoteTls: boolean;
-      observer: boolean;
+      binding: RoamTlsBinding | undefined;
     }
   >();
 
@@ -416,6 +440,36 @@ export class HttpAgentServer implements AgentServer {
       options.maxPendingHandshakes ?? MAX_PENDING_HANDSHAKES;
     this.presence = options.presence ?? new SessionPresence();
     this.spawnPolicy = options.spawnPolicy ?? parseSpawnPolicy();
+    if (options.roamDelegation !== undefined) {
+      const { tls, place } = options.roamDelegation;
+      if (tls === undefined || typeof place !== "function") {
+        throw new TypeError(
+          "Roam delegation requires TLS and a destination adapter",
+        );
+      }
+      const skills = new SkillRegistry().registerExecution(
+        "roam.delegate",
+        async (args) => {
+          // Only the delegation dispatcher can invoke this registry.
+          const { peerId, request, recheck } = args as {
+            peerId: string;
+            request: RoamDelegationRequest;
+            recheck: () => void;
+          };
+          recheck();
+          try {
+            const result = await place(peerId, { ...request }, recheck);
+            return delegationAcceptance(result, request);
+          } catch {
+            throw new PiMeshError(
+              -32603,
+              "Roam delegation acceptance is unknown; do not retry",
+            );
+          }
+        },
+      );
+      this.delegation = { tls, skills };
+    }
     this.skills =
       options.skillRegistry ??
       createSkillRegistry({
@@ -464,16 +518,18 @@ export class HttpAgentServer implements AgentServer {
   private handle(
     request: IncomingMessage,
     response: ServerResponse,
-    tlsPeerId?: string,
+    caller?: RoamTlsCaller,
   ): void {
     if (
-      (this.options.roamTls || this.options.roamObserverTls) &&
+      (this.options.roamTls ||
+        this.options.roamObserverTls ||
+        this.delegation) &&
       !this.listening
     ) {
       response.writeHead(503, { connection: "close" }).end();
       return;
     }
-    void this.route(request, response, tlsPeerId).catch((error: unknown) => {
+    void this.route(request, response, caller).catch((error: unknown) => {
       if (!response.headersSent) {
         writeJson(response, 500, errorResponse(null, error));
       } else {
@@ -525,22 +581,19 @@ export class HttpAgentServer implements AgentServer {
       });
       jobs.decisions.setNodeId?.(this.identity.peerId);
     }
-    const bindings = [
-      this.options.roamTls,
-      this.options.roamObserverTls,
-    ].flatMap((config, index) =>
-      config
-        ? [
-            {
-              tls: roamTlsListener(config, this.identity!.peerId),
-              observer: index === 1,
-            },
-          ]
-        : [],
+    const localId = this.identity.peerId;
+    const profiles = [
+      ["relay", this.options.roamTls],
+      ["observer", this.options.roamObserverTls],
+      ["delegation", this.delegation?.tls],
+    ] as const;
+    const bindings: RoamTlsBinding[] = profiles.flatMap(([profile, config]) =>
+      config ? [{ profile, tls: roamTlsListener(config, localId) }] : [],
     );
     await listen(this.server, this.port, this.host);
     try {
-      for (const { tls, observer } of bindings) {
+      for (const binding of bindings) {
+        const { tls } = binding;
         const server = createHttpsServer(tls.options, (request, response) => {
           const peerId =
             request.socket instanceof TLSSocket
@@ -550,8 +603,7 @@ export class HttpAgentServer implements AgentServer {
             response.writeHead(403, { connection: "close" }).end();
             return;
           }
-          if (observer) this.observerRequests.add(request);
-          this.handle(request, response, peerId);
+          this.handle(request, response, { binding, peerId });
         });
         server.on("connection", (socket: Socket) => {
           this.tlsSockets.add(socket);
@@ -559,6 +611,7 @@ export class HttpAgentServer implements AgentServer {
         });
         await listen(server, tls.listen.port, tls.listen.host);
         this.tlsServers.push(server);
+        if (binding.profile === "delegation") this.delegationBinding = binding;
       }
     } catch (error) {
       await Promise.all([closeListener(this.server), ...this.closeTls()]);
@@ -573,6 +626,7 @@ export class HttpAgentServer implements AgentServer {
   }
 
   private closeTls() {
+    this.delegationBinding = undefined;
     const pending = this.tlsServers
       .splice(0)
       .map((server) => closeListener(server));
@@ -647,8 +701,9 @@ export class HttpAgentServer implements AgentServer {
   private async route(
     request: IncomingMessage,
     response: ServerResponse,
-    tlsPeerId: string | undefined,
+    caller: RoamTlsCaller | undefined,
   ): Promise<void> {
+    const tlsPeerId = caller?.peerId;
     // Only the ordinary binding serves the unauthenticated card.
     if (
       tlsPeerId === undefined &&
@@ -659,11 +714,11 @@ export class HttpAgentServer implements AgentServer {
       return;
     }
     if (request.method === "POST" && request.url === "/handshake") {
-      await this.handshake(request, response, tlsPeerId);
+      await this.handshake(request, response, caller);
       return;
     }
     if (request.method === "POST" && request.url === "/handshake/verify") {
-      await this.verifyHandshake(request, response, tlsPeerId);
+      await this.verifyHandshake(request, response, caller);
       return;
     }
     if (request.method !== "POST" || request.url !== "/") {
@@ -716,12 +771,7 @@ export class HttpAgentServer implements AgentServer {
       return;
     }
     try {
-      const result = await this.call(
-        body,
-        principal,
-        request,
-        tlsPeerId !== undefined,
-      );
+      const result = await this.call(body, principal, request, caller);
       // Acknowledge on `finish`, not on a flag read before the write. `finish`
       // never fires for a response whose socket was destroyed (verified: only
       // `close` fires), so it is positive evidence the payload actually left.
@@ -911,7 +961,7 @@ export class HttpAgentServer implements AgentServer {
   private async handshake(
     request: IncomingMessage,
     response: ServerResponse,
-    tlsPeerId: string | undefined,
+    caller: RoamTlsCaller | undefined,
   ): Promise<void> {
     let value: unknown;
     try {
@@ -925,7 +975,7 @@ export class HttpAgentServer implements AgentServer {
       handshakeFailure(response, "invalid_hello");
       return;
     }
-    if (!(await this.tlsHandshakeAllowed(body.peer_id, tlsPeerId))) {
+    if (!(await this.tlsHandshakeAllowed(body.peer_id, caller?.peerId))) {
       handshakeFailure(response, "unauthorized", 403);
       return;
     }
@@ -961,8 +1011,7 @@ export class HttpAgentServer implements AgentServer {
     this.pendingHandshakes.set(handshakeKey(body.peer_id, serverNonce), {
       transcript,
       expiresAt: now + REPLAY_WINDOW_MS,
-      remoteTls: tlsPeerId !== undefined,
-      observer: this.observerRequests.has(request),
+      binding: caller?.binding,
     });
     writeJson(response, 200, {
       peer_id: identity.peerId,
@@ -974,7 +1023,7 @@ export class HttpAgentServer implements AgentServer {
   private async verifyHandshake(
     request: IncomingMessage,
     response: ServerResponse,
-    tlsPeerId: string | undefined,
+    caller: RoamTlsCaller | undefined,
   ): Promise<void> {
     let value: unknown;
     try {
@@ -990,7 +1039,7 @@ export class HttpAgentServer implements AgentServer {
       handshakeFailure(response, "invalid_proof");
       return;
     }
-    if (!(await this.tlsHandshakeAllowed(body.peer_id, tlsPeerId))) {
+    if (!(await this.tlsHandshakeAllowed(body.peer_id, caller?.peerId))) {
       handshakeFailure(response, "unauthorized", 403);
       return;
     }
@@ -1003,8 +1052,7 @@ export class HttpAgentServer implements AgentServer {
     const pending = this.pendingHandshakes.get(pendingKey);
     if (
       pending === undefined ||
-      pending.remoteTls !== (tlsPeerId !== undefined) ||
-      pending.observer !== this.observerRequests.has(request) ||
+      pending.binding !== caller?.binding ||
       !verifyHandshakeHmac(key, body.hmac, encodeTranscript(pending.transcript))
     ) {
       handshakeFailure(response, "invalid_proof");
@@ -1032,8 +1080,12 @@ export class HttpAgentServer implements AgentServer {
    * for a skill that was never implemented would be a lie, and a peer routes on
    * the code.
    */
-  private gateExecution(skill: string, peerId: string): void {
-    if (!this.skills.has(skill)) return;
+  private gateExecution(
+    skill: string,
+    peerId: string,
+    skills = this.skills,
+  ): void {
+    if (!skills.has(skill)) return;
     assertExecutionAllowed(this.spawnPolicy, peerId, skill);
   }
 
@@ -1061,12 +1113,18 @@ export class HttpAgentServer implements AgentServer {
     request: JsonRpcRequest,
     principal: Principal,
     incoming: IncomingMessage,
-    remoteTls: boolean,
+    caller: RoamTlsCaller | undefined,
   ): Promise<unknown> {
     if (request.method === "message/send") {
-      const call = invocation(objectParams(request.params).message);
-      const observer =
-        remoteTls === true && this.observerRequests.has(incoming);
+      const params = objectParams(request.params);
+      const call = invocation(params.message);
+      const remoteTls = caller !== undefined;
+      if (caller?.binding.profile === "delegation") {
+        if (call.skill !== "roam.delegate") throw restrictedTls();
+        return this.delegate(params, call.input, principal, caller);
+      }
+      if (call.skill === "roam.delegate") throw restrictedTls();
+      const observer = caller?.binding.profile === "observer";
       if (call.skill === "roam.report" && !this.options.roamObserverTls)
         throw restrictedTls();
       if (observer !== (call.skill === "roam.observe")) throw restrictedTls();
@@ -1254,6 +1312,56 @@ export class HttpAgentServer implements AgentServer {
     throw new RpcFailure(-32601, "Method not found");
   }
 
+  private async delegate(
+    params: Record<string, unknown>,
+    input: unknown,
+    principal: Principal,
+    caller: RoamTlsCaller,
+  ): Promise<unknown> {
+    const skill = "roam.delegate";
+    const skills = this.delegation?.skills;
+    const peerId = caller.peerId;
+    if (!skills || principal.kind !== "peer" || principal.id !== peerId) {
+      throw restrictedTls();
+    }
+    const message = objectParams(params.message);
+    const parts = message.parts as unknown[]; // Checked by invocation.
+    if (
+      Object.keys(params).length !== 1 ||
+      Object.keys(message).some(
+        (key) => !["role", "messageId", "parts"].includes(key),
+      ) ||
+      parts.length !== 1 ||
+      Object.keys(objectParams(parts[0])).length !== 1 ||
+      Object.keys(objectParams(objectParams(parts[0]).data)).length !== 2
+    ) {
+      throw new PiMeshError(
+        -32602,
+        "roam.delegate requires a single skill data part with no options",
+      );
+    }
+    const request = delegationRequest(input);
+    const recheck = (): void => {
+      // A worker claim cannot await a credential reload or trust a stale classification.
+      if (
+        this.delegationBinding !== caller.binding ||
+        this.controlCredentialsStale ||
+        this.controlCredentials.has(canonicalId(peerId)) ||
+        (this.controlCredentialsPath !== undefined &&
+          statSync(this.controlCredentialsPath, { throwIfNoEntry: false })
+            ?.mtimeMs !== this.controlCredentialsMtimeMs)
+      ) {
+        throw restrictedTls();
+      }
+      this.gateExecution(skill, peerId, skills);
+    };
+    return {
+      message: messageFrom(
+        await skills.invoke(skill, { peerId, request, recheck }),
+      ),
+    };
+  }
+
   private async streamMessage(
     request: JsonRpcRequest,
     principal: Principal,
@@ -1262,6 +1370,7 @@ export class HttpAgentServer implements AgentServer {
   ): Promise<void> {
     try {
       const call = invocation(objectParams(request.params).message);
+      if (call.skill === "roam.delegate") throw restrictedTls();
       // The same gate as message/send: this is a second dispatch path, and
       // gating only one of them would leave a silence hole the moment a gated
       // skill becomes streamable.

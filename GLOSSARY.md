@@ -6,7 +6,9 @@ Independent machines cooperate without transferring ownership of their sessions.
 
 **Session host**: The machine and local service responsible for a managed session throughout its lifetime, even when no worker is running.
 
-**Participation**: A live session's choice to be discoverable and reachable on the mesh. It does not confer control or change the **session host**.
+**Participation**: A session's choice to be discoverable and reachable on the mesh. It does not confer control or change the **session host**.
+
+**Wake**: The session host starts a worker for an existing idle session without creating a new session or delegation.
 
 **Delegation**: An explicit request for another machine to start work under its own authority, distinct from messaging an existing participant.
 

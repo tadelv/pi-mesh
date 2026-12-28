@@ -32,8 +32,9 @@ UI for desktop and phone, subject to the [daily-driver trial](../../tasks/roam-r
 - Ordinary terminal Pi sessions remain first-class participants without Roam.
   They can join, opt out, chat and delegate. Presence never transfers ownership,
   permits remote control or promises browser attachment ([ADR 0024](0024-mesh-session-presence.md)).
-  Contacting a session and starting a worker remain separate operations
-  ([ADR 0033](0033-cross-host-cooperation.md)).
+  Chat never creates a session ([ADR 0033](0033-cross-host-cooperation.md)).
+  Authorized chat can wake an existing Roam session’s idle-retired worker
+  ([ADR 0036](0036-roam-m6-admission.md)).
 - Pocket and the dashboard remain available during evaluation. They are
   compatibility references, not targets for new UI features. Keep the existing
   readers, grants, protocol and deployment until replacements are demonstrated.

@@ -1,17 +1,20 @@
-# ADR 0036 — Admit only live Roam endpoints to mesh federation
+# ADR 0036 — Let authorized chat wake an existing Roam session
 
-Status: **proposed — blocks M6 runtime implementation; no change to deployed policy.**
-[ADR 0035](0035-roam-session-host.md) sets the direction; it does not decide how
-Roam sharing maps to mesh consent, how to reach a worker without starting it, or
-which web origin may be used for a peer. M5 authorizes isolated evaluation only.
+Status: **Accepted for isolated M6 only.** No deployment or M7 approval.
 
-## Why a decision is needed
+[ADR 0035](0035-roam-session-host.md) gives Roam ownership of worker lifetime.
+A session can outlive its worker. Chat addresses an existing session; delegation
+requests new work under a separate grant. The missing-recipient rule in
+[ADR 0033](0033-cross-host-cooperation.md) still forbids creating a replacement.
 
-- **Worker starts:** Stock Roam 1.12.0 `SessionControl.send` resolves a routed
-  worker and can start it after retirement, even for an existing session. A
-  `WorkerRunner.state()` check before calling it races retirement. Roam's native
-  `pi.agent-to-agent` uses this path and also offers steering and stop under
-  Roam's own network policy, not the mesh grant. Neither is an M6 transport.
+## Why not require an already-running worker?
+
+Stock Roam 1.12.0 `SessionControl.send` can start the destination session's
+worker after idle retirement. This is expected, not a failed-chat fallback.
+Requiring a live worker makes reachability depend on an idle timer and a
+pre-send state check races retirement. Keep the session addressable through
+retirement without keeping its worker alive. Roam owns the wake and the writer.
+
 - **Disclosure and authority:** [ADR 0024](0024-mesh-session-presence.md) ties
   terminal participation to an authenticated lease. It does not say whether
   installing a Roam plugin publishes existing Private or shared sessions to the
@@ -24,7 +27,7 @@ which web origin may be used for a peer. M5 authorizes isolated evaluation only.
   not supply an operator-approved Roam web origin. Stock `/at/w/<session-id>`
   resolves a session on the destination, but cannot select the destination.
 
-## Proposed decision for isolated M6
+## Decision for isolated M6
 
 1. **Explicit export, owner only.** Default all Roam sessions to not exported.
    The local Roam installation owner explicitly enables participation per
@@ -36,22 +39,18 @@ which web origin may be used for a peer. M5 authorizes isolated evaluation only.
    operations for the session; it does not change Roam sharing or local chat.
    Keep the terminal opt-out defaults and the existing destination execution
    gate unchanged.
-2. **Delivery belongs to the running worker.** Have the Roam worker facet
-   attach to a trusted local Intercom broker as an already-running endpoint.
-   Use the pinned `/v1/worker` `WorkerRuntime` identity and `/v1/worker/harness`
-   `SessionHarness` in that worker, not a server call routed to the session.
-   Recheck exact endpoint identity, consent, harness readiness and the closing
-   state on receipt, before a labelled, text-only follow-up. A turn in an
-   existing worker is permitted by `intercom.send`'s current execution grant;
-   starting, restarting, steering or stopping a worker is not. A missing or
-   rebound endpoint is a refusal, never a request to create or wake anything.
-   Enabling participation, listing, lease renewal and expiry do not open workers
-   or keep them busy. No second conversation writer, new listener or remote
-   lifecycle API.
+2. **Deliver to the exact existing session.** The destination checks the
+   authenticated caller's current `intercom.send` execution grant, binding,
+   export consent and session existence before routing a labelled text input
+   via Roam. Attribute the mesh sender; never impersonate a local owner. Idle
+   retirement is not opt-out. Only the admitted send may cause a wake, never
+   discovery, listing, lease renewal or a denied send. Respect explicit stops.
+   No create, resume-by-file, handoff, steer, abort or stop authority follows
+   from chat. A lost reply may follow a wake; report unknown, do not resend.
 3. **Keep the endpoint distinct from job ownership.** For the disposable trial,
    use [ADR 0031](0031-secondary-intercom-broker.md)'s existing secondary broker
-   capability on an isolated agent that has no Pocket broker. Reuse the local
-   signed presence lease and pin broker, session ID and endpoint epoch. Do not
+   capability on an isolated agent that has no Pocket broker. Use a server-side endpoint with a signed presence
+   lease; bind the epoch to the export, not the ephemeral worker PID. Do not
    move or replace a Pocket broker or allow a Roam lease to unlock primary job
    visibility or control. Extend the existing gated A2A `intercom.send` with an
    explicit exact-ID selector if stock broker interoperability requires it;
@@ -74,13 +73,13 @@ which web origin may be used for a peer. M5 authorizes isolated evaluation only.
   terminal Pi: positive discovery and chat, then withdraw and refuse both
   directions without changing local chat. An unsigned request and a signed-in
   non-owner must not obtain the mesh listing through Roam.
-- With a warm worker and an open destination grant, the chat test proves a
-  labelled message reaches the same session, with a recorded original worker.
-  Close the grant, retire the worker, and separately interleave retirement
-  between target selection and delivery. A rebound ID, a stale broker queue
-  delivery after opt-out, and a same-name decoy must deliver nothing; prove no
-  replacement worker starts. Prove presence/chat cannot call control even if a
-  grant exists, without changing existing emergency-control skills.
+- For a warm, idle-retired and concurrently retiring worker, prove one
+  authorized send reaches the same session and history exactly once. Observe
+  the retired worker gone first, then its replacement. No new session or job.
+- Close the grant, withdraw consent, remove the recipient, rebind an endpoint
+  and present a same-name decoy in separate tests. Verify refusal before wake
+  and no delivery or fallback. Test stale queued delivery and a lost reply.
+  Prove presence and chat cannot invoke control, even with an execution grant.
 - Open the exact destination as a Viewer; revoke or omit access and follow the
   same link to a refusal. Stop the destination with a same-name session still
   open elsewhere and prove no fallback. Assert link origin, path and absence
@@ -88,8 +87,5 @@ which web origin may be used for a peer. M5 authorizes isolated evaluation only.
 
 The stock compatibility checks in
 [`experiments/roam`](../../experiments/roam/README.md) prove the first-hop Roam
-contracts only. A maintainer must accept the disclosure, admission and origin
-binding above before the plugin or A2A changes are implemented. If the existing
-broker cannot support a worker-owned endpoint with a safe liveness fence,
-stop and decide whether to pursue a non-starting upstream API. Do not use the
-stock routed send as a fallback. No M7 or production cutover is approved here.
+contracts only. If a safe sender identity or admission boundary cannot be
+implemented, report that gap rather than weakening the checks.

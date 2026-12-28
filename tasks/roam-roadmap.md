@@ -31,14 +31,15 @@ choice before building a replacement bridge.
 ## M6 — Federate existing sessions
 
 Prove discovery, opt-out, mesh chat and navigation between independent hosts.
-Include a manually launched terminal Pi. Verify no spawn on failed chat, no
+Include a manually launched terminal Pi. Verify no new session or delegation on chat, no
 control through presence, no credentials in links and no substitution for an
 offline host. Confirm the destination denies an unauthorized viewer.
 
-**Implementation blocked pending [ADR 0036](../docs/adr/0036-roam-m6-admission.md).**
-[Stock Roam 1.12.0 checks](../experiments/roam/README.md) verify destination-side
-access and show that the stock server-side chat API starts a retired worker.
-This is not federation or cutover evidence.
+[ADR 0036](../docs/adr/0036-roam-m6-admission.md) permits an authorized send to
+wake the exact opted-in Roam session after idle retirement. Verify this with
+[stock Roam](../experiments/roam/README.md) and through mesh. Listing and
+refusals must not wake workers. Never replace missing targets or retry a send
+whose outcome is unknown.
 
 ## M7 — Delegate work to the selected host
 

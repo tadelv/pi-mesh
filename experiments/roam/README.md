@@ -1,6 +1,6 @@
 # M6 stock Roam compatibility check
 
-This is evidence for [proposed ADR 0036](../../docs/adr/0036-roam-m6-admission.md),
+This is evidence for [ADR 0036](../../docs/adr/0036-roam-m6-admission.md),
 not a federation implementation or a deployment guide.
 
 ## Run (about 9 seconds on Artemis)
@@ -39,7 +39,7 @@ plugin. The probe does not run with a live Roam service or reuse its sessions.
    a Viewer opens the same destination URL with no credential in it.
 2. A real destination worker retires. Stock `SessionControl.send` of plain text
    then starts a new worker for the same existing session; it places an input
-   and gets the scripted response. Do not use the routed API for mesh chat.
+   and gets the scripted response. This is the expected wake after mesh admission.
 
 Mutation controls on scratch copies: sign in as the admitted Viewer where the
 test expects denial (the denial clause fails); omit the actual stock `send`
@@ -47,4 +47,4 @@ test expects denial (the denial clause fails); omit the actual stock `send`
 
 This does not prove cross-machine routing, offline-host behavior in a mesh UI,
 Roam lease participation or opt-out, or chat with a real manual terminal Pi.
-Those require M6 runtime implementation after the admission decision.
+Those require M6 runtime implementation.

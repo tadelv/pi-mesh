@@ -45,7 +45,11 @@ import {
   type PresencePrincipalKind,
   type RoamExport,
 } from "./presence.js";
-import { RoamAdmissions, ROAM_ENDPOINT_PREFIX } from "./roam-admission.js";
+import {
+  RoamAdmissions,
+  ROAM_ENDPOINT_PREFIX,
+  ROAM_SEND_MS,
+} from "./roam-admission.js";
 
 export type SkillInput = Record<string, unknown>;
 export type SkillHandler = (input: SkillInput) => Promise<unknown>;
@@ -180,6 +184,7 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
     localOnly: true,
   },
   "intercom.claim": { exposure: "peer", requires: "intercom", localOnly: true },
+  "intercom.ack": { exposure: "peer", requires: "intercom", localOnly: true },
   // ADR 0026 (M2): interactive job decisions behind the existing execution
   // gate. All three need a job manager, and the server additionally requires
   // a confidential transport (TLS or loopback) before dispatch.
@@ -1651,17 +1656,20 @@ export function createSkillRegistry(
           ...intercomOptions,
           socketPath: intercomOptions.secondarySocketPath,
         });
-  const secondaryEpoch = async (id: string) => {
-    const matches = (await secondary?.listSessions())?.filter(
+  const secondaryEpoch = async (id: string, deadlineAt?: number) => {
+    const matches = (await secondary?.listSessions(deadlineAt))?.filter(
       (session) => session.id === id,
     );
     return matches?.length === 1 ? matches[0]?.endpointEpoch : undefined;
   };
-  skills.register("intercom.claim", async (input) => {
+  const roamLocalArgs = (
+    skill: "intercom.claim" | "intercom.ack",
+    input: SkillInput,
+  ) => {
     if (input._presenceLocal !== true)
       throw new PiMeshError(
         ErrorCode.Unauthorized,
-        "intercom.claim requires authenticated loopback",
+        `${skill} requires authenticated loopback`,
       );
     const noticeId = requiredString(input, "notice_id");
     const endpointId = requiredString(input, "endpoint_id");
@@ -1672,9 +1680,26 @@ export function createSkillRegistry(
       !isPlainUuid(endpointId.slice(ROAM_ENDPOINT_PREFIX.length)) ||
       !isPlainUuid(instanceId)
     )
-      throw new PiMeshError(-32602, "invalid Roam admission claim");
-    return roam.claim(noticeId, endpointId, instanceId, () =>
-      secondaryEpoch(endpointId),
+      throw new PiMeshError(-32602, `invalid ${skill} admission binding`);
+    return [noticeId, endpointId, instanceId] as const;
+  };
+  skills.register("intercom.claim", async (input) => {
+    const args = roamLocalArgs("intercom.claim", input);
+    if (input.want_ack !== undefined && typeof input.want_ack !== "boolean")
+      throw new PiMeshError(-32602, "intercom.claim want_ack must be boolean");
+    return roam.claim(
+      ...args,
+      () => secondaryEpoch(args[1]),
+      input.want_ack === true,
+    );
+  });
+  skills.register("intercom.ack", async (input) => {
+    const args = roamLocalArgs("intercom.ack", input);
+    const token = requiredString(input, "ack_token");
+    if (!isPlainUuid(token))
+      throw new PiMeshError(-32602, "invalid intercom.ack token");
+    return roam.ack(...args, token, (deadlineAt) =>
+      secondaryEpoch(args[1], deadlineAt),
     );
   });
   const localBroker = () => {
@@ -1685,12 +1710,12 @@ export function createSkillRegistry(
   // ADR 0031: never resolve an alias from a partial list. A failed broker
   // read rejects the operation, not just that broker's contribution.
   const brokers = { primary, secondary };
-  const listEndpoints = async () => {
+  const listEndpoints = async (deadlineAt?: number) => {
     const lists = await Promise.all(
       (["primary", "secondary"] as const).map(async (broker) => {
         const client = brokers[broker];
         if (!client) return [];
-        const sessions = await client.listSessions();
+        const sessions = await client.listSessions(deadlineAt);
         return sessions.map((session) => ({ ...session, broker, client }));
       }),
     );
@@ -1789,9 +1814,13 @@ export function createSkillRegistry(
       );
     };
     // A withdrawn export address must not become an ordinary name alias.
-    if (!exact && to.startsWith(ROAM_ENDPOINT_PREFIX)) return refuseTarget();
+    const roamAddress = to.startsWith(ROAM_ENDPOINT_PREFIX);
+    if (!exact && roamAddress) return refuseTarget();
+    const deadlineAt = roamAddress
+      ? performance.now() + ROAM_SEND_MS
+      : undefined;
     const resolveUnique = async () => {
-      const matches = (await listEndpoints()).filter(
+      const matches = (await listEndpoints(deadlineAt)).filter(
         (session) => session.id === to || (!exact && session.name === to),
       );
       return matches.length === 1 ? matches[0] : undefined;
@@ -1837,27 +1866,24 @@ export function createSkillRegistry(
     // the lease). Past that write the broker owns delivery: the agent cannot
     // recall or cancel the message, and broker-side queued delivery can
     // outlive a later withdraw/expiry.
-    const result = await client.sendMessage(
+    return client.sendMessage(
       pinnedId,
       binding === undefined
         ? message
-        : () => roam.admit(pinnedId, binding, principal, message),
+        : () => roam.admit(pinnedId, binding, principal, message, deadlineAt),
       {
         targetId: pinnedId,
         targetEpoch: pinnedEpoch,
         liveOnly: exact,
+        ...(deadlineAt === undefined ? {} : { deadlineAt }),
+        ...(binding === undefined
+          ? {}
+          : { waitForAcceptance: (notice: string) => roam.waitForAck(notice) }),
         beforeWrite: () => {
           if (!presence.isActive(pinnedId, broker)) return refuseTarget();
         },
       },
     );
-    return binding === undefined
-      ? result
-      : {
-          delivery: "unknown",
-          injected: false,
-          note: "Broker notification is not a Roam input receipt; do not retry automatically",
-        };
   });
 
   // ADRs 0026–0028: gated at dispatch, with a confidential channel and a

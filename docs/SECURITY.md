@@ -330,12 +330,24 @@ Unsolicited, expired, stale and repeated notices do not authorize a wake. No req
 presence or the panel can invoke process control. An uncertain reply can follow
 successful placement or a lost message; do not retry automatically.
 
+[ADR 0043](adr/0043-roam-chat-receipts.md) adds an opt-in receipt, not another
+wake path. Only a successful claim can release a separate, unpredictable
+one-use ack token for that exact admission. After awaited Roam input placement,
+the current facet returns it with the original notice, endpoint and private
+instance via the same signed actual-loopback boundary. The agent checks the
+same active export generation, current endpoint epoch and original sender's
+current grant before recording proof. The capability and proof are bounded,
+short-lived and volatile; neither is exposed to the broker, remote callers,
+models or browsers. A broker receipt is never an acceptance; ack never places
+input. `accepted` is not model completion, and missing proof is not a reason
+to retry.
+
 **Identity limit:** a mesh peer ID is a claim bound into a proof of shared
 swarm membership, not individual peer authentication (ADR 0007). Known paired
 controls remain a separate kind. The relay neither makes peer allowlists a
 security boundary nor isolates a compromised local account that can access
-mesh credentials. Local registration and claim continue to use only the
-ordinary authenticated loopback path.
+mesh credentials. Local registration, claim and ack use only the ordinary
+authenticated loopback path.
 
 ## Optional Roam mTLS binding (M6)
 
@@ -352,8 +364,8 @@ browser credentials are unrelated.
 The binding is always remote, including on loopback; forwarding headers do not
 participate in that decision. TLS alone authorizes neither a skill nor
 execution. The only skill surface is list and exact send, with unchanged
-presence, admission and execution checks. No registration, claim, alias send,
-streaming, task or lifecycle control. In particular, possession of a mesh leaf
+presence, admission and execution checks. No registration, claim, ack, alias
+send, streaming, task or lifecycle control. In particular, possession of a mesh leaf
 and swarm key does not turn a remote connection into the local relay facet.
 
 This does not harden the ordinary HTTP listener against a compromised swarm

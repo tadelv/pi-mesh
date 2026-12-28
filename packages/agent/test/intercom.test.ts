@@ -342,6 +342,19 @@ async function startFixtureBroker(
   };
 }
 
+async function observeRoamNotice(broker: FixtureBroker, index: number) {
+  return vi.waitFor(() => {
+    const frame = broker.received.filter(({ type }) => type === "send")[index]
+      ?.raw as { message: { content: { text: string } } } | undefined;
+    expect(frame, "one exact submission reaches the broker").toBeDefined();
+    const notice = frame!.message.content.text;
+    expect(notice, "opaque correlation notice only").toMatch(
+      /^pi-mesh-roam-notice:[\da-f-]{36}$/,
+    );
+    return { noticeId: notice.slice(ROAM_NOTICE_PREFIX.length), frame };
+  });
+}
+
 function liveSession(id: string): FixtureSession {
   return {
     id,
@@ -1245,7 +1258,7 @@ describe("ADR 0023 intercom as a local channel", () => {
     },
   );
 
-  it("uses the existing Roam gate, relay and local claim over the restricted mTLS binding", async () => {
+  it("returns only the local authoritative receipt over restricted mTLS, even if the broker reply is lost", async () => {
     const dir = await mkdtemp(join(tmpdir(), "m6-tls-intercom-"));
     const target = {
       ...liveSession(`${ROAM_ENDPOINT_PREFIX}${randomUUID()}`),
@@ -1258,6 +1271,7 @@ describe("ADR 0023 intercom as a local channel", () => {
     const broker = await startFixtureBroker(dir, {
       sessions: [target, terminal],
       exactFeature: true,
+      dropReplyFor: target.id,
     });
     const captures = () =>
       broker.received.filter(({ type }) => type === "send");
@@ -1418,22 +1432,11 @@ describe("ADR 0023 intercom as a local channel", () => {
         "the remote binding rejects mixed selectors",
       ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
       expect(captures(), "denied attempts submit nothing").toHaveLength(0);
-      await expect(remote("intercom.send", input)).resolves.toMatchObject({
-        delivery: "unknown",
-        injected: false,
-      });
-      expect(
-        captures(),
-        "one allowed exact send reaches the broker",
-      ).toHaveLength(1);
-      const notice = (
-        captures()[0]?.raw as { message: { content: { text: string } } }
-      ).message.content.text;
-      expect(notice, "TLS uses the same opaque broker notice").toMatch(
-        /^pi-mesh-roam-notice:[\da-f-]{36}$/,
-      );
+      const exactSend = remote("intercom.send", input);
+      void exactSend.catch(() => undefined); // Teardown may close the socket after an earlier failed assertion.
+      const { noticeId } = await observeRoamNotice(broker, 0);
       const claim = {
-        notice_id: notice.slice(ROAM_NOTICE_PREFIX.length),
+        notice_id: noticeId,
         endpoint_id: target.id,
         instance_id: instanceId,
       };
@@ -1445,8 +1448,11 @@ describe("ADR 0023 intercom as a local channel", () => {
         remote("intercom.claim", claim),
         "an approved remote identity cannot claim",
       ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      const claimed = (
+        await local("intercom.claim", { ...claim, want_ack: true })
+      ).parsed;
       expect(
-        (await local("intercom.claim", claim)).parsed,
+        claimed,
         "the ordinary signed local claim consumes that still-live admission",
       ).toMatchObject({
         result: {
@@ -1458,12 +1464,44 @@ describe("ADR 0023 intercom as a local channel", () => {
                     session_id: sessionId,
                     text: input.message,
                     sender: { kind: "peer", id: callerIdentity.peerId },
+                    ack_token: expect.stringMatching(/^[\da-f-]{36}$/),
                   },
                 },
               },
             ],
           },
         },
+      });
+      const ack = {
+        ...claim,
+        ack_token: (
+          claimed.result as {
+            message: { parts: [{ data: { result: { ack_token: string } } }] };
+          }
+        ).message.parts[0].data.result.ack_token,
+      };
+      await expect(
+        remoteWithLocalIdentity("intercom.ack", ack),
+        "a signed local ID cannot ack via the remote loopback binding",
+      ).resolves.toMatchObject({ body: { id: null, error: { code: -32100 } } });
+      await expect(
+        remote("intercom.ack", ack),
+        "the remote allowlist denies even a valid token from an approved peer",
+      ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      expect(
+        (await local("intercom.ack", ack)).parsed,
+        "authenticated local ack succeeds with the very same capability",
+      ).toMatchObject({
+        result: {
+          message: { parts: [{ data: { result: { accepted: true } } }] },
+        },
+      });
+      await expect(
+        exactSend,
+        "remote sender gets only its own acceptance, no token or model receipt",
+      ).resolves.toEqual({
+        delivery: "accepted",
+        injected: false,
       });
       await remote("intercom.send", terminalInput);
       expect(
@@ -1487,6 +1525,15 @@ describe("ADR 0023 intercom as a local channel", () => {
     const broker = await startFixtureBroker(dir, {
       sessions: [target],
       exactFeature: true,
+      send: (_target, messageId) => ({
+        reply: { type: "delivered", delivery: "socket_delivered", messageId },
+        receipts: [
+          {
+            type: "message_receipt",
+            receipt: { status: "injected", messageId },
+          },
+        ],
+      }),
     });
     const sessionId = randomUUID();
     const instanceId = randomUUID();
@@ -1526,16 +1573,17 @@ describe("ADR 0023 intercom as a local channel", () => {
             | { message?: { parts: Array<{ data: { result: unknown } }> } }
             | undefined
         )?.message?.parts[0]?.data.result;
-      const set = (action: string) =>
+      const set = (action: string, epoch = target.endpointEpoch) =>
         rpc("session.presence", {
           action,
           session_id: target.id,
           instance_id: instanceId,
           broker: "secondary",
-          roam: { session_id: sessionId, endpoint_epoch: target.endpointEpoch },
+          roam: { session_id: sessionId, endpoint_epoch: epoch },
         });
+      let attempt = 0;
       const send = async () => {
-        const answer = await rpc(
+        const answer = rpc(
           "intercom.send",
           {
             target_id: target.id,
@@ -1544,25 +1592,24 @@ describe("ADR 0023 intercom as a local channel", () => {
           },
           callerIdentity,
         );
-        expect(
-          result(answer),
-          "the broker is not an authoritative Roam receipt",
-        ).toMatchObject({ delivery: "unknown", injected: false });
-        const frame = broker.received
-          .filter(({ type }) => type === "send")
-          .at(-1)?.raw as { message: { content: { text: string } } };
+        void answer.catch(() => undefined); // The original promise is still asserted below.
+        const { noticeId, frame } = await observeRoamNotice(broker, attempt++);
         expect(
           JSON.stringify(frame),
           "broker frame exposes neither real text, export proof nor author",
         ).not.toMatch(
           new RegExp(`${text}|${instanceId}|${callerIdentity.peerId}`),
         );
-        expect(
-          frame.message.content.text,
-          "opaque correlation notice only",
-        ).toMatch(/^pi-mesh-roam-notice:[\da-f-]{36}$/);
-        return frame.message.content.text.slice(ROAM_NOTICE_PREFIX.length);
+        return { noticeId, answer };
       };
+      const expectUnknown = async (answer: ReturnType<typeof rpc>) =>
+        expect(
+          result(await answer),
+          "legacy claims do not create an authoritative receipt",
+        ).toMatchObject({
+          delivery: "unknown",
+          injected: false,
+        });
       const claim = (
         id: string,
         proof = instanceId,
@@ -1576,9 +1623,17 @@ describe("ADR 0023 intercom as a local channel", () => {
           key,
         );
       expect(result(await set("register"))).toEqual({ active: true });
+      expect(server.agentCard().skills.map(({ id }) => id)).not.toContain(
+        "intercom.claim",
+      );
       expect(
-        server.agentCard().skills.some(({ id }) => id === "intercom.claim"),
-      ).toBe(false);
+        server.agentCard().skills.map(({ id }) => id),
+        "ack is not advertised in the agent card",
+      ).not.toContain("intercom.ack");
+      expect(
+        servedSkills(false, true, false, false, true),
+        "ack is not a LAN capability",
+      ).not.toContain("intercom.ack");
       expect(
         result(await rpc("intercom.list", {}, callerIdentity)),
       ).toMatchObject({
@@ -1597,7 +1652,7 @@ describe("ADR 0023 intercom as a local channel", () => {
         broker.received.filter(({ type }) => type === "send"),
         "legacy alias submits no plaintext to Roam",
       ).toHaveLength(0);
-      const once = await send();
+      const { noticeId: once, answer: legacyAnswer } = await send();
       const unsigned = await fetch(`http://127.0.0.1:${port}/`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "A2A-Version": "1.0" },
@@ -1693,19 +1748,22 @@ describe("ADR 0023 intercom as a local channel", () => {
           sender: { kind: "peer", id: callerIdentity.peerId },
         },
       ]);
-      const revoked = await send();
+      await expectUnknown(legacyAnswer);
+      const { noticeId: revoked, answer: revokedAnswer } = await send();
       originalAllowed = false;
       expect(
         (await claim(revoked)).parsed.error?.code,
         "revoked original grant refuses claim even though local claimant has a grant",
       ).toBe(-32102);
+      await expectUnknown(revokedAnswer);
       originalAllowed = true;
       expect(
         (await claim(revoked)).parsed.error?.code,
         "restoring the grant does not restore the denied admission",
       ).toBe(-32101);
-      const withdrawn = await send();
+      const { noticeId: withdrawn, answer: withdrawnAnswer } = await send();
       await set("withdraw");
+      await expectUnknown(withdrawnAnswer);
       expect(
         (await claim(withdrawn)).parsed.error?.code,
         "withdrawal invalidates the outstanding notice",
@@ -1713,15 +1771,98 @@ describe("ADR 0023 intercom as a local channel", () => {
       expect(result(await rpc("intercom.list", {}, callerIdentity))).toEqual({
         sessions: [],
       });
-      const rebound = await (async () => {
+      const { noticeId: rebound, answer: reboundAnswer } = await (async () => {
         await set("register");
         return send();
       })();
+      const previousEpoch = target.endpointEpoch;
       target.endpointEpoch = randomUUID();
       expect(
         (await claim(rebound)).parsed.error?.code,
         "a reconnected broker endpoint cannot claim the old admission",
       ).toBe(-32101);
+      await expectUnknown(reboundAnswer);
+      await set("withdraw", previousEpoch);
+      expect(
+        result(await set("register")),
+        "new epoch gets a current positive-control export",
+      ).toEqual({ active: true });
+      const beginProof = async () => {
+        const { noticeId, answer } = await send();
+        const input = { ...claimInput, notice_id: noticeId };
+        expect(
+          (await rpc("intercom.claim", { ...input, want_ack: "true" })).parsed
+            .error?.code,
+        ).toBe(-32602);
+        const claimed = result(
+          await rpc("intercom.claim", { ...input, want_ack: true }),
+        ) as { ack_token?: string };
+        expect(
+          claimed.ack_token,
+          "the local claimant receives one token",
+        ).toMatch(/^[\da-f-]{36}$/);
+        expect(
+          JSON.stringify(brokerSubmissions()),
+          "the broker never sees an ack capability",
+        ).not.toContain(claimed.ack_token);
+        return { input: { ...input, ack_token: claimed.ack_token }, answer };
+      };
+      const proof = await beginProof();
+      const unsignedAck = await fetch(`http://127.0.0.1:${port}/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "A2A-Version": "1.0" },
+        body: JSON.stringify(sendMessage("intercom.ack", proof.input)),
+      });
+      expect(
+        await unsignedAck.json(),
+        "unsigned ack cannot record even a valid capability",
+      ).toMatchObject({ error: { code: -32100 } });
+      expect(
+        await refusal(
+          dispatch.call(
+            sendMessage("intercom.ack", proof.input),
+            { kind: "peer", id: testIdentity.peerId },
+            plaintext,
+          ),
+        ),
+        "forwarding headers cannot make an ack local",
+      ).toMatchObject({ code: -32100 });
+      expect(
+        (await rpc("intercom.ack", proof.input, callerIdentity)).parsed.error
+          ?.code,
+        "another swarm member on loopback cannot ack",
+      ).toBe(-32100);
+      expect(
+        (await rpc("intercom.ack", proof.input, paired, wrongKey)).parsed.error
+          ?.code,
+        "paired callers cannot ack",
+      ).toBe(-32100);
+      expect(
+        (await rpc("intercom.ack", { ...proof.input, _presenceLocal: true }))
+          .parsed.error?.code,
+        "reserved metadata is rejected",
+      ).toBe(-32602);
+      expect(
+        result(await proof.answer),
+        "even a broker injected receipt does not count without a local ack",
+      ).toMatchObject({ delivery: "unknown", injected: false });
+      expect(
+        (await rpc("intercom.ack", proof.input)).parsed.error?.code,
+        "a previously valid capability cannot ack after sender timeout",
+      ).toBe(-32101);
+      const fresh = await beginProof();
+      expect(
+        result(await rpc("intercom.ack", fresh.input)),
+        "fresh authenticated loopback proof is the positive control",
+      ).toEqual({ accepted: true });
+      expect(result(await fresh.answer)).toEqual({
+        delivery: "accepted",
+        injected: false,
+      });
+      expect(
+        brokerSubmissions(),
+        "one notice per attempt: no ack or timeout submits another send",
+      ).toHaveLength(attempt);
     } finally {
       await server.stop();
       await broker.close();

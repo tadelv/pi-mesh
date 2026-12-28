@@ -21,7 +21,7 @@ protocol change.
 
 `caps` is a comma-separated list of skill names the agent serves, and it MUST
 list exactly the remotely reachable skills the listener actually answers. Local-only
-skills (`session.presence` and `intercom.claim`, ADRs 0024 and 0037) are deliberately omitted from
+skills (`session.presence`, `intercom.claim`, and `intercom.ack`) are deliberately omitted from
 `caps` and the agent card: they are answered only on the local loopback
 connection by the local swarm identity. Advertising a skill that would be refused
 is worse than omitting it.
@@ -78,9 +78,10 @@ Each skill also declares its **exposure**:
 | `run.stop` | **gated on the spawn policy** (recognised run layout required) | `{ run_id }` | `{ run_id, request_id: string\|null, requested: boolean, observed_state: RunState }`; terminal run answers `requested:false, request_id:null` and writes nothing; refused with `-32102` when closed, `-32108` for an unknown run, `-32109` for `RUN_CONTROL_UNAVAILABLE`, `-32004` when no recognised layout exists at all |
 | `run.steer` | **gated on the spawn policy** (recognised run layout required) | `{ run_id, message (non-blank, ≤128 KiB UTF-8) }` | `{ run_id, request_id: string\|null, requested: boolean, observed_state: RunState }`; `request_id` is the committed filename without `.json` (no filesystem path is exposed); a terminal run is `-32109` naming the observed state; refused with `-32102` when closed, `-32004` when no recognised layout exists at all |
 | `intercom.list` | peer (ungated; read, live local broker required) | `{}` | `{ sessions: [{ id, name?, cwd, model, pid, started_at, last_activity }] }` - which Pi sessions are **live right now** on this machine, not which transcript files exist; refused with `-32004` (naming the broker) when absent. Remote (mesh) calls return only broker sessions whose exact broker `id` has an active `session.presence` lease: unregistered/legacy, withdrawn and expired sessions are hidden (ADR 0023 amendment). The broker's `endpointEpoch` is retained internally for send pinning and never returned. |
-| `intercom.send` | **gated on the spawn policy** (live local broker required) | `{ to, message }` or exact `{ target_id, message }` | `{ delivery: delivered \| queued \| unknown \| failed, code?, reason?, injected, note? }`; refused with `-32102` when closed, `-32004` when the broker is absent, `-32101` when a remote `to` does not resolve uniquely to an active-lease broker session (unknown/ambiguous/hidden indistinguishable, nothing delivered). The resolved broker id AND its broker `endpointEpoch` are both pinned from the current list (a listing without an epoch is refused); the listing and lease are rechecked before connecting, and the lease is rechecked synchronously after connect/register immediately before the send frame is written. The broker's exact target (both `targetId` and `targetEpoch`) refuses a rebound endpoint with `E_TARGET_REBOUND`. Refusals happen before submission: once the send frame is written the broker owns delivery, the agent cannot recall or cancel it, and broker-side queued delivery to a disconnected session can outlive a later withdraw/expiry. Malformed principal metadata on a filtered skill is `-32602`, never an unfiltered local call. |
+| `intercom.send` | **gated on the spawn policy** (live local broker required) | `{ to, message }` or exact `{ target_id, message }` | `{ delivery: delivered \| queued \| unknown \| failed \| accepted, code?, reason?, injected, note? }`; refused with `-32102` when closed, `-32004` when the broker is absent, `-32101` when a remote `to` does not resolve uniquely to an active-lease broker session (unknown/ambiguous/hidden indistinguishable, nothing delivered). The resolved broker id AND its broker `endpointEpoch` are both pinned from the current list (a listing without an epoch is refused); the listing and lease are rechecked before connecting, and the lease is rechecked synchronously after connect/register immediately before the send frame is written. The broker's exact target (both `targetId` and `targetEpoch`) refuses a rebound endpoint with `E_TARGET_REBOUND`. Refusals happen before submission: once the send frame is written the broker owns delivery, the agent cannot recall or cancel it, and broker-side queued delivery to a disconnected session can outlive a later withdraw/expiry. Malformed principal metadata on a filtered skill is `-32602`, never an unfiltered local call. |
 | `session.presence` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ action: "register" \| "renew" \| "withdraw", session_id, instance_id, broker?: "secondary", roam? }` | `{ active: boolean }`; refused with `-32100` outside the local boundary, `-32602` on malformed input |
-| `intercom.claim` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ notice_id, endpoint_id, instance_id }` | `{ session_id, text, sender: { kind: "peer" \| "control", id } }` once on admission; otherwise no data (ADR 0037) |
+| `intercom.claim` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ notice_id, endpoint_id, instance_id, want_ack?: boolean }` | `{ session_id, text, sender: { kind: "peer" \| "control", id }, ack_token? }` once on admission; otherwise no data (ADRs 0037, 0043) |
+| `intercom.ack` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ notice_id, endpoint_id, instance_id, ack_token }` | `{ accepted: true }` once for a current claimed Roam admission; no work is submitted (ADR 0043) |
 | `session.decisions` | **gated on the spawn policy** (job manager required; confidential transport required) | `{}` or `{ job_id? }` | `{ decisions: [PendingDecision], receipts: [DecisionReceipt] }`; owner (paired control origin) sees its own jobs; a paired control delegate named by an applicable owner grant may observe pending items with server-computed `authority` (`owner` or `delegate`) and `answerable`; receipts are visible to the owner and to a paired delegate whose applicable grant covers that receipt's owner, delegate, node, canonical cwd, job, handle and expiry; refused with `-32110` on a non-confidential transport |
 | `session.decision.respond` | **gated on the spawn policy** (job manager required; confidential transport required) | `{ handle, answer, job_id? }` | `{ receipt: DecisionReceipt }`; `answer` is `{ kind: "choice", value }` for `select` (exact advertised option), `{ kind: "text", value }` for `input` (≤4096 UTF-8 bytes), `{ kind: "confirm", value: boolean }` for `confirm`, or `{ kind: "cancel" }`; refused with `-32110` non-confidential, `-32111` unknown/expired/retired/wrong-job, `-32112` already resolved (race/duplicate), `-32100` unauthorized owner/delegate, `-32602` wrong answer type/value |
 | `session.decisions.configure` | **gated on the spawn policy** (job manager required; confidential transport required; owner paired control only) | `{ action: "set_standing", grant }` \| `{ action: "clear_standing", grant_id }` \| `{ action: "set_override", job_id, override }` \| `{ action: "clear_override", job_id }` \| `{ action: "classify", handle, job_id?, action_id }` \| `{ action: "list" }` | `{ standing: Grant[], overrides: [{ job_id, override }], classified?: { handle, job_id, action_id } }`; refused with `-32110` non-confidential, `-32100` for a swarm peer or non-owner, `-32103` for an unknown job, `-32111` for an unknown/mismatched classify handle, `-32602` malformed grant/override/classify |
@@ -163,9 +164,10 @@ not a name or prefix; the message cap is 4096 UTF-8 bytes. The authenticated
 call still passes the same gate, lease and endpoint pin checks. The local
 broker must negotiate `exact-send-v1`, otherwise the agent refuses without
 submitting. Exact mode uses the broker's pinned live target rather than its
-name or disconnected mailbox path. A lost broker reply after submission or
-unexpected `queued` response is `unknown`, never a reason to retry. Legacy
-`to` and its mailbox behavior are unchanged. This selector alone does not
+name or disconnected mailbox path. For non-Roam exact chat, a lost broker
+reply after submission or unexpected `queued` response is `unknown`, never
+a reason to retry. Roam ignores broker replies entirely. Legacy `to` and its
+mailbox behavior are unchanged. This selector alone does not
 admit a Roam worker wake.
 
 ### Roam relay (isolated M6, ADR 0037)
@@ -194,9 +196,8 @@ admit a Roam worker wake.
   admissions, refusing capacity exhaustion; each expires within 30 seconds.
   The only broker content is `pi-mesh-roam-notice:<uuid>`. A notice is not a
   bearer grant. Roam sends neither text nor attribution back in its claim.
-  Legacy aliases cannot reach Roam, and the sender sees `delivery:"unknown"`,
-  `injected:false` after broker submission: a broker receipt is not a Roam
-  input receipt. Never retry automatically.
+  Legacy aliases cannot reach Roam. After submission, only the authoritative
+  ack below can change the sender's outcome from `unknown` to `accepted`.
 - `intercom.claim` is on the existing authenticated A2A listener. An actual
   loopback connection with the agent's own swarm identity is required; paired,
   unsigned or other peer requests cannot claim. Validate notice UUID, exact
@@ -213,6 +214,36 @@ admit a Roam worker wake.
   or resubmitting. Explicit stop or export withdrawal still blocks the wake.
   Use only agent-returned text and labelled attribution. A claim
   or notice carries no create, delegation, read-history or control authority.
+
+### Authoritative Roam acceptance (ADR 0043)
+
+1. A successful claim with `want_ack: true` may additionally return
+   `ack_token`, an independent random UUID, while the sender's receipt window
+   is open. Omitted or false keeps the legacy claim result. Agents before
+   ADR 0043 reject the new field; enable it only against a compatible agent.
+   A successful late claim may still supply admitted input but returns no
+   token. No token goes to the source, browser, model, or broker.
+2. Only after awaited `SessionControl.send` succeeds for that exact, still
+   exported session, the destination facet calls `intercom.ack` on the same
+   configured ordinary agent over authenticated actual loopback. Send the bare
+   notice UUID, exact prefixed endpoint ID, private instance UUID, and the
+   token from that claim. Extra fields, malformed values or a non-boolean
+   `want_ack` are `-32602`; callers outside the local boundary are `-32100`.
+   Unknown, stale, used or mismatched proof is `-32101`, and a denied original
+   execution grant is `-32102`. The capability is reserved once and checked
+   against the current export generation and a fresh broker epoch. Ack does
+   not place input or authorize additional operations.
+3. The sender sees `{ delivery: "accepted", injected: false }` only on
+   timely, valid proof. This means Roam accepted the input, **not** that a
+   turn started or finished. After submission missing or late proof means
+   `{ delivery: "unknown", injected: false, note }`; a lost sender reply is
+   also unknown to the caller. Never resend, retry, or fall back on uncertainty.
+   Broker responses (including `injected` receipts) cannot supply proof.
+
+The agent waits at most 2,500 ms from notice submission, clipped to 4,500 ms
+from the destination skill handler's start. A timely ack can arrive before the
+sender starts waiting. The short receipt deadline does not cancel the original
+30-second admission. Terminal and Pocket `intercom.send` semantics are unchanged.
 
 Steering is gated with spawning because injected prompts cause tool
 execution. Stopping is not gated: `session.abort` and `process.stop` are
@@ -734,7 +765,7 @@ mapping. These checks do not replace the ordinary swarm proofs.
   only `message/send` for `intercom.list` or exact `intercom.send` with
   `target_id` and no `to` is accepted. `intercom.send` uses the ordinary
   execution grant and exact endpoint/lease/relay checks. TLS is confidential but
-  always classified as remote, even on loopback; no presence or claim.
+  always classified as remote, even on loopback; no presence, claim or ack.
 - A TLS negotiation failure has no HTTP response. A verified chain with an
   unapproved client leaf, or a handshake claim inconsistent with its binding
   (including a paired ID), gets HTTP 403. Unknown routes return 404 for an

@@ -27,6 +27,7 @@ import { createAgentServer } from "../src/server.js";
 import {
   loopback,
   makeRoamPki,
+  refusal,
   reserveLoopbackPort,
   tempLoopbackPort,
   tlsJson,
@@ -446,10 +447,10 @@ describe("Roam TLS binding", () => {
       const wrongPin = await outbound(tlsPort, {
         fingerprint256: pki.unmapped.fingerprint256,
       });
-      await expect(
-        handshake(wrongPin.peer, wrongPin.opts),
+      expect(
+        await refusal(handshake(wrongPin.peer, wrongPin.opts)),
         "outbound CA trust alone is insufficient",
-      ).rejects.toMatchObject({
+      ).toMatchObject({
         cause: {
           message: expect.stringMatching(
             /server certificate does not match the operator binding/,
@@ -521,10 +522,12 @@ describe("Roam TLS binding", () => {
         handshake(client.peer, missingTls),
         "a resolved confidential target cannot be used with HTTP options",
       ).rejects.toThrow(/TLS options are required/);
-      await expect(
-        handshake(ordinary, client.opts),
+      expect(
+        await refusal(handshake(ordinary, client.opts)),
         "a legacy peer record cannot claim TLS resolution",
-      ).rejects.toThrow(/requires a resolved peer/);
+      ).toMatchObject({
+        message: expect.stringMatching(/requires a resolved peer/),
+      });
       const plainEndpoint = await outbound(port);
       await expect(
         handshake(plainEndpoint.peer, plainEndpoint.opts),

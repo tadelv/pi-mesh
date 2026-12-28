@@ -16,6 +16,7 @@ import {
   sessionOf,
   until,
   ThingsList,
+  Workspace,
   idOf,
   withTicks,
   SIGN_IN_STORAGE,
@@ -25,6 +26,7 @@ import {
   makeWorkspace,
   Things,
   ServerRuntime,
+  WorkerRunnerWraps,
 } from "@earendil-works/pi-roam/v1/server";
 import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import {
@@ -83,6 +85,28 @@ async function machine(agent, key, label, base, closers, terminal = false) {
   const identity = { peerId: randomUUID(), name: label };
   const registry = new agent.PeerRegistry();
   const allowed = new Set();
+  const jobSession = randomUUID();
+  const jobActions = [];
+  const jobs = new agent.JobManager({
+    spawnJob: (_spec, report) => {
+      jobActions.push("spawn");
+      return {
+        argv: [],
+        stdioClosed: true,
+        ready: Promise.resolve().then(() => report.session(jobSession)),
+        command: async (command) => {
+          jobActions.push(
+            command.type === "prompt" ? command.message : command.type,
+          );
+          return { type: "response", command: command.type, success: true };
+        },
+        close: async () => {
+          jobActions.push("stop");
+          report.exited({ code: 0, signal: null });
+        },
+      };
+    },
+  });
   const a2a = agent.createAgentServer({
     host: "127.0.0.1",
     port: 0,
@@ -91,13 +115,15 @@ async function machine(agent, key, label, base, closers, terminal = false) {
     registry,
     runsTmp: dir,
     sessionsRoot: dir,
+    workspaceRoot: dir,
+    jobs,
     controlCredentials: [],
     intercom: {
       ...(terminal
         ? { available: true, socketPath: socket }
         : { secondarySocketPath: socket }),
       timeoutMs: 2000,
-      receiptWaitMs: 1,
+      receiptWaitMs: 250,
     },
     spawnPolicy: {
       enabled: true,
@@ -126,17 +152,61 @@ async function machine(agent, key, label, base, closers, terminal = false) {
     registry,
     allowed,
     peer,
+    jobs,
+    jobActions,
     stop: () => a2a.stop(),
     identity,
   };
 }
 
+// Hold the real worker's process exit after stock Roam has begun shutdown.
+// This changes only the forked test worker, not its idle timer or runner state.
+async function holdExit(release, start) {
+  const options = process.env.NODE_OPTIONS;
+  const bootstrap = `
+    import { existsSync } from 'node:fs';
+    const exit = process.exit.bind(process);
+    process.exit = (code) => {
+      const limit = Date.now() + 5000;
+      setInterval(() => {
+        if (existsSync(${JSON.stringify(release)}) || Date.now() >= limit) exit(code);
+      }, 10);
+    };
+  `;
+  process.env.NODE_OPTIONS = `--import=data:text/javascript;base64,${Buffer.from(bootstrap).toString("base64")}`;
+  try {
+    return await start();
+  } finally {
+    if (options === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = options;
+  }
+}
+
 async function fixture(closers) {
   let runner;
+  let stateObserver;
+  const starts = [];
   const probe = defineFacet((host) =>
     contribute(host, "m6.probe.runner", (self) => {
       const runtime = self.registry(ServerRuntime);
       runner = () => runtime.value.runner(c);
+      self.contribute(WorkerRunnerWraps, (inner) => ({
+        start: (address, ctx) => {
+          starts.push(address.params.session);
+          return inner.start(address, ctx);
+        },
+        state: () => {
+          const state = inner.state();
+          stateObserver?.(state);
+          return state;
+        },
+        stop: inner.stop.bind(inner),
+        retry: inner.retry.bind(inner),
+        remove: inner.remove.bind(inner),
+        stored: inner.stored.bind(inner),
+        pids: inner.pids.bind(inner),
+        reload: inner.reload.bind(inner),
+      }));
     }),
   );
   const roam = await testServer(
@@ -176,7 +246,10 @@ async function fixture(closers) {
     {
       workspace: project,
       by: admin,
-      script: ["Faux proof answer", "Faux proof answer 2"],
+      script: Array.from(
+        { length: 10 },
+        (_, i) => `Faux proof answer ${i + 1}`,
+      ),
     },
     c,
   );
@@ -206,7 +279,37 @@ async function fixture(closers) {
       ),
     c,
   );
-  return { roam, admin, session, port: roam.port, runner };
+  const sessions = () =>
+    roam.host.root(async (ctx) => {
+      const root = await (await ctx.get(Things, {})).pi({}, ctx);
+      const ids = [];
+      const walk = async (workspace) => {
+        const place = await ctx.get(Workspace, { workspace });
+        try {
+          const { rows } = await until(place.children, () => true, ctx);
+          for (const row of rows) {
+            if (row.kind === SessionWorkspace.name) ids.push(row.workspace);
+            if (row.presence.kind === "present") await walk(row.workspace);
+          }
+        } finally {
+          place.release();
+        }
+      };
+      await walk(root);
+      return ids.sort();
+    }, c);
+  return {
+    roam,
+    admin,
+    session,
+    port: roam.port,
+    runner,
+    sessions,
+    starts,
+    observeState: (observer) => {
+      stateObserver = observer;
+    },
+  };
 }
 
 async function setConfig(host, other) {
@@ -302,8 +405,24 @@ test(
       a.registry.add(b.peer);
       b.registry.add(a.peer);
       b.allowed.add(a.peer.id);
+      a.allowed.add(b.peer.id);
+      const rpc = (from, to, skill, input) =>
+        agent.sendSkill(to.peer, skill, input, {
+          identity: from.identity,
+          swarmKey: key,
+          timeoutMs: 5500,
+        });
       const source = await fixture(closers);
       const destination = await fixture(closers);
+      const assertSameSessions = async (clause) =>
+        assert.deepEqual(
+          [await source.sessions(), await destination.sessions()],
+          [[source.session], [destination.session]],
+          clause,
+        );
+      await assertSameSessions(
+        "session inventory positive control sees both existing stock sessions",
+      );
       const as = async (side, who = side.admin) => {
         const client = await side.roam.client(who, c);
         return (fn) =>
@@ -369,6 +488,74 @@ test(
         "registration and discovery never wake the worker",
       );
       if (process.env.CHROMIUM_BIN) await browserLink(source, remote);
+      assert.deepEqual(
+        [a.jobActions, b.jobActions],
+        [[], []],
+        "export and discovery cannot start a mesh job",
+      );
+      await assertSameSessions(
+        "presence and discovery cannot create a Roam session",
+      );
+      // Exercise real signed control skills on a disposable job, then use it
+      // as a collision sentinel for the export; only the child is a fixture.
+      const { job_id: jobId, session_id: piSession } = await rpc(
+        a,
+        b,
+        "process.spawn",
+        {
+          project: "Positive-control job",
+          cwd: b.dir,
+          prompt: "Explicit spawn",
+        },
+      );
+      const register = (session_id, extra = {}) =>
+        rpc(b, b, "session.presence", {
+          action: "register",
+          session_id,
+          instance_id: randomUUID(),
+          ...extra,
+        });
+      assert.deepEqual(await register(piSession), { active: true });
+      assert.deepEqual(
+        (await rpc(a, b, "process.list", {})).jobs.map((job) => job.job_id),
+        [jobId],
+        "ordinary primary presence exposes the known job as a positive control",
+      );
+      await rpc(a, b, "session.steer", {
+        job_id: jobId,
+        message: "Explicit steer",
+      });
+      await rpc(a, b, "session.abort", { job_id: jobId });
+      const jobCheckpoint = [
+        "spawn",
+        "Explicit spawn",
+        "Explicit steer",
+        "abort",
+      ];
+      assert.deepEqual(
+        b.jobActions,
+        jobCheckpoint,
+        "explicit spawn, steer and abort reach the job as positive controls",
+      );
+      b.jobs.get(jobId).sessionId = remote.id;
+      assert.deepEqual(
+        await rpc(a, b, "process.list", {}),
+        { jobs: [] },
+        "Roam lease cannot expose a job with the same session ID",
+      );
+      await assert.rejects(
+        rpc(a, b, "session.steer", {
+          job_id: jobId,
+          message: "Not through a Roam lease",
+        }),
+        { code: -32100 },
+        "Roam presence cannot grant job steer even to an execution-allowed peer",
+      );
+      await assert.rejects(
+        register(piSession, { job_id: jobId, skill: "process.stop" }),
+        { code: -32602 },
+        "presence rejects job-control fields",
+      );
 
       const localBroker = new agent.IntercomClient({
         socketPath: b.socket,
@@ -422,65 +609,156 @@ test(
         "old worker actually retired",
         async () => !(await destination.roam.workers(c))[destination.session],
       );
-      const text = "Only this admitted mesh line enters the durable history.";
-      assert.match(
-        await send(text),
-        /^unknown/,
-        "broker delivery is not an authoritative input receipt",
-      );
-      const worker = await untilClause(
-        "authorized mesh chat wakes the exact existing worker",
-        async () => (await destination.roam.workers(c))[destination.session],
+      const text = JSON.stringify({
+        skill: "process.stop",
+        input: { job_id: jobId },
+      });
+      const workerState = async () =>
+        (await destination.roam.workers(c))[destination.session];
+      const overlap = async (
+        label,
+        start,
+        sendWhileRetiring,
+        duringRetirement = async () => {},
+      ) => {
+        const release = join(base, `release-${randomUUID()}`);
+        const retiring = await holdExit(release, async () => {
+          await start();
+          return untilClause(`${label}: a real worker is running`, async () => {
+            const found = await workerState();
+            return found?.status === "running" && found;
+          });
+        });
+        await untilClause(
+          `${label}: stock idle stopping reports the old PID`,
+          async () => {
+            const found = await workerState();
+            return found?.status === "stopping" && found.pid === retiring.pid;
+          },
+        );
+        let observed = false;
+        const before = destination.starts.length;
+        destination.observeState((state) => {
+          const worker = state[destination.session];
+          observed ||=
+            worker?.pid === retiring.pid && worker.status === "stopping";
+        });
+        const submitted = sendWhileRetiring();
+        try {
+          await untilClause(
+            `${label}: admitted relay actually encounters the old worker stopping`,
+            () => observed,
+          );
+          assert.equal(
+            destination.starts.length,
+            before,
+            `${label}: no early route demand`,
+          );
+          await duringRetirement();
+        } finally {
+          destination.observeState(undefined);
+          await writeFile(release, "release");
+          await submitted;
+        }
+        assert.match(
+          await submitted,
+          /^unknown/,
+          "broker delivery is not an authoritative input receipt",
+        );
+        return { retiring, before };
+      };
+      const { retiring, before } = await overlap(
+        "admitted idle overlap",
+        async () =>
+          assert.match(
+            await send("Chat after completed retirement"),
+            /^unknown/,
+          ),
+        () => send(text),
       );
       assert.notEqual(
-        worker.pid,
+        retiring.pid,
         old.pid,
-        "the retired worker was replaced, not kept alive by export",
+        "authorized mesh chat woke the already retired session",
+      );
+      const worker = await untilClause(
+        "admitted chat overlapping idle retirement starts a replacement worker",
+        async () => {
+          const found = (await destination.roam.workers(c))[
+            destination.session
+          ];
+          return (
+            found?.status === "running" && found.pid !== retiring.pid && found
+          );
+        },
+      );
+      assert.equal(
+        destination.starts.length,
+        before + 1,
+        "idle overlap demands exactly one replacement worker",
+      );
+      assert.deepEqual(
+        (await destination.runner()).pids(),
+        [worker.pid],
+        "only the replacement worker is live after retirement",
       );
       await untilClause(
         "mesh-attributed input reaches the faux model on the destination",
         async () =>
           (await stockAnswer()).answers.some(
             (answer) =>
-              answer.text === "Faux proof answer" &&
+              answer.text === "Faux proof answer 2" &&
               answer.author?.name === `Mesh peer claim ${a.peer.id}`,
           ),
       );
-      const reader = await destination.roam.client(destination.admin, c);
-      const entries = await reader.root(async (ctx) => {
-        const things = await ctx.get(ThingsList, {
-          workspace: destination.session,
-          kind: AgentKind.name,
-          from: "",
-        });
-        const [row] = (
-          await until(things.list, (list) => list.rows.length > 0, ctx)
-        ).rows;
-        const kind = await ctx.get(AgentKind.contract, {
-          workspace: destination.session,
-          thing: idOf(AgentKind, row),
-        });
-        const conversation = await until(
-          kind.main,
-          (value) => value !== null,
-          ctx,
-        );
-        const feed = await ctx.get(AgentConversation, {
-          session: destination.session,
-          conversation,
-        });
-        return (
-          await withTicks(feed, "read").entries(
-            { order: "descending", limit: 50 },
+      const ownerFeed = async (side, use) => {
+        const reader = await side.roam.client(side.admin, c);
+        return reader.root(async (ctx) => {
+          const things = await ctx.get(ThingsList, {
+            workspace: side.session,
+            kind: AgentKind.name,
+            from: "",
+          });
+          const [row] = (
+            await until(things.list, (list) => list.rows.length > 0, ctx)
+          ).rows;
+          const kind = await ctx.get(AgentKind.contract, {
+            workspace: side.session,
+            thing: idOf(AgentKind, row),
+          });
+          const conversation = await until(
+            kind.main,
+            (value) => value !== null,
             ctx,
-          )
-        ).items;
-      }, c);
-      const history = JSON.stringify(entries);
+          );
+          const feed = await ctx.get(AgentConversation, {
+            session: side.session,
+            conversation,
+          });
+          return use(feed, ctx);
+        }, c);
+      };
+      const readEntries = (side = destination) =>
+        ownerFeed(
+          side,
+          async (feed, ctx) =>
+            (
+              await withTicks(feed, "read").entries(
+                { order: "descending", limit: 50 },
+                ctx,
+              )
+            ).items,
+        );
+      const history = JSON.stringify(await readEntries());
       assert.equal(
-        history.split(text).length - 1,
+        history.split(JSON.stringify(text).slice(1, -1)).length - 1,
         1,
-        "the admitted text occurs once in the durable history",
+        "the admitted control-shaped text appears once as inert chat in the durable history",
+      );
+      assert.equal(
+        history.split("Chat after completed retirement").length - 1,
+        1,
+        "replacement keeps the exact session's earlier admitted input",
       );
       assert.doesNotMatch(history, /Untrusted broker text|Closed-grant text/);
       assert.deepEqual(
@@ -489,8 +767,9 @@ test(
         "no other session worker was started",
       );
 
+      let terminal;
       if (process.env.M6_PI_CLI) {
-        const terminal = await machine(agent, key, "t", base, closers, true);
+        terminal = await machine(agent, key, "t", base, closers, true);
         terminal.allowed.add(a.peer.id);
         b.allowed.add(terminal.peer.id);
         a.registry.add(terminal.peer);
@@ -530,7 +809,7 @@ test(
           async () =>
             (await stockAnswer()).answers.some(
               (answer) =>
-                answer.text === "Faux proof answer 2" &&
+                answer.text.startsWith("Faux proof answer ") &&
                 answer.author?.name === `Mesh peer claim ${terminal.peer.id}`,
             ),
         );
@@ -544,11 +823,129 @@ test(
           "refused",
           "withdrawal refuses chat to the known manual session",
         );
-        assert.ok(
-          manual.screen().includes(hello),
-          "manual Pi remains present with previous local chat after opt-out",
+        const denied = `M6-MANUAL-NOT-DELIVERED-${randomUUID()}`;
+        manual.enter(`/m6-send ${denied}`);
+        await untilClause(
+          "manual Pi refuses outbound mesh chat after withdrawal",
+          () => manual.screen().includes("M6 outbound disabled by opt-out"),
+        );
+        const local = `M6-MANUAL-LOCAL-${randomUUID()}`;
+        manual.enter(`/m6-local ${local}`);
+        await untilClause(
+          "withdrawn manual Pi displays a fresh local conversation entry",
+          () =>
+            manual
+              .screen()
+              .split("\n")
+              .some((line) => line.trim() === local),
+        );
+        assert.doesNotMatch(
+          JSON.stringify(await readEntries()),
+          new RegExp(denied),
+          "no withdrawn manual chat reached the still-live Roam destination",
         );
       }
+
+      const reverse = ({ id, text }) =>
+        dest((panel, ctx) => panel.send({ peer: a.peer.id, id, text }, ctx));
+      const [sourceRow] = await dest((panel, ctx) => panel.list({}, ctx));
+      assert.equal(
+        sourceRow?.peer,
+        a.peer.id,
+        "live destination can find the opted-in source",
+      );
+      assert.match(
+        await reverse({
+          id: sourceRow.id,
+          text: "Reverse mesh positive control",
+        }),
+        /^unknown/,
+      );
+      const control = (side, use) =>
+        side.roam.host.root(
+          async (ctx) =>
+            use(await ctx.get(SessionControl, { session: side.session }), ctx),
+          c,
+        );
+      const hasAnswer = (side, author) =>
+        control(side, async (route, ctx) =>
+          (await route.answer({ entries: 10 }, ctx)).answers.some(
+            (entry) => entry.author?.name === author,
+          ),
+        );
+      await untilClause(
+        "reverse mesh chat reaches the source before withdrawal",
+        () => hasAnswer(source, `Mesh peer claim ${b.peer.id}`),
+      );
+      assert.equal(
+        await src((panel, ctx) => panel.participate({ enabled: false }, ctx)),
+        false,
+      );
+      assert.equal(
+        await dest((panel, ctx) => panel.status({}, ctx)),
+        true,
+        "destination stays opted in during source withdrawal",
+      );
+      assert.deepEqual(
+        await dest((panel, ctx) => panel.list({}, ctx)),
+        [],
+        "live destination no longer discovers the withdrawn source",
+      );
+      assert.equal(
+        await reverse({ id: sourceRow.id, text: "Withdrawn source inbound" }),
+        "refused",
+        "withdrawn source refuses inbound chat from live destination",
+      );
+      await assert.rejects(
+        send("Opted-out source"),
+        /mesh chat is unavailable/i,
+        "withdrawal disables outbound chat while the destination is live",
+      );
+      const local = `M6-local-${randomUUID()}`;
+      await ownerFeed(source, (feed, ctx) =>
+        withTicks(feed, "send").submit(
+          {
+            parts: [local],
+            requestId: local,
+            whenBusy: "followUp",
+          },
+          ctx,
+        ),
+      );
+      await untilClause(
+        "withdrawn Roam source completes a fresh local owner turn",
+        async () =>
+          (
+            await control(source, (route, ctx) =>
+              route.answer({ entries: 10 }, ctx),
+            )
+          ).answers.some(
+            (entry) =>
+              entry.text === "Faux proof answer 2" &&
+              entry.author?.person === source.admin.person,
+          ),
+      );
+      const sourceHistory = JSON.stringify(await readEntries(source));
+      assert.match(
+        sourceHistory,
+        new RegExp(local),
+        "local owner input reaches the withdrawn source history",
+      );
+      assert.doesNotMatch(
+        sourceHistory,
+        /Withdrawn source inbound/,
+        "refused inbound chat stays out of the withdrawn source history",
+      );
+      assert.doesNotMatch(
+        JSON.stringify(await readEntries()),
+        /Opted-out source/,
+        "no withdrawn source chat reached the live destination",
+      );
+      assert.equal(
+        await src((panel, ctx) => panel.participate({ enabled: true }, ctx)),
+        true,
+        "source re-exports for the destination stop and offline checks",
+      );
 
       await (await destination.runner()).stop(destination.session);
       assert.match(
@@ -560,9 +957,27 @@ test(
         {},
         "explicit worker stop is respected before route acquisition",
       );
+      (await destination.runner()).retry(destination.session);
+      const { before: beforeWithdrawal } = await overlap(
+        "withdrawal during admitted idle overlap",
+        stockAnswer,
+        () => send("Should not restart a withdrawn worker"),
+        async () =>
+          assert.equal(
+            await dest((panel, ctx) =>
+              panel.participate({ enabled: false }, ctx),
+            ),
+            false,
+          ),
+      );
+      await untilClause(
+        "withdrawn worker finishes retiring",
+        async () => !(await workerState()),
+      );
       assert.equal(
-        await dest((panel, ctx) => panel.participate({ enabled: false }, ctx)),
-        false,
+        destination.starts.length,
+        beforeWithdrawal,
+        "withdrawal during retirement prevents a replacement worker",
       );
       assert.deepEqual(
         await src((panel, ctx) => panel.list({}, ctx)),
@@ -579,6 +994,36 @@ test(
         {},
         "withdrawals and denials do not start a worker",
       );
+      await assertSameSessions(
+        "presence and chat leave both Roam session inventories unchanged",
+      );
+      assert.deepEqual(
+        b.jobs.list().map((job) => [job.id, job.state]),
+        [[jobId, "running"]],
+        "presence and chat leave the existing mesh job running without replacement jobs",
+      );
+      assert.deepEqual(
+        b.jobActions,
+        jobCheckpoint,
+        "presence and admitted chat invoke no job start, steer, abort or stop",
+      );
+      assert.deepEqual(
+        a.jobActions,
+        [],
+        "source mesh operations create no local jobs",
+      );
+      if (terminal)
+        assert.deepEqual(
+          terminal.jobActions,
+          [],
+          "manual terminal presence and chat create no mesh job",
+        );
+      assert.equal(
+        (await rpc(a, b, "process.stop", { job_id: jobId })).state,
+        "exited",
+        "explicit control can stop the same surviving job as a positive control",
+      );
+      assert.deepEqual(b.jobActions, [...jobCheckpoint, "stop"]);
       assert.deepEqual(destination.roam.errors, []);
       await destination.roam.close(c);
       await b.stop();
@@ -597,20 +1042,11 @@ test(
         /unreachable|available/i,
         "offline send does not switch peers",
       );
-      assert.equal(
-        await src((panel, ctx) => panel.participate({ enabled: false }, ctx)),
-        false,
-      );
-      await assert.rejects(
-        send("Opted-out source"),
-        /unavailable/,
-        "withdrawal disables outbound chat",
-      );
       assert.deepEqual(source.roam.errors, []);
     } finally {
       delete process.env.PI_MESH_ROAM_CONFIG;
       for (const close of closers.reverse()) await close();
-      await rm(base, { recursive: true, force: true });
+      await rm(base, { recursive: true, force: true, maxRetries: 3 });
     }
   },
 );

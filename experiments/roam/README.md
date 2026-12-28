@@ -66,7 +66,7 @@ that cannot be a registered ID, the negotiated exact path refuses the departed
 endpoint. Separate connections can also register the same sender label: broker
 metadata does not prove who passed a mesh grant.
 
-## Live relay and native pane (about 7 seconds on Artemis)
+## Live relay and native pane (about 15 seconds on Artemis)
 
 Use the same installed Roam package and Chromium as above, plus the installed
 Intercom 0.19.0 and Pi 1.12.0. Run in Bash from the repo root. Replace the three
@@ -111,11 +111,15 @@ exercises an exact A2A reply. It uses no model credentials. Without these flags,
 only the core relay is exercised; a pass does not imply browser or terminal
 coverage.
 
-The closed-grant and unadmitted broker cases prove refusal before wake, the
-admitted send wakes the same session after idle retirement, and the reply from
-manual Pi reaches that session. The test reads the resulting history on the
-**destination** as its owner, not through the source plugin. It checks explicit
-stop, opt-out, credential-free links and offline refusal in the loopback setup.
+The live test holds the real worker's exit at idle retirement, submits through
+mesh, and verifies one replacement worker and one admitted input in the same
+history. Withdrawal during this wait and explicit stop do not start a worker.
+With both hosts up, the opted-out Roam source refuses chat in both directions
+but accepts a new local owner turn. Manual Pi also refuses both mesh directions
+and appends a fresh local entry without a model. A disposable mesh job and the
+stock session inventories are positive controls for the no-create/no-control
+checks. The test reads the destination's history as its owner, not through the
+source plugin, and checks credential-free links and offline refusal.
 
 The agent tests separately cover registration proof, revocation between send
 and claim, concurrent claims, rebind, TTL and capacity. The current agent

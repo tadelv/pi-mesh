@@ -324,8 +324,10 @@ registration proof. Roam claims over the actual loopback socket with the
 agent's local swarm identity and independent per-export registration evidence.
 The agent rechecks lease and epoch, checks the original grant and consumes once
 before releasing data. The Roam facet accepts only that data and rechecks local
-consent, existence and explicit stop before calling stock Roam. Unsolicited,
-expired, stale and repeated notices do not authorize a wake. No request via
+consent, existence and explicit stop before calling stock Roam, including
+when an admitted message waits for idle retirement. The reserved Roam ID
+namespace cannot become a plaintext primary address or a legacy name alias.
+Unsolicited, expired, stale and repeated notices do not authorize a wake. No request via
 presence or the panel can invoke process control. An uncertain reply can follow
 successful placement or a lost message; do not retry automatically.
 

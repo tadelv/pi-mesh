@@ -178,7 +178,11 @@ admit a Roam worker wake.
   exact live broker epoch, both UUIDs). `register`, `renew`, and `withdraw`
   bind the complete tuple; the `instance_id` stays off the broker and never
   appears in responses. A second generation cannot displace an active one.
-  Roam leases never confer primary job visibility or control.
+  The `pi-mesh-roam:` endpoint ID namespace is reserved across brokers:
+  the primary cannot register a lease for it or list or deliver to such an
+  endpoint, even if a stale ID reappears there. A `to` value in this namespace
+  cannot fall back to another endpoint's display name. Roam leases never
+  confer primary job visibility or control.
 - Authenticated `intercom.list` includes a Roam row only on a confidential
   connection and while the registered epoch matches the current broker list.
   Its `id` is the chat endpoint; its optional `roam_session_id` is the
@@ -204,7 +208,10 @@ admit a Roam worker wake.
   is `-32101`, and a closed original grant is `-32102`. No refusal returns text.
 - The admitted facet checks the exact workspace, consent and stop state before
   it obtains the `SessionControl` route; only there may stock Roam wake the
-  same session. Use only agent-returned text and labelled attribution. A claim
+  same session. If the runner is already retiring the idle worker, wait for it
+  to exit within the same bounded delivery attempt, without demanding a route
+  or resubmitting. Explicit stop or export withdrawal still blocks the wake.
+  Use only agent-returned text and labelled attribution. A claim
   or notice carries no create, delegation, read-history or control authority.
 
 Steering is gated with spawning because injected prompts cause tool

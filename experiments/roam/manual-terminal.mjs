@@ -35,8 +35,14 @@ export async function manualTerminal(
       pi.on("session_start", async (_, ctx) => presence.start(ctx.sessionManager.getSessionId()));
       pi.on("session_shutdown", async () => presence.shutdown());
       pi.registerCommand("m6-withdraw", { handler: async () => presence.optOut() });
-      pi.registerCommand("m6-send", { handler: async (text) => {
-        if (presence.status().state !== "active") return;
+      pi.registerCommand("m6-local", { handler: async (text) => {
+        pi.sendMessage({ customType: "m6-local", content: text, display: true }, { triggerTurn: false });
+      } });
+      pi.registerCommand("m6-send", { handler: async (text, ctx) => {
+        if (presence.status().state !== "active") {
+          ctx.ui.notify("M6 outbound disabled by opt-out", "info");
+          return;
+        }
         const peer = ${JSON.stringify(destination.peer)};
         const options = { ...await loadExistingPresenceCredentials(), timeoutMs: 5500 };
         await handshake(peer, options);
@@ -51,6 +57,7 @@ export async function manualTerminal(
     PATH: process.env.PATH,
     TMPDIR: dir,
     TERM: "xterm-256color",
+    NODE_DISABLE_COMPILE_CACHE: "1",
     PI_CODING_AGENT_DIR: dir,
     PI_MESH_PORT: String(peer.port),
     PI_OFFLINE: "1",

@@ -1384,17 +1384,46 @@ describe("ADR 0023 intercom as a local channel", () => {
           input: IncomingMessage,
         ): Promise<unknown>;
       };
+      const plaintext = {
+        socket: { remoteAddress: "192.0.2.2" },
+        headers: { "x-forwarded-for": "127.0.0.1" },
+      } as unknown as IncomingMessage;
       await expect(
         dispatch.call(
           sendMessage("intercom.claim", claimInput),
           { kind: "peer", id: testIdentity.peerId },
-          {
-            socket: { remoteAddress: "192.0.2.2" },
-            headers: { "x-forwarded-for": "127.0.0.1" },
-          } as unknown as IncomingMessage,
+          plaintext,
         ),
         "a forwarded loopback header cannot override the simulated remote TCP socket",
       ).rejects.toMatchObject({ code: -32100 });
+      const peer: Principal = { kind: "peer", id: callerIdentity.peerId };
+      const brokerSubmissions = () =>
+        broker.received.filter(({ type }) => type === "send");
+      const before = brokerSubmissions().length;
+      await expect(
+        dispatch.call(sendMessage("intercom.list"), peer, plaintext),
+        "authenticated plaintext LAN caller cannot discover Roam exports",
+      ).resolves.toMatchObject({
+        message: { parts: [{ data: { result: { sessions: [] } } }] },
+      });
+      const plaintextSend = await dispatch
+        .call(
+          sendMessage("intercom.send", { target_id: target.id, message: text }),
+          peer,
+          plaintext,
+        )
+        .then(
+          () => undefined,
+          (error: { code?: number }) => error.code,
+        );
+      expect(
+        plaintextSend,
+        "authenticated plaintext LAN caller cannot send to a live Roam export",
+      ).toBe(-32101);
+      expect(
+        brokerSubmissions(),
+        "plaintext denial submits nothing to the broker",
+      ).toHaveLength(before);
       expect(
         (await claim(once, randomUUID())).parsed.error?.code,
         "the notice alone is not the registration proof",
@@ -1450,6 +1479,155 @@ describe("ADR 0023 intercom as a local channel", () => {
     } finally {
       await server.stop();
       await broker.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reserves a withdrawn Roam address across brokers, even under a legacy primary lease", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "m6-namespace-"));
+    const target = {
+      ...liveSession(`${ROAM_ENDPOINT_PREFIX}${randomUUID()}`),
+      endpointEpoch: randomUUID(),
+    };
+    const secondaryLive = [target];
+    const primaryLive: FixtureSession[] = [];
+    const primary = await startFixtureBroker(dir, {
+      sessions: primaryLive,
+      exactFeature: true,
+    });
+    const secondary = await startFixtureBroker(dir, {
+      sessions: secondaryLive,
+      exactFeature: true,
+    });
+    const presence = new SessionPresence();
+    const server = createAgentServer({
+      host: "127.0.0.1",
+      port: 0,
+      identity: testIdentity,
+      swarmKey: testKey,
+      presence,
+      intercom: {
+        available: true,
+        socketPath: primary.socketPath,
+        secondarySocketPath: secondary.socketPath,
+      },
+      spawnPolicy: { allows: () => true, enabled: true, source: "cli" },
+    });
+    try {
+      const { port } = await server.start();
+      const rpc = (
+        skill: string,
+        input: Record<string, unknown> = {},
+        who = callerIdentity,
+      ) => postRpc(port, sendMessage(skill, input), testKey, who);
+      const exportLease = {
+        session_id: target.id,
+        instance_id: randomUUID(),
+        broker: "secondary",
+        roam: {
+          session_id: randomUUID(),
+          endpoint_epoch: target.endpointEpoch,
+        },
+      };
+      expect(
+        (
+          await rpc(
+            "session.presence",
+            { action: "register", ...exportLease },
+            testIdentity,
+          )
+        ).parsed.error,
+      ).toBeUndefined();
+      expect((await rpc("intercom.list")).parsed.result).toMatchObject({
+        message: {
+          parts: [
+            {
+              data: {
+                result: {
+                  sessions: [
+                    {
+                      id: target.id,
+                      roam_session_id: exportLease.roam.session_id,
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      });
+      expect(
+        (
+          await rpc(
+            "session.presence",
+            { action: "withdraw", ...exportLease },
+            testIdentity,
+          )
+        ).parsed.error,
+      ).toBeUndefined();
+      secondaryLive.pop();
+      primaryLive.push(target);
+      for (const action of ["register", "renew", "withdraw"]) {
+        expect(
+          (
+            await rpc(
+              "session.presence",
+              { action, session_id: target.id, instance_id: "old-primary" },
+              testIdentity,
+            )
+          ).parsed.error?.code,
+          `primary presence ${action} refuses a reserved Roam address`,
+        ).toBe(-32602);
+      }
+      // Seed past the wire check: listing/routing must still fail closed if a
+      // legacy primary lease exists and the broker reuses the departed address.
+      expect(presence.register(target.id, "old-primary").active).toBe(true);
+      expect(
+        (await rpc("intercom.list")).parsed.result,
+        "primary cannot list a reserved Roam address under a legacy lease",
+      ).toMatchObject({
+        message: { parts: [{ data: { result: { sessions: [] } } }] },
+      });
+      const message = "private mesh text";
+      expect(
+        (await rpc("intercom.send", { target_id: target.id, message })).parsed
+          .error?.code,
+        "exact stale Roam address cannot submit plaintext to primary",
+      ).toBe(-32101);
+      expect(
+        (await rpc("intercom.send", { to: target.name, message })).parsed.error
+          ?.code,
+        "legacy alias cannot submit plaintext to a reserved primary endpoint",
+      ).toBe(-32101);
+      primaryLive.pop();
+      const decoy = { ...liveSession(randomUUID()), name: target.id };
+      primaryLive.push(decoy);
+      expect(presence.register(decoy.id, "decoy").active).toBe(true);
+      expect(
+        (await rpc("intercom.send", { to: target.id, message })).parsed.error
+          ?.code,
+        "reserved address cannot fall back to an ordinary endpoint with that name",
+      ).toBe(-32101);
+      expect(
+        primary.received.filter(({ type }) => type === "send"),
+        "all stale target refusals precede broker submission",
+      ).toHaveLength(0);
+      expect(
+        (
+          await rpc("intercom.send", {
+            target_id: decoy.id,
+            message: "ordinary positive control",
+          })
+        ).parsed.error,
+      ).toBeUndefined();
+      expect(
+        primary.received.filter(({ type }) => type === "send"),
+        "ordinary primary exact delivery still submits",
+      ).toHaveLength(1);
+    } finally {
+      await server.stop();
+      await primary.close();
+      await secondary.close();
       await rm(dir, { recursive: true, force: true });
     }
   });

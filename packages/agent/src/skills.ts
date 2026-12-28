@@ -1589,7 +1589,13 @@ export function createSkillRegistry(
       throw new PiMeshError(-32004, "secondary Intercom broker unavailable");
     }
     const broker = input.broker ?? "primary";
-    if (broker === "secondary" && sessionId.startsWith(ROAM_ENDPOINT_PREFIX)) {
+    if (sessionId.startsWith(ROAM_ENDPOINT_PREFIX)) {
+      if (broker !== "secondary") {
+        throw new PiMeshError(
+          -32602,
+          "Roam endpoint IDs require the secondary broker",
+        );
+      }
       const spec = input.roam as Record<string, unknown> | undefined;
       if (
         !isPlainUuid(sessionId.slice(ROAM_ENDPOINT_PREFIX.length)) ||
@@ -1702,11 +1708,8 @@ export function createSkillRegistry(
         ? await localBroker().listSessions()
         : (await listEndpoints()).flatMap((session) => {
             if (!presence.isActive(session.id, session.broker)) return [];
-            if (
-              session.broker !== "secondary" ||
-              !session.id.startsWith(ROAM_ENDPOINT_PREFIX)
-            )
-              return [session];
+            if (!session.id.startsWith(ROAM_ENDPOINT_PREFIX)) return [session];
+            if (session.broker !== "secondary") return [];
             const binding = presence.roamExport(session.id);
             return input._roamConfidential === true &&
               binding &&
@@ -1782,6 +1785,8 @@ export function createSkillRegistry(
         "intercom.send refused: target is not a uniquely registered live session",
       );
     };
+    // A withdrawn export address must not become an ordinary name alias.
+    if (!exact && to.startsWith(ROAM_ENDPOINT_PREFIX)) return refuseTarget();
     const resolveUnique = async () => {
       const matches = (await listEndpoints()).filter(
         (session) => session.id === to || (!exact && session.name === to),
@@ -1800,12 +1805,12 @@ export function createSkillRegistry(
       return refuseTarget();
     }
     if (!presence.isActive(pinnedId, broker)) return refuseTarget();
-    const roamTarget =
-      broker === "secondary" && pinnedId.startsWith(ROAM_ENDPOINT_PREFIX);
+    const roamTarget = pinnedId.startsWith(ROAM_ENDPOINT_PREFIX);
     const binding = roamTarget ? presence.roamExport(pinnedId) : undefined;
     if (
       roamTarget &&
-      (!exact ||
+      (broker !== "secondary" ||
+        !exact ||
         input._roamConfidential !== true ||
         binding?.endpointEpoch !== pinnedEpoch)
     )

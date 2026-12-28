@@ -191,7 +191,17 @@ export async function makeDestination(
     },
     confirmationReceipt: () =>
       confirmationReceipt && { ...confirmationReceipt },
-    async answerConfirmation(caller, receipt, handle, value) {
+    async confirm(caller, { handle, answer, ...receipt }, recheck) {
+      await destination.answerConfirmation(
+        caller,
+        receipt,
+        handle,
+        answer,
+        recheck,
+      );
+      return { ...receipt, state: "confirmed" };
+    },
+    async answerConfirmation(caller, receipt, handle, value, recheck) {
       const current = route,
         approval = decision;
       const valid = () =>
@@ -212,7 +222,7 @@ export async function makeDestination(
       await verifyTarget();
       if (!valid() || handle !== (await destination.pendingConfirmation()))
         return refuse();
-      current.recheck();
+      (recheck ?? current.recheck)();
       if (!valid()) return refuse();
       consumedControl = true;
       decision = undefined;

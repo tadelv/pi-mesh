@@ -1391,3 +1391,17 @@ adapter unavailable: `-32100`; invalid arguments: `-32602`; execution gate
 closed: `-32102`. After adapter dispatch, failure or unverifiable evidence:
 `-32603` unknown, never automatically retry. No outcome or decision authority
 follows from an action receipt.
+
+### Isolated held confirmation (ADR 0058)
+
+Only `roamDelegation.confirm(peerId, request, recheck)` enables `roam.confirm`
+on the pinned delegation `message/send` binding. Exact ADR 0052 acceptance
+tuple plus `handle` (canonical lowercase UUID) and `answer` (boolean, no
+default). A separately granted live tool handle, not a settled `request_id`,
+is privately supplied by the trial operator. Recheck the authenticated origin,
+execution gate and one-use boolean grant at reservation. Check expiry again
+at application. Only verified settlement returns the four acceptance fields
+and `state: "confirmed"` for either choice. No echoed choice, handle or text.
+As in ADR 0055: `-32100` unavailable profile/adapter, `-32602` invalid input,
+`-32102` execution denied, `-32603` unknown after dispatch; never resend an
+uncertain answer. No remote pending listing or production permission changes.

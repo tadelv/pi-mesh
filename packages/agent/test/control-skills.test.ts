@@ -639,7 +639,11 @@ describe("process and session control skills", () => {
       "run.steer": "requires a recognised run layout",
     };
     for (const skill of EXECUTION_SKILLS) {
-      if (skill === "roam.delegate" || skill === "roam.steer") {
+      if (
+        skill === "roam.delegate" ||
+        skill === "roam.confirm" ||
+        skill === "roam.steer"
+      ) {
         expect(
           skills.has(skill),
           "delegation is never an ordinary registry skill",

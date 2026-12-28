@@ -37,6 +37,7 @@ export type Skill =
   | "roam.report"
   | "roam.delegate"
   | "roam.steer"
+  | "roam.confirm"
   | "roam.stop"
   | "roam.abort"
   | "roam.outcome"
@@ -127,6 +128,11 @@ export interface RoamDelegationRequest {
 export interface RoamDelegationAcceptance extends RoamDelegationRequest {
   session_id: string;
   submission_id: string;
+}
+
+export interface RoamConfirmation extends RoamDelegationAcceptance {
+  handle: string;
+  answer: boolean;
 }
 
 export interface HandoffPayload {

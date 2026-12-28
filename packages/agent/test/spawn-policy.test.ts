@@ -535,7 +535,11 @@ describe("the execution gate", () => {
       // gate at all, which is exactly the bypass this test exists to catch.
       for (const skill of EXECUTION_SKILLS) {
         const expected =
-          skill === "roam.delegate" || skill === "roam.steer" ? -32100 : -32102;
+          skill === "roam.delegate" ||
+          skill === "roam.confirm" ||
+          skill === "roam.steer"
+            ? -32100
+            : -32102;
         for (const method of ["message/send", "message/stream"]) {
           const request = sendMessage(skill);
           request.method = method;

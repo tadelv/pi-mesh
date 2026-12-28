@@ -2,6 +2,7 @@
 
 import type {
   RoamDelegationAcceptance,
+  RoamConfirmation,
   RoamOutcome,
   RoamDelegationRequest,
 } from "@pi-mesh/protocol";
@@ -134,11 +135,33 @@ export function verifiedOutcome(
   throw new Error("Unverified outcome");
 }
 
+export function confirmationRequest(value: unknown): RoamConfirmation {
+  if (
+    exactObject(value, [
+      "delegation_id",
+      "attempt_id",
+      "session_id",
+      "submission_id",
+      "handle",
+      "answer",
+    ])
+  ) {
+    const { handle, answer, ...tuple } = value;
+    if (canonicalUuid(handle) && typeof answer === "boolean")
+      return { ...outcomeRequest(tuple), handle, answer };
+  }
+  throw new PiMeshError(
+    -32602,
+    "Expected exact acceptance, handle and boolean answer",
+  );
+}
 export const controls = ["roam.stop", "roam.abort", "roam.steer"] as const;
 export type Control = (typeof controls)[number];
-export type DedicatedSkill = Control | "roam.delegate" | "roam.outcome";
+export type DedicatedSkill =
+  Control | "roam.confirm" | "roam.delegate" | "roam.outcome";
 export function dedicatedSkill(skill: string): skill is DedicatedSkill {
   return (
+    skill === "roam.confirm" ||
     skill === "roam.delegate" ||
     skill === "roam.outcome" ||
     controls.some((k) => k === skill)
@@ -147,7 +170,7 @@ export function dedicatedSkill(skill: string): skill is DedicatedSkill {
 export function controlReceipt(
   value: unknown,
   expected: RoamDelegationAcceptance,
-  skill: Control,
+  skill: Control | "roam.confirm",
 ) {
   if (
     exactObject(value, [
@@ -163,8 +186,9 @@ export function controlReceipt(
     if (
       accepted.session_id === expected.session_id &&
       accepted.submission_id === expected.submission_id &&
-      ((skill === "roam.stop" &&
-        (state === "fenced" || state === "exit-confirmed")) ||
+      ((skill === "roam.confirm" && state === "confirmed") ||
+        (skill === "roam.stop" &&
+          (state === "fenced" || state === "exit-confirmed")) ||
         (skill === "roam.steer" && state === "steered") ||
         (skill === "roam.abort" && state === "aborted"))
     )

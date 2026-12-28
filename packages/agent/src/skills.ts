@@ -193,6 +193,7 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
     requires: "intercom",
     observerOnly: true,
   },
+  "roam.confirm": { exposure: "gated", requires: "none", delegationOnly: true },
   "roam.steer": { exposure: "gated", requires: "none", delegationOnly: true },
   "roam.stop": { exposure: "peer", requires: "none", delegationOnly: true },
   "roam.abort": { exposure: "peer", requires: "none", delegationOnly: true },

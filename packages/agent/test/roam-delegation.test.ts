@@ -111,6 +111,7 @@ async function start(
     AgentServerOptions["roamDelegation"]
   >["readOutcome"],
   controls?: NonNullable<AgentServerOptions["roamDelegation"]>["controls"],
+  confirm?: NonNullable<AgentServerOptions["roamDelegation"]>["confirm"],
 ) {
   // Hold all three ports concurrently so fixture configs cannot collide.
   const held = await Promise.all(
@@ -165,6 +166,7 @@ async function start(
         place,
         ...(readOutcome ? { readOutcome } : {}),
         ...(controls ? { controls } : {}),
+        ...(confirm ? { confirm } : {}),
       },
     }),
   });
@@ -931,5 +933,92 @@ it("ADR 0055 controls: explicit per-action opt-in, binding, gate, tuple and exac
     }
     expect(action).toHaveBeenCalledTimes(4);
   }
+  expect(place).not.toHaveBeenCalled();
+});
+
+it("ADR 0058 exact held confirmation: gated, isolated and redacted", async () => {
+  const place = vi.fn<Place>(async (_, request) => accepted(request));
+  const tuple = accepted(newAttempt()),
+    input = { ...tuple, handle: randomUUID(), answer: false },
+    state = "confirmed";
+  const body = wire(input, "roam.confirm");
+  const confirm = vi.fn(
+    async (
+      _peer: string,
+      _input: import("@pi-mesh/protocol").RoamConfirmation,
+      check: () => void,
+    ): Promise<unknown> => {
+      check();
+      return { ...tuple, state };
+    },
+  );
+  const missing = await start(place);
+  expect((await rpc(missing.delegation, body)).body).toMatchObject(
+    unauthorized,
+  );
+  const closed = await start(
+    place,
+    { spawnPolicy: parseSpawnPolicy("", "") },
+    undefined,
+    undefined,
+    confirm,
+  );
+  expect(
+    (await rpc(closed.delegation, body)).body,
+    "confirm requires execution authority",
+  ).toMatchObject({ error: { code: -32102 } });
+  const ports = await start(place, {}, undefined, undefined, confirm);
+  for (const port of [ports.observer, ports.relay])
+    expect((await rpc(port, body)).body).toMatchObject(unauthorized);
+  expect(
+    (await plain(ports.ordinary, "/", body, headers(body))).body,
+  ).toMatchObject(unauthorized);
+  expect(
+    (await rpc(ports.delegation, wire(input, "roam.confirm", "message/stream")))
+      .body,
+  ).toMatchObject(unauthorized);
+  for (const invalid of [
+    tuple,
+    { ...input, answer: "false" },
+    { ...input, answer: 0 },
+    { ...input, answer: null },
+    { ...input, handle: "not-a-handle" },
+    { ...input, request_id: input.handle },
+    { ...input, text: "yes" },
+  ])
+    expect(
+      (await rpc(ports.delegation, wire(invalid, "roam.confirm"))).body,
+    ).toMatchObject({ error: { code: -32602 } });
+  expect(confirm).not.toHaveBeenCalled();
+  const proof = headers(body);
+  const result = (await rpc(ports.delegation, body, proof)).body;
+  expect(result).toMatchObject({
+    result: { message: { parts: [{ data: { result: { ...tuple, state } } }] } },
+  });
+  expect(JSON.stringify(result)).not.toContain(input.handle);
+  expect(JSON.stringify(result)).not.toContain('"answer"');
+  expect(confirm).toHaveBeenCalledWith(
+    peer.peerId,
+    input,
+    expect.any(Function),
+  );
+  expect((await rpc(ports.delegation, body, proof)).body).toMatchObject(
+    unauthorized,
+  );
+  for (const bad of [
+    { ...tuple, state, answer: false },
+    { ...tuple, state, handle: input.handle },
+    { ...tuple, state: "aborted" },
+    { ...tuple, state, session_id: randomUUID() },
+  ]) {
+    confirm.mockResolvedValueOnce(bad);
+    expect((await rpc(ports.delegation, body)).body).toMatchObject({
+      error: {
+        code: -32603,
+        message: "Roam action result unknown; do not retry",
+      },
+    });
+  }
+  expect(confirm).toHaveBeenCalledTimes(5);
   expect(place).not.toHaveBeenCalled();
 });

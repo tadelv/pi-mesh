@@ -28,7 +28,15 @@ const { loadRoamTlsConfig, resolveRoamTlsPeer } = await import(
 const { makeRoamPki, writeRoamConfig, reserveLoopbackPort, loopback } =
   await import(new URL("../test/roam-tls-fixture.ts", entry));
 
-async function connect(t, caller, destinationId, destination, tuple, controls) {
+async function connect(
+  t,
+  caller,
+  destinationId,
+  destination,
+  tuple,
+  controls,
+  confirm,
+) {
   const dir = await mkdtemp(join(tmpdir(), "delegation-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const pki = await makeRoamPki(dir);
@@ -63,6 +71,7 @@ async function connect(t, caller, destinationId, destination, tuple, controls) {
     roamDelegation: {
       tls,
       ...(controls ? { controls } : {}),
+      ...(confirm ? { confirm } : {}),
       place: destination.place,
       readOutcome: destination.readOutcome,
     },
@@ -480,3 +489,82 @@ test("ADR 0056 cancellation before reservation leaves a pending notice and no ha
     "cancellation happened during a real eligibility check",
   );
 });
+
+for (const mode of ["approve", "decline", "lost"])
+  test(
+    `ADR 0058 mTLS held confirmation: ${mode}`,
+    { timeout: 20000 },
+    async (t) => {
+      const caller = randomUUID(),
+        destinationId = randomUUID(),
+        tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
+      const dest = await makeDestination(
+        t,
+        { peer: caller, destinationId, ...tuple },
+        ["\u0001call confirm_test {}", "After tool"],
+      );
+      let verified = 0;
+      const confirm = async (...args) => {
+        const response = await dest.confirm(...args);
+        verified++;
+        if (mode === "lost") throw Error("response lost after settlement");
+        return response;
+      };
+      const { receipt, peer, options } = await connect(
+        t,
+        caller,
+        destinationId,
+        dest,
+        tuple,
+        undefined,
+        confirm,
+      );
+      let handle;
+      for (let i = 0; i < 60 && !handle; i++) {
+        handle = await dest.pendingConfirmation();
+        if (!handle) await wait(25);
+      }
+      assert.ok(handle, "a real confirmation must be held before answering");
+      const answer = mode !== "decline";
+      await dest.allowConfirmation(caller, receipt, handle, answer);
+      const send = () =>
+        agent.sendSkill(
+          peer,
+          "roam.confirm",
+          { ...receipt, handle, answer },
+          options,
+        );
+      if (mode === "lost")
+        await assert.rejects(
+          send(),
+          { code: -32603 },
+          "lost response is unknown",
+        );
+      else {
+        const results = await Promise.allSettled([send(), send()]);
+        assert.deepEqual(
+          results.filter((r) => r.status === "fulfilled").map((r) => r.value),
+          [{ ...receipt, state: "confirmed" }],
+          "one verified receipt with no choice or handle",
+        );
+        assert.deepEqual(
+          results
+            .filter((r) => r.status === "rejected")
+            .map((r) => r.reason.code),
+          [-32603],
+        );
+      }
+      assert.equal(
+        verified,
+        1,
+        "one worker confirmation even on lost response",
+      );
+      assert.equal(dest.confirmationReceipt().actor, caller);
+      assert.equal(dest.confirmationReceipt().disposition, "confirmed");
+      assert.equal(await dest.observed(), false);
+      assert.equal(await dest.pendingConfirmation(), null);
+      await dest.host.restart();
+      assert.deepEqual(dest.host.starts, [dest.host.session]);
+      assert.equal(verified, 1);
+    },
+  );

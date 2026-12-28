@@ -96,6 +96,7 @@ import {
   delegationRequest,
   outcomeRequest,
   verifiedOutcome,
+  confirmationRequest,
   controlReceipt,
   controls,
   dedicatedSkill,
@@ -144,6 +145,12 @@ export interface AgentServerOptions extends SkillRegistryOptions {
   roamObserverTls?: RoamTlsConfig;
   /** ADR 0050: only for an isolated, preauthorized destination fixture. */
   roamDelegation?: {
+    /** ADR 0058. A separate, single-use grant for an exact live handle and answer. */
+    confirm?: (
+      peerId: string,
+      request: ReturnType<typeof confirmationRequest>,
+      recheck: () => void,
+    ) => Promise<unknown>;
     /** ADR 0055. No implicit controls. The adapter verifies its own one-action approval. */
     controls?: Partial<
       Record<
@@ -514,6 +521,28 @@ export class HttpAgentServer implements AgentServer {
             return report;
           } catch {
             throw new PiMeshError(-32004, "Roam outcome unavailable");
+          }
+        });
+      const confirm = options.roamDelegation.confirm;
+      if (confirm)
+        skills.registerExecution("roam.confirm", async (args) => {
+          const { peerId, request, recheck } = args as {
+            peerId: string;
+            request: ReturnType<typeof confirmationRequest>;
+            recheck: () => void;
+          };
+          recheck();
+          try {
+            return controlReceipt(
+              await confirm(peerId, { ...request }, recheck),
+              request,
+              "roam.confirm",
+            );
+          } catch {
+            throw new PiMeshError(
+              -32603,
+              "Roam action result unknown; do not retry",
+            );
           }
         });
       for (const skill of controls) {
@@ -1418,7 +1447,9 @@ export class HttpAgentServer implements AgentServer {
     const request =
       skill === "roam.delegate"
         ? delegationRequest(input)
-        : outcomeRequest(input);
+        : skill === "roam.confirm"
+          ? confirmationRequest(input)
+          : outcomeRequest(input);
     const recheck = (): void => {
       // A worker claim cannot await a credential reload or trust a stale classification.
       if (

@@ -15,7 +15,7 @@ import {
   WorkerRunnerWraps,
   ServerRuntime,
 } from "@earendil-works/pi-roam/v1/server";
-import { Claim, Fence, fixture, reference } from "./contract.ts";
+import { Authority, Claim, Fence, fixture, reference } from "./contract.ts";
 const Slot = fixture.table("slot", {
   version: 1,
   columns: {
@@ -40,6 +40,7 @@ export default defineFacet((host) => {
     | {
         session: SessionId;
         attempt: string;
+        peer: string;
         conversation: string;
         deadline: number;
       }
@@ -61,9 +62,19 @@ export default defineFacet((host) => {
             claim.conversation !== conversation ||
             performance.now() >= claim.deadline
           )
-            return false;
+            return "denied";
+          const current = claim;
           claim = undefined;
-          return true;
+          const authority = await ctx.get(Authority, {});
+          const allowed = await authority.check(
+            { session, conversation, attempt, peer: current.peer },
+            ctx,
+          );
+          return !sealed &&
+            ctx.incarnation === runtime.value.currentWorker(session) &&
+            performance.now() < current.deadline
+            ? allowed
+            : "denied";
         },
       };
     },

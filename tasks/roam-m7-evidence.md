@@ -146,3 +146,15 @@ second eligibility observation each failed their own clause. At `17279b1` the
 Phobos workspace passed build, typecheck, lint, 899 tests (4 skipped) and 33
 Chromium cases. Format initially flagged `continue.ts`; corrected and reran
 `pnpm format:check` successfully. No live changes.
+
+## ADR 0050 — local adapter before transport
+
+`experiments/roam/destination.test.mjs` uses the same required test plugin as
+`experiments/roam/start-fence.test.mjs`. Each disposable server has one
+approved private workspace. Check the current parent, privacy, machine,
+canonical folder, model and main before admission and again during the
+incarnation-bound claim. Only a fixed destination-installed task is possible.
+The two IDs and peer must all match; concurrent calls cannot consume the
+same approval. Revoke at claim: real worker present but zero durable inputs.
+Withdraw before dispatch: zero workers. Positive control: one expected input.
+This deliberately calls the adapter directly, not the agent transport.

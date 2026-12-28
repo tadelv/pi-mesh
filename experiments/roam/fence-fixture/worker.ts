@@ -85,15 +85,18 @@ export default defineFacet((host) => {
           )
             throw forbidden("No current conversation");
           const claim = await ctx.get(Claim, { session });
-          if (!(await claim.consume({ conversation, attempt }, ctx)))
-            throw forbidden("Attempt not permitted");
+          const grant = await claim.consume({ conversation, attempt }, ctx);
+          if (grant === "denied") throw forbidden("Attempt not permitted");
 
           const requestId = `mesh.fence-fixture:${attempt}`;
           const id = await opened.submit(
             conversation,
             {
               requestId,
-              text: "A delegated attempt needs input.",
+              text:
+                grant === "continuation"
+                  ? "A delegated attempt needs input."
+                  : "Report the isolated test decision.",
               author: {
                 kind: "plugin",
                 plugin: fixture.name,

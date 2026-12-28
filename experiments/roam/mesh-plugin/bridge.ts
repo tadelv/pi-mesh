@@ -749,3 +749,36 @@ export class Bridge {
     return "unknown — do not retry automatically";
   }
 }
+
+// Only the two supported time observations are supplied. No synthetic cost,
+// token count, session file, failure streak or action policy.
+export function activityWarnings(
+  id: string,
+  startedAt: number,
+  lastActivity: number,
+  now: number,
+) {
+  if (startedAt <= 0 || startedAt > now) return [];
+  const lastUpdate = Math.max(startedAt, lastActivity);
+  return agent
+    .evaluateRules(
+      [
+        {
+          runId: id,
+          runDir: "",
+          state: "running",
+          startedAt,
+          lastUpdate,
+          statusAgeMs: Math.max(0, now - lastUpdate),
+          steps: [],
+        },
+      ],
+      agent.DEFAULT_RULES,
+      now,
+    )
+    .map((f) =>
+      f.rule === "run-stale"
+        ? `Check activity: latest entry ${Math.floor((now - lastUpdate) / 60000)} min ago. This does not prove a stall.`
+        : f.summary,
+    );
+}

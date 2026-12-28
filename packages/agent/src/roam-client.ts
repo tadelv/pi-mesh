@@ -18,3 +18,5 @@ export { isLoopbackRemoteAddress, type PresencePrincipal } from "./presence.js";
 export type { PeerRecord } from "./registry.js";
 export { ROAM_ENDPOINT_PREFIX, ROAM_NOTICE_PREFIX } from "./roam-admission.js";
 export { loadSwarmKey } from "./swarm-key.js";
+// Same pure evaluator as pi-overseer; no filesystem scan or control client.
+export { evaluateRules, DEFAULT_RULES } from "@pi-mesh/runs/rules";

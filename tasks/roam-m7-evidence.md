@@ -24,3 +24,23 @@ returned session `01a2bd45-b946-74fd-8416-b9ca9a58c025`. `session.steer` was
 refused for lack of an active lease or verified paired origin. New transcript
 events and working-tree changes confirmed activity independently. These did
 not prove completion. No second steer or replacement job was issued.
+
+## Isolated post-canary implementation — 9fe3d68
+
+- Artemis `d8ab27f` ended with a final transcript response and an exact local
+  commit. Phobos fetched it and retained the new deadline and independent
+  broker guards in `f31713d`. Five Artemis mutations caught original grant,
+  one-use reservation, generation, real loopback and broker-as-proof faults.
+- Stock primary and secondary stayed available over two idle intervals after
+  final withdrawal. The ordinary scope saw only its own listing sender; the
+  signed roster had zero exports. Rebinding and surviving-broker maintenance
+  also have focused regression tests. Mutating out scope or the pair guard
+  failed scoped isolation or the primary-alone assertion respectively.
+- Both packaged tests passed on Phobos, including Chromium, manual terminal
+  Pi, two stock installations, accepted versus stopped/withdrawn placement,
+  two return selections, single explicit reply, no automatic return, replay,
+  withdrawal, re-export, reload and restart. These are isolated loopback mTLS
+  tests, not post-change physical LAN evidence.
+- Recursive build, typecheck, plugin typecheck, lint, formatting, 896 workspace
+  tests and 33 Playwright cases passed on Phobos. Four real-Pi cases were
+  skipped under isolated HOME/PATH. No live service or credential changes.

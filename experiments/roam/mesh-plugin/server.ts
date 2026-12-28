@@ -22,11 +22,12 @@ import {
 } from "@earendil-works/pi-roam/v1/server";
 import { SessionRemoved } from "@earendil-works/pi-roam/v1/server/sessions";
 import {
+  AgentKind,
   SessionControl,
   SessionWorkspace,
 } from "@earendil-works/pi-roam/v1/sessions";
-import { Bridge } from "./bridge.ts";
-import { MeshPanel } from "./own.ts";
+import { Bridge, activityWarnings } from "./bridge.ts";
+import { MeshPanel, MeshOverseer } from "./own.ts";
 import { meshPlugin } from "./plugin.ts";
 import { MeshNavigation } from "./contract.ts";
 import { join } from "node:path";
@@ -57,24 +58,26 @@ async function authorize(
   if (!bridge || principal.kind !== "person")
     throw forbidden("Mesh is available to the Roam owner only");
   const key = callerKey(principal);
-  const name = await runtime.host.root(async (root) => {
+  const { name, agentThing } = await runtime.host.root(async (root) => {
     const owner = await root.get(OwnerAccess, { callerKey: key });
     const access = await root.get(SessionAccess, {
       session,
       callerKey: key,
     });
-    if (
-      !(await until(owner.owner, () => true, root)) ||
-      !(await until(access.answer, () => true, root))
-    ) {
+    const answer = await until(access.answer, () => true, root);
+    if (!answer || !(await until(owner.owner, () => true, root))) {
       throw forbidden("Mesh requires current Roam owner and session access");
     }
-    return existing(root, session);
+    return {
+      name: await existing(root, session),
+      agentThing: answer.agentThing,
+    };
   }, ctx);
   ctx.abortSignal?.throwIfAborted();
   return {
     bridge,
     name,
+    agentThing,
     current: () => ctx.abortSignal?.throwIfAborted(),
   };
 }
@@ -153,6 +156,74 @@ export default defineFacet((host) => {
       reload: inner.reload.bind(inner),
     }));
   });
+
+  host.serve(
+    MeshOverseer,
+    ({ session }, principal, _admitted, self) => {
+      const engine = self.registry(Engine);
+      const runtime = self.registry(ServerRuntime);
+      return {
+        snapshot: async (_input, ctx) => {
+          const check = () =>
+            authorize(ctx, principal, session, engine.value, runtime.value);
+          const { bridge, agentThing } = await check();
+          const agent = await ctx.get(AgentKind.contract, {
+            workspace: session,
+            thing: agentThing,
+          });
+          try {
+            const main = await until(agent.main, (v) => v !== null, ctx);
+            if (!main) throw forbidden("Missing main conversation");
+            const [{ rows }, children, runner] = await Promise.all([
+              until(agent.conversations, () => true, ctx),
+              until(agent.subagents, () => true, ctx),
+              runtime.value.runner(ctx),
+            ]);
+            const worker =
+              runner?.state()[session]?.status ??
+              (runner ? "not running" : "unknown");
+            const observed = Date.now();
+            const runs = [
+              ...rows.filter((r) => r.conversation === main),
+              ...children.rows.filter((r) => r.conversation !== main),
+            ].map((row) => ({
+              id: row.conversation,
+              name: row.conversation === main ? "Main" : row.name,
+              state: row.run.kind,
+              activity: row.lastActivityAt
+                ? new Date(row.lastActivityAt).toISOString()
+                : "not reported",
+              warnings:
+                row.run.kind === "busy" && row.run.work && worker === "running"
+                  ? activityWarnings(
+                      row.conversation,
+                      row.run.work.startedAt,
+                      row.lastActivityAt,
+                      observed,
+                    )
+                  : [],
+            }));
+            const latest = await check();
+            if (
+              latest.bridge !== bridge ||
+              latest.agentThing !== agentThing ||
+              (await until(agent.main, () => true, ctx)) !== main
+            )
+              throw forbidden("Session changed");
+            return {
+              main,
+              worker,
+              observed: new Date(observed).toISOString(),
+              runs,
+            };
+          } finally {
+            agent.release();
+          }
+        },
+      };
+    },
+    { admit: admitOwner },
+  );
 
   host.serve(
     MeshNavigation,

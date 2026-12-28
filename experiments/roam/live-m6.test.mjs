@@ -48,6 +48,7 @@ import {
 import {
   Browser,
   DESKTOP,
+  PHONE,
   ids,
   owner,
   person,
@@ -465,6 +466,30 @@ async function browserLink(source, remote) {
           `Array.from(document.querySelectorAll('a')).some((a) => a.href === ${JSON.stringify(remote.href)} && a.textContent === 'Open on owner host')`,
         ),
     );
+    await page.click("[data-coding-add]");
+    await untilClause("native menu has a separate Overseer pane", () =>
+      page.evaluate(
+        `Array.from(document.querySelectorAll('[role=menuitem]')).some(x=>x.textContent.trim()==='Mesh Overseer')`,
+      ),
+    );
+    await page.evaluate(
+      `Array.from(document.querySelectorAll('[role=menuitem]')).find(x=>x.textContent.trim()==='Mesh Overseer').click()`,
+    );
+    await untilClause(
+      "Overseer distinguishes eligible navigation from unavailable remote run state",
+      () =>
+        page.evaluate(
+          `document.querySelector('[aria-label="Mesh Overseer"]')?.textContent.includes('run state not shared')`,
+        ),
+    );
+    await page.size(PHONE);
+    await untilClause(
+      "mobile pane keeps local observation and explicit host scope",
+      () =>
+        page.evaluate(
+          `Array.from(document.querySelectorAll('[aria-label="Mesh Overseer"]')).some(x=>x.getBoundingClientRect().width>0&&x.textContent.includes('Inbox on this installation')&&x.textContent.includes('Worker:'))`,
+        ),
+    );
   } finally {
     await page.close();
   }
@@ -481,7 +506,7 @@ test(
       "supply isolated trial paths",
     );
     const agent = await import(pathToFileURL(M6_AGENT_MODULE));
-    const { MeshPanel } = await import(
+    const { MeshPanel, MeshOverseer } = await import(
       pathToFileURL(join(M6_PLUGIN_ROOT, "own.ts"))
     );
     const base = await mkdtemp(join(tmpdir(), "m6l."));
@@ -562,6 +587,33 @@ test(
           role: "viewer",
         },
         c,
+      );
+      const overseer = async (side, who = side.admin) => {
+        const client = await side.roam.client(who, c);
+        return client.root(
+          async (ctx) =>
+            (await ctx.get(MeshOverseer, { session: side.session })).snapshot(
+              {},
+              ctx,
+            ),
+          withAbortSignal(AbortSignal.timeout(3000), c),
+        );
+      };
+      await assert.rejects(
+        overseer(destination, viewer),
+        /owner|forbidden/i,
+        "a signed-in Viewer cannot observe run state",
+      );
+      const asleep = await overseer(destination);
+      assert.equal(
+        asleep.worker,
+        "not running",
+        "stock report is readable with no worker",
+      );
+      assert.deepEqual(
+        destination.starts,
+        [],
+        "Overseer read does not start a retired worker",
       );
       const outsider = await as(destination, viewer);
       await assert.rejects(
@@ -1003,6 +1055,15 @@ test(
               answer.text === "Faux proof answer 2" &&
               answer.author?.name === `Mesh peer claim ${a.peer.id}`,
           ),
+      );
+      await untilClause(
+        "Overseer separates reported idle from process lifetime",
+        async () => {
+          const observed = await overseer(destination);
+          return observed.runs.some(
+            (row) => row.id === observed.main && row.state === "idle",
+          );
+        },
       );
       const ownerFeed = async (side, use) => {
         const reader = await side.roam.client(side.admin, c);

@@ -41,3 +41,14 @@ verified source session and timestamp, and compose a new message. The pane
 retains up to eight recent offers during participation. A reply expires in ten
 minutes or sooner on withdrawal or restart. Sending requires a new reverse
 grant check. No automatic answer, copied transcript or chained offer.
+
+## Mesh Overseer (read-only)
+
+Use Coding → + → Mesh Overseer. The local snapshot shows the main conversation
+and registered non-archived subagents from the session's last stock report.
+The worker and each reported turn have separate states. The actionable Inbox
+count is for this signed-in person on this installation, not a pending decision
+attributed to a task. Time warnings use the same evaluator as pi-overseer.
+Reports lack cost, token usage and consecutive attempt history; missing data is
+not a zero or an all-clear. Remote links require participation and still grant
+neither run visibility nor control. This pane cannot send or start work.

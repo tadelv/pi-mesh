@@ -2,12 +2,15 @@
 import { useEffect, useState } from "react";
 import {
   BACKGROUND_CONTEXT,
+  RequestInbox,
+  withAbortSignal,
   defineFacet,
   type SessionId,
   Translations,
 } from "@earendil-works/pi-roam/v1";
 import {
   ChatBubbleIcon,
+  InfoIcon,
   plugin,
   useHeld,
 } from "@earendil-works/pi-roam/v1/web";
@@ -15,7 +18,7 @@ import {
   SessionParts,
   sidePart,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { MeshPanel } from "./own.ts";
+import { MeshPanel, MeshOverseer } from "./own.ts";
 import { meshPlugin } from "./plugin.ts";
 import { MeshNavigation, type NavigationHost } from "./contract.ts";
 
@@ -27,7 +30,9 @@ type Row = {
   href?: string;
 };
 const Pane = plugin(meshPlugin.name).sidePart<undefined>("panel");
-const messages = meshPlugin.messages({ en: { title: "Mesh federation" } });
+const messages = meshPlugin.messages({
+  en: { title: "Mesh federation", overseer: "Mesh Overseer" },
+});
 
 function MeshView({ session }: { session: SessionId }) {
   const hold = useHeld(MeshPanel, { session }, []);
@@ -254,6 +259,177 @@ function Mesh({ session }: { session: SessionId }) {
   return <MeshView key={session} session={session} />;
 }
 
+const Monitor = plugin(meshPlugin.name).sidePart<undefined>("overseer");
+type Report = {
+  main: string;
+  worker: string;
+  observed: string;
+  runs: {
+    id: string;
+    name: string;
+    state: string;
+    activity: string;
+    warnings: string[];
+  }[];
+};
+function OverseerView({ session }: { session: SessionId }) {
+  const status = useHeld(MeshOverseer, { session }, []);
+  const inbox = useHeld(RequestInbox, {}, []);
+  const navigation = useHeld(MeshNavigation, { session }, []);
+  const api = status.kind === "ready" ? status.held.plain : undefined;
+  const requests = inbox.kind === "ready" ? inbox.held.plain : undefined;
+  const roster =
+    navigation.kind === "ready" ? navigation.held.plain : undefined;
+  const [snapshot, setSnapshot] = useState<{
+    local: Report;
+    pending?: number;
+    hosts?: NavigationHost[];
+  }>();
+  const [message, setMessage] = useState("Checking session access…");
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stale: ReturnType<typeof setTimeout> | undefined;
+    let reading: AbortController | undefined;
+    const clear = () => {
+      clearTimeout(timer);
+      clearTimeout(stale);
+      reading?.abort();
+      setSnapshot(undefined);
+    };
+    const read = async () => {
+      if (disposed || !api || document.hidden) return;
+      const controller = new AbortController();
+      reading = controller;
+      const ctx = withAbortSignal(
+        AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
+        BACKGROUND_CONTEXT,
+      );
+      try {
+        const [local, pending, hosts] = await Promise.all([
+          api.snapshot({}, ctx),
+          requests?.count({}, ctx).catch(() => undefined),
+          roster?.list({}, ctx).catch(() => undefined),
+        ]);
+        if (controller.signal.aborted || disposed) return;
+        setSnapshot({
+          local,
+          ...(pending === undefined ? {} : { pending }),
+          ...(hosts ? { hosts } : {}),
+        });
+        clearTimeout(stale);
+        stale = setTimeout(() => {
+          setSnapshot(undefined);
+          setMessage("Observation expired.");
+        }, 15000);
+      } catch {
+        if (controller.signal.aborted || disposed) return;
+        setSnapshot(undefined);
+        setMessage(
+          "Observation unavailable. Check owner access and session availability.",
+        );
+      } finally {
+        if (!controller.signal.aborted && !disposed)
+          timer = setTimeout(() => void read(), 5000);
+      }
+    };
+    const visibility = () => {
+      clear();
+      setMessage("Checking session access…");
+      void read();
+    };
+    visibility();
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      disposed = true;
+      clear();
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [api, requests, roster, refresh]);
+  return (
+    <section aria-label="Mesh Overseer" style={{ overflowWrap: "anywhere" }}>
+      <h3>Mesh Overseer</h3>
+      <button onClick={() => setRefresh((n) => n + 1)}>Refresh status</button>
+      {!snapshot ? (
+        <p role="status">
+          {status.kind === "ready" || status.kind === "loading"
+            ? message
+            : "Owner access required."}
+        </p>
+      ) : (
+        <>
+          <h4>This session</h4>
+          <p>
+            Worker: {snapshot.local.worker} · checked{" "}
+            {new Date(snapshot.local.observed).toLocaleTimeString()}
+          </p>
+          <p>
+            Inbox on this installation:{" "}
+            {snapshot.pending === undefined
+              ? "unavailable"
+              : `${snapshot.pending} actionable`}
+          </p>
+          <p>Last reports, not task outcomes</p>
+          {!snapshot.local.runs.some((r) => r.id === snapshot.local.main) && (
+            <p>Main · no report yet</p>
+          )}
+          <ul>
+            {snapshot.local.runs.map((r) => (
+              <li key={r.id}>
+                <strong>
+                  {r.name} · {r.id}
+                </strong>{" "}
+                — {r.state}
+                <br />
+                Last entry: {r.activity}
+                {r.warnings.map((w) => (
+                  <p key={w}>{w}</p>
+                ))}
+              </li>
+            ))}
+          </ul>
+          <h4>Other hosts</h4>
+          {snapshot.hosts === undefined ? (
+            <p>Navigation unavailable. Check participation.</p>
+          ) : snapshot.hosts.length === 0 ? (
+            <p>No configured hosts.</p>
+          ) : (
+            snapshot.hosts.map((h) => (
+              <section key={h.peer}>
+                <strong>{h.peer}</strong>
+                {!h.available ? (
+                  <p>Host unavailable</p>
+                ) : h.sessions.length === 0 ? (
+                  <p>No exported Roam sessions</p>
+                ) : (
+                  <ul>
+                    {h.sessions.map((row) => (
+                      <li key={row.session}>
+                        {row.href ? (
+                          <a href={row.href} target="_blank" rel="noreferrer">
+                            {row.title}
+                          </a>
+                        ) : (
+                          row.title
+                        )}{" "}
+                        · {row.session} · run state not shared
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            ))
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+function Overseer({ session }: { session: SessionId }) {
+  return <OverseerView key={session} session={session} />;
+}
+
 export default defineFacet((_host, self) => {
   self.contribute(Translations, messages.translations);
   self.contribute(SessionParts, [
@@ -262,6 +438,12 @@ export default defineFacet((_host, self) => {
       title: messages.message("title"),
       icon: ChatBubbleIcon,
       component: Mesh,
+    }),
+    sidePart({
+      token: Monitor,
+      title: messages.message("overseer"),
+      icon: InfoIcon,
+      component: Overseer,
     }),
   ]);
 });

@@ -1,6 +1,6 @@
 # M6 completion — make the trial installable, keep federation optional
 
-**Isolated implementation approved, 28 December 2026; persistent canary not approved.** [Roadmap](roam-roadmap.md) · [Hardware evidence](roam-m6-phobos-verification.md) · [M7 handoff](roam-status-m7.md)
+**M6.1–M6.6 complete; attended canary withdrawn and rolled back. No permanent deployment.** [Roadmap](roam-roadmap.md) · [Hardware evidence](roam-m6-phobos-verification.md) · [M7 handoff](roam-status-m7.md)
 
 ## Starting point
 

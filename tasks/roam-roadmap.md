@@ -32,6 +32,10 @@ choice before building a replacement bridge.
 
 ## M6 — Federate existing sessions
 
+**Attended trial complete, rolled back.** [Hardware and rollback evidence](roam-m6-phobos-verification.md).
+The following implementation notes describe the earlier sequence. The later
+[isolated improvements](roam-m7-evidence.md) are not a production install.
+
 Prove discovery, opt-out, mesh chat and navigation between independent hosts.
 Include a manually launched terminal Pi. Verify no new session or delegation on chat, no
 control through presence, no credentials in links and no substitution for an
@@ -65,9 +69,9 @@ abort, terminal stop and approval scope. Test dropped replies, closed-gate
 restart, unattended requests and duplicate answers. A recent answer alone is
 not proof it belongs to a particular delegation.
 
-### Proposed alongside M7 or as a follow-up — Roam Overseer pane
+### Alongside M7 — Roam Overseer pane
 
-Roadmap only; not an M6 blocker. Reuse `packages/pi-overseer` and existing Mesh
+[Observation boundary](../docs/adr/0046-roam-overseer-observation.md); not an M6 blocker. Reuse `packages/pi-overseer` and existing Mesh
 status and control capabilities rather than building a parallel monitoring system.
 
 - Show authorized live sessions and subagent runs across hosts. Distinguish an unavailable host from a reachable host with no active work.

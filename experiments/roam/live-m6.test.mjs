@@ -1479,8 +1479,50 @@ test(
         /ENOENT|ECONNREFUSED|broker/i,
         "an absent secondary must not acknowledge an export",
       );
-      await startBroker(agent, me.dir, closers, "restored secondary");
-      await startBroker(agent, primaryDir, closers, "restored primary");
+      const secondaryAgain = await startBroker(
+        agent,
+        me.dir,
+        closers,
+        "restored secondary",
+      );
+      const primaryAgain = await startBroker(
+        agent,
+        primaryDir,
+        closers,
+        "restored primary",
+      );
+      const hold = await agent.holdRoamBrokers(
+        {
+          available: true,
+          socketPath: primaryAgain.socket,
+          secondarySocketPath: secondaryAgain.socket,
+        },
+        () => {},
+      );
+      closers.push(hold.close);
+      assert.equal(
+        await panel(true),
+        true,
+        "positive control before final withdrawal",
+      );
+      assert.equal((await roster()).length, 1);
+      assert.equal(await panel(false), false);
+      await delay(11000);
+      assert.deepEqual(
+        await roster(),
+        [],
+        "two idle periods after withdrawal: both brokers answer, no transport export",
+      );
+      for (const path of [primaryAgain.socket, secondaryAgain.socket]) {
+        const rows = await new agent.IntercomClient({
+          socketPath: path,
+        }).listSessions();
+        assert.equal(
+          rows.length,
+          1,
+          "ordinary stock scope sees only its listing sender",
+        );
+      }
       assert.equal(
         await panel(),
         false,

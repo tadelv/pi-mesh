@@ -411,3 +411,21 @@ resolve. A release therefore requires:
 That is a release decision with external consequences, so it was **not** taken as
 a side effect of another change (M3-3). Until then, the checkout install above is
 the only supported path.
+
+### Isolated Roam idle hold (ADR 0042)
+
+For an agent already configured with `--roam-tls-config`, set
+`PI_MESH_ROAM_HOLD_BROKERS=1` **on that agent only** to keep both existing
+stock pi-intercom 0.19.0 brokers available between clients. Start the primary
+and dedicated secondary first; configure `PI_CODING_AGENT_DIR` and an absolute
+`PI_MESH_INTERCOM_SECONDARY_SOCKET` pointing at distinct operator-owned Unix
+sockets. Missing, aliased or incompatible brokers fail startup. Leave the
+variable unset for ordinary attended operation. Do not share the private
+secondary with Pocket or assume the agent starts or replaces either broker.
+
+A lost broker blocks combined operations. Restore it at its original path;
+the agent checks again with backoff up to 15 seconds. Check both the restored
+log and signed list before use. Re-export withdrawn sessions explicitly.
+Stopping the agent releases its scoped registrations; otherwise idle brokers
+may exit after five seconds. This is not a boot supervisor or a deployment
+approval. Do not blindly start a stock broker over an occupied socket.

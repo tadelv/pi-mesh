@@ -21,6 +21,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { connect, type Socket } from "node:net";
@@ -34,6 +35,7 @@ export const INTERCOM_PROTOCOL_NAME = "pi-intercom";
 export const INTERCOM_PROTOCOL_VERSION = 1;
 
 export interface IntercomOptions {
+  assertBrokers?: () => void;
   /**
    * Broker socket path. Defaults to
    * `$PI_CODING_AGENT_DIR/intercom/broker.sock`, or
@@ -281,6 +283,10 @@ class BrokerConnection {
       }
     | undefined;
 
+  get disconnected() {
+    return this.socket.destroyed;
+  }
+
   private constructor(private readonly socket: Socket) {
     const reader = createIntercomFrameReader(
       (message) => this.deliver(message),
@@ -457,11 +463,13 @@ class BrokerConnection {
 async function registerSender(
   connection: BrokerConnection,
   timeoutMs: number,
-): Promise<{ exactSend: boolean }> {
+  scopeId?: string,
+): Promise<{ exactSend: boolean; id: string }> {
   const now = Date.now();
   return connection.request(
     {
       type: "register",
+      ...(scopeId ? { scopeId } : {}),
       session: {
         name: "pi-mesh-agent",
         cwd: process.cwd(),
@@ -479,6 +487,7 @@ async function registerSender(
         typeof message.sessionId === "string"
       ) {
         return {
+          id: message.sessionId,
           exactSend:
             Array.isArray(message.features) &&
             message.features.includes("exact-send-v1"),
@@ -495,7 +504,9 @@ export class IntercomClient {
   private readonly timeoutMs: number;
   private readonly receiptWaitMs: number;
 
+  private readonly assertBrokers: (() => void) | undefined;
   constructor(options: IntercomOptions = {}) {
+    this.assertBrokers = options.assertBrokers;
     // Resolved eagerly so a refused platform fails here with its stated
     // reason, before any availability check can mask it.
     this.socketPath = resolveIntercomSocketPath(options);
@@ -505,6 +516,7 @@ export class IntercomClient {
 
   /** Live sessions on this machine, as the broker reports them. */
   async listSessions(): Promise<IntercomSession[]> {
+    this.assertBrokers?.();
     let connection: BrokerConnection;
     try {
       connection = await BrokerConnection.open(this.socketPath, this.timeoutMs);
@@ -590,6 +602,7 @@ export class IntercomClient {
         "intercom.send exact target requires a non-empty id and endpoint epoch",
       );
     }
+    this.assertBrokers?.();
     let connection: BrokerConnection;
     try {
       connection = await BrokerConnection.open(this.socketPath, this.timeoutMs);
@@ -605,6 +618,7 @@ export class IntercomClient {
       if (pin?.liveOnly && !exactSend) {
         throw new PiMeshError(-32004, "intercom.send requires exact-send-v1");
       }
+      this.assertBrokers?.();
       pin?.beforeWrite?.();
       const brokerText = typeof text === "function" ? text() : text;
       // M1.3 slice 3 race guard: connect/register awaited above, so the lease
@@ -797,4 +811,150 @@ export async function probeIntercomBroker(
   } finally {
     connection.close();
   }
+}
+
+/** ADR 0042. A scoped relay is not a Pi session or an Intercom recipient. */
+export async function holdRoamBrokers(
+  options: IntercomOptions,
+  report: (event: string) => void,
+) {
+  const primary = resolveIntercomSocketPath(options);
+  const secondary = options.secondarySocketPath;
+  if (
+    !options.available ||
+    !secondary ||
+    !isAbsolute(primary) ||
+    !isAbsolute(secondary)
+  )
+    throw new Error("Roam broker hold requires both healthy local brokers");
+  const paths = [primary, secondary];
+  const timeout = 1000;
+  const held = new Map<string, BrokerConnection>();
+  const sockets = async () => {
+    const [a, b] = await Promise.all([stat(primary), stat(secondary)]);
+    if (!a.isSocket() || !b.isSocket() || (a.dev === b.dev && a.ino === b.ino))
+      throw new Error("Roam broker hold requires distinct sockets");
+    return [a, b].map((s) => `${s.dev}:${s.ino}`);
+  };
+  const identities = new Map<string, string>();
+  let closed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running: Promise<void> | undefined;
+  let failures = 0;
+  const drop = (path: string) => {
+    held.get(path)?.close();
+    held.delete(path);
+    identities.delete(path);
+  };
+  const close = async () => {
+    closed = true;
+    clearTimeout(timer);
+    paths.forEach(drop);
+    await running;
+  };
+  const maintain = async (path: string, identity: string) => {
+    if (identities.get(path) !== identity) drop(path);
+    let conn = held.get(path);
+    try {
+      if (!conn) {
+        if (!(await probeIntercomBroker(path, timeout)))
+          throw new Error("broker health check failed");
+        conn = await BrokerConnection.open(path, timeout);
+        if (closed) {
+          conn.close();
+          return;
+        }
+        const relay = await registerSender(conn, timeout, randomUUID());
+        if (
+          !relay.exactSend ||
+          (
+            await new IntercomClient({
+              socketPath: path,
+              timeoutMs: timeout,
+            }).listSessions()
+          ).some((row) => row.id === relay.id)
+        )
+          throw new Error(
+            "Roam requires scoped transport isolation and exact send",
+          );
+        if (closed) {
+          conn.close();
+          return;
+        }
+        held.set(path, conn);
+        identities.set(path, identity);
+      }
+      const requestId = randomUUID();
+      await conn.request(
+        { type: "health", requestId },
+        (m) =>
+          isRecord(m) &&
+          m.type === "health_ok" &&
+          m.requestId === requestId &&
+          m.protocol === INTERCOM_PROTOCOL_NAME &&
+          m.version === INTERCOM_PROTOCOL_VERSION
+            ? true
+            : undefined,
+        timeout,
+      );
+    } catch (error) {
+      conn?.close();
+      drop(path);
+      throw error;
+    }
+  };
+  const refresh = async () => {
+    const ids = await sockets();
+    if (closed) return;
+    const results = await Promise.allSettled(
+      paths.map((path, i) => maintain(path, ids[i]!)),
+    );
+    const failed = results.find((r) => r.status === "rejected");
+    if (failed) throw failed.reason;
+  };
+  const schedule = () => {
+    if (closed) return;
+    timer = setTimeout(
+      () => {
+        running = refresh()
+          .then(
+            () => {
+              if (failures && !closed) report("Roam brokers restored");
+              failures = 0;
+            },
+            () => {
+              if (!failures && !closed)
+                report("Roam broker unavailable; waiting for original sockets");
+              failures = Math.min(4, failures + 1);
+            },
+          )
+          .finally(schedule);
+      },
+      Math.min(15000, 1000 * 2 ** failures),
+    );
+    timer.unref();
+  };
+  try {
+    await refresh();
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  schedule();
+  return {
+    close,
+    options: {
+      ...options,
+      socketPath: primary,
+      assertBrokers: () => {
+        if (
+          closed ||
+          failures ||
+          held.size !== 2 ||
+          [...held.values()].some((c) => c.disconnected)
+        )
+          throw new PiMeshError(-32004, "Roam broker pair unavailable");
+      },
+    },
+  };
 }

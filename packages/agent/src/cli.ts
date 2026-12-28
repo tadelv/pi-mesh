@@ -33,7 +33,11 @@ import {
   resolveRoamTlsPeer,
   type RoamTlsConfig,
 } from "./roam-tls.js";
-import { hasIntercom, probeIntercomBrokers } from "./intercom.js";
+import {
+  hasIntercom,
+  holdRoamBrokers,
+  probeIntercomBrokers,
+} from "./intercom.js";
 import { servedSkills } from "./skills.js";
 import { defaultSessionsRoot, hasRecognisedSessionLayout } from "./sessions.js";
 import { defaultRunsTmp, hasRecognisedRunLayout } from "./runs.js";
@@ -290,6 +294,12 @@ async function start(
   let server: Awaited<ReturnType<typeof createAgentServer>> | undefined;
   let advertisement: Awaited<ReturnType<typeof publishAgent>> | undefined;
   let browser: ReturnType<typeof browsePeers> | undefined;
+  let holders: Awaited<ReturnType<typeof holdRoamBrokers>> | undefined;
+  const hold = process.env.PI_MESH_ROAM_HOLD_BROKERS === "1";
+  if (hold && !roamTls) {
+    io.stderr.write("Roam broker hold requires --roam-tls-config\n");
+    return 1;
+  }
   let jobs: JobManager | undefined;
   try {
     // The listener and advertisement must use the same identity and port. A
@@ -313,7 +323,12 @@ async function start(
       // the probe never throws - any failure is absence, reported as false.
       // The same flag reaches the server (card) and the caps below, so the
       // two advertisements and the dispatch gate agree by construction.
-      const intercom = await probeIntercomBrokers();
+      const brokers = await probeIntercomBrokers();
+      if (hold)
+        holders = await holdRoamBrokers(brokers, (event) =>
+          io.stderr.write(`${event}\n`),
+        );
+      const intercom = holders?.options ?? brokers;
       server = createAgentServer({
         port: configuredPort(),
         swarmKey,
@@ -361,6 +376,7 @@ async function start(
         advertisement?.stop(),
         server?.stop(),
         jobs?.shutdown(),
+        holders?.close(),
       ]);
       const failure = results.find(
         (result): result is PromiseRejectedResult =>
@@ -392,6 +408,7 @@ async function start(
       advertisement?.stop(),
       server?.stop(),
       jobs?.shutdown(),
+      holders?.close(),
     ]);
     return 1;
   }

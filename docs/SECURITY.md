@@ -53,10 +53,9 @@ Future: `pi-mesh-agent join <code>` for QR-based sharing.
    nothing. Every subsequent request carries its own nonce, timestamp and
    HMAC, so there is no token to capture and replay (ADR 0007).
 
-The swarm key is **not** used for message encryption in v1. Traffic on
-the LAN is plaintext HTTP. Confidentiality relies on the LAN being
-trusted. Encryption is deferred to a future milestone that adds Noise
-or TLS.
+The swarm key is **not** used for message encryption in v1. Ordinary LAN traffic
+is plaintext HTTP and relies on a trusted LAN. The optional [Roam binding](#optional-roam-mtls-binding-m6)
+encrypts only its restricted traffic, not the default LAN profile.
 
 ## What swarm membership grants
 
@@ -335,8 +334,36 @@ successful placement or a lost message; do not retry automatically.
 swarm membership, not individual peer authentication (ADR 0007). Known paired
 controls remain a separate kind. The relay neither makes peer allowlists a
 security boundary nor isolates a compromised local account that can access
-mesh credentials. The isolated adapter accepts only loopback mesh transport
-endpoints; it does not add LAN encryption or change default network profiles.
+mesh credentials. Local registration and claim continue to use only the
+ordinary authenticated loopback path.
+
+## Optional Roam mTLS binding (M6)
+
+[ADR 0039](adr/0039-roam-confidential-transport.md) adds an opt-in listener to
+that same destination agent, not a second peer or a proxy. Node terminates TLS
+and verifies a separate, operator-managed CA and certificate chain. Each exact
+mesh ID has a distinct approved leaf fingerprint. The inbound leaf must match
+the claimed swarm ID on both handshake steps and on every RPC. The outbound
+client verifies the configured endpoint's name and leaf fingerprint before
+proving the mapped A2A identity. Discovery is a freshness requirement, not a
+grant, identity proof or source of TLS addresses. Browser-origin settings and
+browser credentials are unrelated.
+
+The binding is always remote, including on loopback; forwarding headers do not
+participate in that decision. TLS alone authorizes neither a skill nor
+execution. The only skill surface is list and exact send, with unchanged
+presence, admission and execution checks. No registration, claim, alias send,
+streaming, task or lifecycle control. In particular, possession of a mesh leaf
+and swarm key does not turn a remote connection into the local relay facet.
+
+This does not harden the ordinary HTTP listener against a compromised swarm
+member, or isolate a compromised host or operator config. Keep the listener
+on an intended private interface and restrict its clients at the network layer.
+There is no certificate discovery, unpinned fallback, automatic certificate
+rotation or online certificate revocation for this binding. Plan to replace or
+remove a leaf pin and restart the affected listeners and clients. The ordinary
+HTTP binding remains available for legacy peers but is never a fallback for
+an unavailable Roam TLS target.
 
 ## Revocation
 

@@ -6,6 +6,12 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import {
+  createServer as createHttpsServer,
+  type Server as HttpsServer,
+} from "node:https";
+import type { Socket } from "node:net";
+import { TLSSocket } from "node:tls";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import type {
@@ -81,6 +87,7 @@ import {
   type ControlCredential,
 } from "./control-credentials.js";
 import { canonicalId } from "./canonical-id.js";
+import { roamTlsListener, type RoamTlsConfig } from "./roam-tls.js";
 import type { JobManager, LiveStreamEvent } from "./jobs.js";
 import {
   PI_MESH_CONFIDENTIAL_REQUIRED,
@@ -109,6 +116,7 @@ export interface AgentServerOptions extends SkillRegistryOptions {
   swarmKey?: Uint8Array;
   identity?: PeerIdentity;
   taskStore?: TaskStore;
+  roamTls?: RoamTlsConfig;
   /**
    * Bounded state limits, exposed so a test can exercise the bounds without
    * issuing 10,000 requests. Defaults are the documented constants.
@@ -332,6 +340,8 @@ export class HttpAgentServer implements AgentServer {
   private readonly skills: SkillRegistry;
   private listening = false;
   private actualPort: number | undefined;
+  private tlsServer: HttpsServer | undefined;
+  private readonly tlsSockets = new Set<Socket>();
   private swarmKey: Uint8Array | undefined;
   /**
    * Paired control credentials keyed by canonical (lowercase) id. A null value
@@ -386,7 +396,7 @@ export class HttpAgentServer implements AgentServer {
   private readonly presence: SessionPresence;
   private readonly pendingHandshakes = new Map<
     string,
-    { transcript: HandshakeTranscript; expiresAt: number }
+    { transcript: HandshakeTranscript; expiresAt: number; remoteTls: boolean }
   >();
 
   constructor(options: AgentServerOptions = {}) {
@@ -439,14 +449,26 @@ export class HttpAgentServer implements AgentServer {
         this.spawnPolicy.warning,
       );
     }
-    this.server = createServer((request, response) => {
-      void this.route(request, response).catch((error: unknown) => {
-        if (!response.headersSent) {
-          writeJson(response, 500, errorResponse(null, error));
-        } else {
-          response.destroy();
-        }
-      });
+    this.server = createServer((request, response) =>
+      this.handle(request, response),
+    );
+  }
+
+  private handle(
+    request: IncomingMessage,
+    response: ServerResponse,
+    tlsPeerId?: string,
+  ): void {
+    if (this.options.roamTls !== undefined && !this.listening) {
+      response.writeHead(503, { connection: "close" }).end();
+      return;
+    }
+    void this.route(request, response, tlsPeerId).catch((error: unknown) => {
+      if (!response.headersSent) {
+        writeJson(response, 500, errorResponse(null, error));
+      } else {
+        response.destroy();
+      }
     });
   }
 
@@ -493,19 +515,37 @@ export class HttpAgentServer implements AgentServer {
       });
       jobs.decisions.setNodeId?.(this.identity.peerId);
     }
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => {
-        this.server.off("listening", onListening);
-        reject(error);
-      };
-      const onListening = (): void => {
-        this.server.off("error", onError);
-        resolve();
-      };
-      this.server.once("error", onError);
-      this.server.once("listening", onListening);
-      this.server.listen(this.port, this.host);
-    });
+    const tls =
+      this.options.roamTls === undefined
+        ? undefined
+        : roamTlsListener(this.options.roamTls, this.identity.peerId);
+    if (tls !== undefined) {
+      this.tlsServer = createHttpsServer(tls.options, (request, response) => {
+        const peerId =
+          request.socket instanceof TLSSocket
+            ? tls.peerId(request.socket)
+            : undefined;
+        if (peerId === undefined) {
+          response.writeHead(403, { connection: "close" }).end();
+          return;
+        }
+        // This classification belongs to the listener, even for a loopback socket.
+        this.handle(request, response, peerId);
+      });
+      this.tlsServer.on("connection", (socket: Socket) => {
+        this.tlsSockets.add(socket);
+        socket.once("close", () => this.tlsSockets.delete(socket));
+      });
+    }
+    await listen(this.server, this.port, this.host);
+    try {
+      if (tls !== undefined)
+        await listen(this.tlsServer!, tls.listen.port, tls.listen.host);
+    } catch (error) {
+      await closeListener(this.server);
+      this.tlsServer = undefined;
+      throw error;
+    }
     const address = this.server.address();
     if (address === null || typeof address === "string")
       throw new Error("Server did not expose an address");
@@ -516,17 +556,14 @@ export class HttpAgentServer implements AgentServer {
 
   async stop(): Promise<void> {
     if (this.listening) {
-      await new Promise<void>((resolve, reject) => {
-        this.server.close((error) =>
-          error === undefined ? resolve() : reject(error),
-        );
-        // close() only stops accepting and then waits for existing sockets, so a
-        // peer holding an SSE stream open would block this forever and an agent
-        // could never be shut down while someone was streaming from it. Ending
-        // the sockets here also fires the request 'close' handler, which stops
-        // the underlying SessionStream.
-        this.server.closeAllConnections();
-      });
+      const listeners = [closeListener(this.server)];
+      if (this.tlsServer !== undefined) {
+        listeners.push(closeListener(this.tlsServer));
+        // HTTPS closeAllConnections does not cover sockets still negotiating TLS.
+        for (const socket of this.tlsSockets) socket.destroy();
+        this.tlsServer = undefined;
+      }
+      await Promise.all(listeners);
       this.listening = false;
       this.actualPort = undefined;
     }
@@ -588,19 +625,23 @@ export class HttpAgentServer implements AgentServer {
   private async route(
     request: IncomingMessage,
     response: ServerResponse,
+    tlsPeerId: string | undefined,
   ): Promise<void> {
-    // The card stays unauthenticated because a peer cannot sign a request
-    // before it knows anything about this agent.
-    if (request.method === "GET" && request.url === AGENT_CARD_ROUTE) {
+    // Only the ordinary binding serves the unauthenticated card.
+    if (
+      tlsPeerId === undefined &&
+      request.method === "GET" &&
+      request.url === AGENT_CARD_ROUTE
+    ) {
       writeJson(response, 200, this.agentCard());
       return;
     }
     if (request.method === "POST" && request.url === "/handshake") {
-      await this.handshake(request, response);
+      await this.handshake(request, response, tlsPeerId);
       return;
     }
     if (request.method === "POST" && request.url === "/handshake/verify") {
-      await this.verifyHandshake(request, response);
+      await this.verifyHandshake(request, response, tlsPeerId);
       return;
     }
     if (request.method !== "POST" || request.url !== "/") {
@@ -613,7 +654,7 @@ export class HttpAgentServer implements AgentServer {
     // pairing another process completed: refreshing only for ids already in the
     // cache let the first swarm claim of a freshly paired id in as a peer.
     await this.refreshControlCredentials();
-    const principal = this.verifyRequest(request, rawBody);
+    const principal = this.verifyRequest(request, rawBody, tlsPeerId);
     if (principal === undefined) {
       this.unauthorized(response);
       return;
@@ -644,12 +685,21 @@ export class HttpAgentServer implements AgentServer {
       writeJson(response, 200, rpcError(null, -32600, "Invalid Request"));
       return;
     }
+    if (tlsPeerId !== undefined && body.method !== "message/send") {
+      writeJson(response, 200, errorResponse(body.id, restrictedTls()));
+      return;
+    }
     if (body.method === "message/stream") {
       await this.streamMessage(body, principal, request, response);
       return;
     }
     try {
-      const result = await this.call(body, principal, request);
+      const result = await this.call(
+        body,
+        principal,
+        request,
+        tlsPeerId !== undefined,
+      );
       // Acknowledge on `finish`, not on a flag read before the write. `finish`
       // never fires for a response whose socket was destroyed (verified: only
       // `close` fires), so it is positive evidence the payload actually left.
@@ -737,6 +787,7 @@ export class HttpAgentServer implements AgentServer {
   private verifyRequest(
     request: IncomingMessage,
     body: Uint8Array,
+    tlsPeerId: string | undefined,
   ): Principal | undefined {
     const peerId = header(request, PI_MESH_HEADERS.peer);
     const nonce = header(request, PI_MESH_HEADERS.nonce);
@@ -762,6 +813,11 @@ export class HttpAgentServer implements AgentServer {
     // null binding is a duplicate id and a stale one an unreadable generation:
     // both refuse rather than guess a credential or fall back to the swarm key.
     const binding = this.controlCredentials.get(canonicalId(peerId));
+    if (
+      tlsPeerId !== undefined &&
+      (peerId !== tlsPeerId || binding !== undefined)
+    )
+      return undefined;
     if (binding === null) return undefined;
     if (binding !== undefined && this.controlCredentialsStale) return undefined;
     const control = binding;
@@ -820,9 +876,20 @@ export class HttpAgentServer implements AgentServer {
     }
   }
 
+  private async tlsHandshakeAllowed(
+    peerId: string,
+    tlsPeerId: string | undefined,
+  ): Promise<boolean> {
+    if (tlsPeerId === undefined) return true;
+    if (peerId !== tlsPeerId) return false;
+    await this.refreshControlCredentials();
+    return !this.controlCredentials.has(canonicalId(peerId));
+  }
+
   private async handshake(
     request: IncomingMessage,
     response: ServerResponse,
+    tlsPeerId: string | undefined,
   ): Promise<void> {
     let value: unknown;
     try {
@@ -834,6 +901,10 @@ export class HttpAgentServer implements AgentServer {
     const body = handshakeObject(value);
     if (body === undefined) {
       handshakeFailure(response, "invalid_hello");
+      return;
+    }
+    if (!(await this.tlsHandshakeAllowed(body.peer_id, tlsPeerId))) {
+      handshakeFailure(response, "unauthorized", 403);
       return;
     }
     const identity = this.identity;
@@ -868,6 +939,7 @@ export class HttpAgentServer implements AgentServer {
     this.pendingHandshakes.set(handshakeKey(body.peer_id, serverNonce), {
       transcript,
       expiresAt: now + REPLAY_WINDOW_MS,
+      remoteTls: tlsPeerId !== undefined,
     });
     writeJson(response, 200, {
       peer_id: identity.peerId,
@@ -879,6 +951,7 @@ export class HttpAgentServer implements AgentServer {
   private async verifyHandshake(
     request: IncomingMessage,
     response: ServerResponse,
+    tlsPeerId: string | undefined,
   ): Promise<void> {
     let value: unknown;
     try {
@@ -894,6 +967,10 @@ export class HttpAgentServer implements AgentServer {
       handshakeFailure(response, "invalid_proof");
       return;
     }
+    if (!(await this.tlsHandshakeAllowed(body.peer_id, tlsPeerId))) {
+      handshakeFailure(response, "unauthorized", 403);
+      return;
+    }
     this.pruneHandshakes(Date.now());
     // Exact lookup, no scan. The client nonce is deliberately not accepted
     // here: it cannot identify a single pending handshake once a client repeats
@@ -903,6 +980,7 @@ export class HttpAgentServer implements AgentServer {
     const pending = this.pendingHandshakes.get(pendingKey);
     if (
       pending === undefined ||
+      pending.remoteTls !== (tlsPeerId !== undefined) ||
       !verifyHandshakeHmac(key, body.hmac, encodeTranscript(pending.transcript))
     ) {
       handshakeFailure(response, "invalid_proof");
@@ -945,7 +1023,9 @@ export class HttpAgentServer implements AgentServer {
   private localSwarmAllowed(
     principal: Principal,
     incoming: IncomingMessage,
+    remoteTls: boolean,
   ): boolean {
+    if (remoteTls) return false;
     const identity = this.identity;
     if (identity === undefined) return false;
     if (principal.kind !== "peer") return false;
@@ -957,12 +1037,23 @@ export class HttpAgentServer implements AgentServer {
     request: JsonRpcRequest,
     principal: Principal,
     incoming: IncomingMessage,
+    remoteTls: boolean,
   ): Promise<unknown> {
     if (request.method === "message/send") {
       const call = invocation(objectParams(request.params).message);
+      if (
+        remoteTls &&
+        call.skill !== "intercom.list" &&
+        (call.skill !== "intercom.send" || !isExactIntercomInput(call.input))
+      ) {
+        throw restrictedTls();
+      }
       const localPresence =
         call.skill === "session.presence" || call.skill === "intercom.claim";
-      if (localPresence && !this.localSwarmAllowed(principal, incoming)) {
+      if (
+        localPresence &&
+        !this.localSwarmAllowed(principal, incoming, remoteTls)
+      ) {
         throw new PiMeshError(
           ErrorCode.Unauthorized,
           `${call.skill} is restricted to the local swarm identity over loopback`,
@@ -1277,6 +1368,51 @@ export class HttpAgentServer implements AgentServer {
       response.end();
     }
   }
+}
+
+function isExactIntercomInput(input: unknown): boolean {
+  return (
+    typeof input === "object" &&
+    input !== null &&
+    !Array.isArray(input) &&
+    typeof (input as Record<string, unknown>).target_id === "string" &&
+    !("to" in input)
+  );
+}
+
+function restrictedTls(): PiMeshError {
+  return new PiMeshError(
+    ErrorCode.Unauthorized,
+    "Request is not allowed on the remote Roam TLS binding",
+  );
+}
+
+function listen(
+  server: Server | HttpsServer,
+  port: number,
+  host: string,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error): void => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = (): void => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, host);
+  });
+}
+
+function closeListener(server: Server | HttpsServer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error === undefined ? resolve() : reject(error)));
+    // Also end sockets mid-request (including ordinary HTTP SSE).
+    server.closeAllConnections();
+  });
 }
 
 const CONFIDENTIAL_SKILLS: readonly string[] = [

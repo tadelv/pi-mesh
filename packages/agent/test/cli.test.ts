@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { chmod, mkdtemp, readdir, mkdir, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  readdir,
+  mkdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +23,13 @@ import {
   type MdnsResponseHandler,
   type MdnsSocketLike,
 } from "../src/index.js";
+import {
+  loopback,
+  makeRoamPki,
+  tempLoopbackPort,
+  tlsJson,
+  writeRoamConfig,
+} from "./roam-tls-fixture.js";
 
 /**
  * A discovery socket that answers every PTR query with one canned peer, so
@@ -709,6 +723,112 @@ describe("agent CLI", () => {
       else process.env.PI_MESH_PI_BINARY = oldBinary;
       if (oldPort === undefined) delete process.env.PI_MESH_PORT;
       else process.env.PI_MESH_PORT = oldPort;
+    }
+  });
+
+  it("starts and stops both bindings via CLI; TLS call uses exact fake mDNS discovery", async () => {
+    const home = await mkdtemp(join(tmpdir(), "pi-mesh-cli-tls-"));
+    const bonjour = new FakeBonjour();
+    const captured = output();
+    const identity = { peerId: "fixture-agent", name: "Fixture Agent" };
+    const caller = { peerId: "fixture-client", name: "Fixture Caller" };
+    const swarmKey = Buffer.alloc(32, 7);
+    let running: Promise<number> | undefined;
+    try {
+      const port = await tempLoopbackPort();
+      const tlsPort = await tempLoopbackPort();
+      const { agent, client, ca } = await makeRoamPki(home);
+      const listen = { host: loopback, port: tlsPort };
+      const serverPath = await writeRoamConfig(home, "agent", {
+        listen,
+        peers: [
+          {
+            id: caller.peerId,
+            ...listen,
+            fingerprint256: client.fingerprint256,
+          },
+        ],
+      });
+      const clientPath = await writeRoamConfig(home, "client", {
+        peers: [
+          {
+            id: identity.peerId,
+            ...listen,
+            fingerprint256: agent.fingerprint256,
+          },
+        ],
+      });
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("PI_MESH_PORT", String(port));
+      vi.stubEnv("PI_MESH_ALLOW_SPAWN", undefined);
+      vi.stubEnv("PI_MESH_RUNS_TMP", home);
+      vi.stubEnv("PI_CODING_AGENT_DIR", home);
+      vi.stubEnv("PI_MESH_INTERCOM_SECONDARY_SOCKET", undefined);
+      running = run(["start", "--roam-tls-config", serverPath], {
+        ...captured.io,
+        bonjour,
+        createMdns: () => new InertMdns(),
+        identity,
+        swarmKey,
+      });
+      await vi.waitFor(() =>
+        expect(bonjour.published, captured.read().stderr).toHaveLength(1),
+      );
+      expect(bonjour.published[0]).toMatchObject({
+        port,
+        txt: { id: identity.peerId },
+      });
+      expect(
+        JSON.stringify(bonjour.published),
+        "Roam endpoint stays off the discovery wire",
+      ).not.toContain(String(tlsPort));
+      const discovery = new AnsweringMdns({ id: identity.peerId, port });
+      const outbound = output();
+      await expect(
+        run(
+          [
+            "call",
+            identity.peerId,
+            "intercom.list",
+            "--roam-tls-config",
+            clientPath,
+          ],
+          {
+            ...outbound.io,
+            createMdns: () => discovery,
+            identity: caller,
+            swarmKey,
+          },
+        ),
+        "the CLI handshakes over TLS and reaches list's ordinary availability check",
+      ).resolves.toBe(12);
+      expect(outbound.read().stderr).toMatch(/Intercom|intercom/);
+      expect(discovery.destroyed).toBe(true);
+      await expect(
+        tlsJson(
+          tlsPort,
+          { ca, cert: client.cert, key: client.key },
+          "/.well-known/agent-card.json",
+        ),
+      ).resolves.toMatchObject({ status: 404 });
+      process.emit("SIGTERM");
+      await expect(running).resolves.toBe(0);
+      running = undefined;
+      await expect(
+        tlsJson(
+          tlsPort,
+          { ca, cert: client.cert, key: client.key },
+          "/.well-known/agent-card.json",
+        ),
+      ).rejects.toMatchObject({ code: "ECONNREFUSED" });
+      expect(bonjour.destroyed).toBe(true);
+    } finally {
+      if (running) {
+        process.emit("SIGTERM");
+        await running;
+      }
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
     }
   });
 

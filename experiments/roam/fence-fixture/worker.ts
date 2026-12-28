@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import type { Context } from "@earendil-works/pi-roam/v1";
 import {
+  uuidv7,
   allow,
   contribute,
   obj,
@@ -26,6 +27,11 @@ import { Claim, Placement, fixture } from "./contract.ts";
 // Disposable single-start worker only. Failed or uncertain placement consumes
 // the right to try; the stock harness is never called to recover the result.
 export default defineFacet((host) => {
+  let pending:
+    | { handle: string; deadline: number; apply: (value: boolean) => void }
+    | undefined;
+  let confirmation:
+    { handle: string; callId: string; marker?: string } | undefined;
   let holding = false;
   let release: (() => void) | undefined;
   type Turn = { attempt: string; submission: string; conversation: string };
@@ -39,6 +45,62 @@ export default defineFacet((host) => {
       defineExtension({
         name: fixture.id("report"),
         tools: [
+          {
+            ...{ direct: true, scope: "main" },
+            name: "confirm_test",
+            callers: ["model"],
+            description: "Confirm recording an isolated marker.",
+            parameters: obj({}),
+            execute: async (_args, api, context) => {
+              const signal = context.abortSignal;
+              if (
+                !signal ||
+                signal.aborted ||
+                confirmation ||
+                holding ||
+                !admitted ||
+                api.conversationId !== admitted ||
+                api.caller !== "model"
+              )
+                throw forbidden("Not this task");
+              const handle = uuidv7();
+              confirmation = { handle, callId: api.callId };
+              const deadline = performance.now() + 4000;
+              holding = true;
+              try {
+                const value = await new Promise<boolean>((resolve, reject) => {
+                  const cancel = () => {
+                    clearTimeout(timer);
+                    pending = undefined;
+                    signal.removeEventListener("abort", cancel);
+                    reject(Error("Confirmation cancelled"));
+                  };
+                  const timer = setTimeout(cancel, 4000);
+                  signal.addEventListener("abort", cancel, { once: true });
+                  pending = {
+                    handle,
+                    deadline,
+                    apply(value) {
+                      if (signal.aborted || performance.now() >= deadline) {
+                        cancel();
+                        throw forbidden("Expired");
+                      }
+                      pending = undefined;
+                      clearTimeout(timer);
+                      signal.removeEventListener("abort", cancel);
+                      resolve(value);
+                    },
+                  };
+                });
+                const marker = value ? "test-allowed" : "test-declined";
+                confirmation.marker = marker;
+                return { output: [{ type: "text", text: marker }] };
+              } finally {
+                pending = undefined;
+                holding = false;
+              }
+            },
+          },
           {
             ...{ direct: true, scope: "main" },
             name: "hold_test",
@@ -116,6 +178,24 @@ export default defineFacet((host) => {
         settings = self.registry(SessionSettings);
 
       return {
+        pending: async (turn, ctx) =>
+          matches &&
+          (await matches(turn, ctx)) &&
+          pending &&
+          performance.now() < pending.deadline
+            ? pending.handle
+            : null,
+        answer: async ({ handle, value, ...turn }, ctx) => {
+          if (
+            !matches ||
+            !(await matches(turn, ctx)) ||
+            !pending ||
+            pending.handle !== handle
+          )
+            return false;
+          pending.apply(value);
+          return true;
+        },
         active: async (turn, ctx) => (matches ? matches(turn, ctx) : false),
         steer: async (turn, ctx) => {
           if (!applySteer) throw forbidden("Not active");
@@ -156,12 +236,14 @@ export default defineFacet((host) => {
               .flatMap((e) => e.model ?? [])
               .filter((m) => m.role === "toolResult");
             const report = reports[0];
-            const outcome =
+            const sequence =
               page.items
                 .filter((e) => e.kind !== "pi.system")
                 .flatMap((e) => e.model ?? [])
                 .map((m) => m.role)
-                .join(",") === "assistant,toolResult,assistant,user" &&
+                .join(",") === "assistant,toolResult,assistant,user";
+            const outcome =
+              sequence &&
               reports.length === 1 &&
               report &&
               answers.length === 2 &&
@@ -180,6 +262,26 @@ export default defineFacet((host) => {
               !result[0].isError
                 ? report.kind
                 : "unknown";
+            const confirmed =
+              sequence &&
+              confirmation?.marker &&
+              settled &&
+              inputs.length === 1 &&
+              inputs[0]?.id === settled.entry &&
+              answers.length === 2 &&
+              answers[0]?.id === settled.answer &&
+              call?.role === "assistant" &&
+              call.stopReason === "toolUse" &&
+              tool.length === 1 &&
+              tool[0]?.name === "confirm_test" &&
+              tool[0].id === confirmation.callId &&
+              result.length === 1 &&
+              !result[0]?.isError &&
+              result[0]?.toolCallId === confirmation.callId &&
+              result[0].toolName === "confirm_test" &&
+              result[0].content.length === 1 &&
+              result[0].content[0]?.type === "text" &&
+              result[0].content[0].text === confirmation.marker;
             const message = inputs[0]?.model?.[0];
             const author = inputAuthor(inputs[0]);
             const part =
@@ -190,6 +292,12 @@ export default defineFacet((host) => {
                 : undefined;
             return {
               outcome,
+              ...(confirmed && confirmation
+                ? {
+                    confirmed: confirmation.handle,
+                    marker: confirmation.marker!,
+                  }
+                : {}),
               inputs: String(inputs.length),
               answers: String(answers.length),
               submissionId:
@@ -261,7 +369,7 @@ export default defineFacet((host) => {
               status.status === "placed" &&
               status.requestId === requestId &&
               holding &&
-              !!release &&
+              (!!release || !!pending) &&
               !opened.closing &&
               settings.value?.known === true &&
               !settings.value.ended &&

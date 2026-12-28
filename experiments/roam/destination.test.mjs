@@ -558,3 +558,151 @@ test(
     assert.deepEqual((await host.runner()).pids(), []);
   },
 );
+
+async function heldConfirmation(t) {
+  const tuple = request(),
+    dest = await makeDestination(t, { peer, destinationId, ...tuple }, [
+      "\u0001call confirm_test {}",
+      "After tool",
+    ]);
+  const receipt = await dest.place(peer, tuple, () => {});
+  let handle;
+  for (let i = 0; i < 60 && !handle; i++) {
+    handle = await dest.pendingConfirmation();
+    if (!handle) await wait(25);
+  }
+  assert.ok(handle, "original worker has a pending typed confirmation");
+  return { dest, receipt, handle };
+}
+for (const value of [false, true])
+  test(
+    `ADR 0057 exact confirmation ${value}`,
+    { timeout: 15000 },
+    async (t) => {
+      const { dest, receipt, handle } = await heldConfirmation(t);
+      const answer = () =>
+        dest.answerConfirmation(peer, receipt, handle, value);
+      dest.allowRead(peer, receipt);
+      dest.allowTurn(peer, receipt, "steer");
+      await assert.rejects(
+        answer(),
+        /approval unavailable/,
+        "read and steer cannot answer",
+      );
+      await assert.rejects(
+        dest.act(peer, receipt, "steer"),
+        /approval unavailable/,
+        "steer cannot release a confirmation",
+      );
+      const installing = dest.allowConfirmation(peer, receipt, handle, value);
+      dest.revokeConfirmation();
+      await assert.rejects(
+        installing,
+        /approval unavailable/,
+        "revocation wins during grant installation",
+      );
+      await assert.rejects(
+        answer(),
+        /approval unavailable/,
+        "revoked grant cannot reappear",
+      );
+      await dest.allowConfirmation(peer, receipt, handle, value);
+      for (const args of [
+        [randomUUID(), receipt, handle, value],
+        [peer, { ...receipt, submission_id: "999" }, handle, value],
+        [peer, receipt, randomUUID(), value],
+        [peer, receipt, handle, !value],
+        [peer, receipt, handle, String(value)],
+      ])
+        await assert.rejects(
+          dest.answerConfirmation(...args),
+          /approval unavailable/,
+          "only the scoped peer, receipt, handle and typed choice are accepted",
+        );
+      const stale = assert.rejects(
+        answer(),
+        /approval unavailable/,
+        "replacement grant cannot authorize a stale answer",
+      );
+      dest.revokeConfirmation();
+      await dest.allowConfirmation(peer, receipt, handle, value);
+      await stale;
+      assert.equal(
+        await dest.pendingConfirmation(),
+        handle,
+        "all negative probes preserve the same handle",
+      );
+      const results = await Promise.allSettled([answer(), answer()]);
+      assert.equal(
+        results.filter((x) => x.status === "fulfilled").length,
+        1,
+        "one answer with the exact committed marker",
+      );
+      const audit = dest.confirmationReceipt();
+      assert.equal(audit.actor, peer);
+      assert.equal(audit.handle, handle);
+      assert.equal(audit.disposition, "confirmed");
+      assert.ok(audit.grantId);
+      assert.deepEqual(Object.keys(audit).sort(), [
+        "actor",
+        "at",
+        "authority",
+        "disposition",
+        "grantId",
+        "handle",
+      ]);
+      assert.equal(
+        await dest.observed(),
+        false,
+        "a confirmation is not an outcome report",
+      );
+      await assert.rejects(
+        answer(),
+        /approval unavailable/,
+        "stale answer refused",
+      );
+      assert.equal(await dest.pendingConfirmation(), null);
+      assert.deepEqual(dest.host.starts, [dest.host.session]);
+    },
+  );
+
+for (const cause of ["expiry", "abort", "stop", "restart"])
+  test(
+    `ADR 0057 pending confirmation retired by ${cause}`,
+    { timeout: 15000 },
+    async (t) => {
+      const { dest, receipt, handle } = await heldConfirmation(t);
+      await dest.allowConfirmation(peer, receipt, handle, true);
+      assert.equal(
+        await dest.pendingConfirmation(),
+        handle,
+        "positive control before retirement",
+      );
+      if (cause === "expiry") await wait(4050);
+      if (cause === "abort") {
+        dest.allowTurn(peer, receipt, "abort");
+        assert.equal(
+          (await dest.act(peer, receipt, "abort")).reason,
+          "aborted",
+        );
+      }
+      if (cause === "stop") {
+        dest.allowStop(peer, receipt);
+        assert.equal(await dest.stopAccepted(peer, receipt), "exit-confirmed");
+      }
+      if (cause === "restart") await dest.host.restart();
+      assert.equal(await dest.observed(), false, "retirement is not a report");
+      await assert.rejects(
+        dest.answerConfirmation(peer, receipt, handle, true),
+        /approval unavailable/,
+        "retired approval cannot resume",
+      );
+      assert.equal(
+        dest.confirmationReceipt(),
+        undefined,
+        "no answer was dispatched",
+      );
+      assert.equal(await dest.pendingConfirmation(), null);
+      assert.deepEqual(dest.host.starts, [dest.host.session]);
+    },
+  );

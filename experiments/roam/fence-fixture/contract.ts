@@ -47,12 +47,19 @@ export const Fence = fixture.local("control", {
 });
 
 // Only the server can call this on the fresh, single-use worker.
+const turn = {
+  attempt: str(),
+  submission: str(),
+  conversation: ConversationKey,
+};
 export const Placement = fixture.remote("placement", {
   version: 1,
   params: { session: SessionId },
   hostAddress: ({ session }) => Session({ session }),
   admission: obj({}),
   methods: {
+    pending: method(obj(turn), nullable(str())),
+    answer: method(obj({ ...turn, handle: str(), value: bool() }), bool()),
     active: method(
       obj({ attempt: str(), submission: str(), conversation: ConversationKey }),
       bool(),
@@ -70,6 +77,8 @@ export const Placement = fixture.remote("placement", {
       obj({ conversation: ConversationKey }),
       obj({
         outcome: str(),
+        confirmed: opt(str()),
+        marker: opt(str()),
         inputs: str(),
         answers: str(),
         submissionId: str(),

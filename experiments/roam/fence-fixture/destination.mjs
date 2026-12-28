@@ -104,7 +104,18 @@ export async function makeDestination(
         return refuse();
     });
   }
-  let observation, accepted, grant;
+  let decisionEpoch = 0;
+  let observation,
+    accepted,
+    grant,
+    decision,
+    confirmationReceipt,
+    expectedMarker;
+  const turn = () => ({
+    conversation,
+    attempt: attempt_id,
+    submission: accepted.submission_id,
+  });
   const matches = (a, b) =>
     a &&
     b &&
@@ -147,6 +158,83 @@ export async function makeDestination(
         },
       };
     },
+    async pendingConfirmation() {
+      const current = route;
+      if (!current || withdrawn || consumedControl) return null;
+      const handle = await current.placement.pending(turn(), current.ctx);
+      return current === route && !withdrawn && !consumedControl
+        ? handle
+        : null;
+    },
+    async allowConfirmation(caller, receipt, handle, value) {
+      if (
+        caller !== peer ||
+        !matches(accepted, receipt) ||
+        typeof value !== "boolean" ||
+        !handle
+      )
+        return refuse();
+      const epoch = ++decisionEpoch;
+      decision = undefined;
+      if (
+        handle !== (await destination.pendingConfirmation()) ||
+        epoch !== decisionEpoch ||
+        withdrawn ||
+        consumedControl
+      )
+        return refuse();
+      decision = { id: randomUUID(), handle, value };
+    },
+    revokeConfirmation() {
+      decisionEpoch++;
+      decision = undefined;
+    },
+    confirmationReceipt: () =>
+      confirmationReceipt && { ...confirmationReceipt },
+    async answerConfirmation(caller, receipt, handle, value) {
+      const current = route,
+        approval = decision;
+      const valid = () =>
+        !withdrawn &&
+        !consumedControl &&
+        current === route &&
+        decision === approval;
+      if (
+        !current ||
+        !approval ||
+        caller !== peer ||
+        !matches(accepted, receipt) ||
+        handle !== approval.handle ||
+        value !== approval.value ||
+        !valid()
+      )
+        return refuse();
+      await verifyTarget();
+      if (!valid() || handle !== (await destination.pendingConfirmation()))
+        return refuse();
+      current.recheck();
+      if (!valid()) return refuse();
+      consumedControl = true;
+      decision = undefined;
+      expectedMarker = value ? "test-allowed" : "test-declined";
+      confirmationReceipt = {
+        actor: caller,
+        authority: "exact-local-grant",
+        grantId: approval.id,
+        handle,
+        at: Date.now(),
+        disposition: "unknown",
+      };
+      action = current.placement.answer(
+        { ...turn(), handle, value },
+        current.ctx,
+      );
+      if (!(await action)) throw Error("Unconfirmed answer");
+      await observation;
+      if (confirmationReceipt.disposition !== "confirmed")
+        throw Error("Unconfirmed answer");
+      return { ...confirmationReceipt };
+    },
     allowTurn(caller, receipt, operation) {
       if (
         withdrawn ||
@@ -187,6 +275,8 @@ export async function makeDestination(
         conversation,
       };
       if (!(await current.placement.active(turn, current.ctx)) || !valid())
+        return refuse();
+      if (operation === "steer" && (await destination.pendingConfirmation()))
         return refuse();
       (recheck ?? current.recheck)();
       if (!valid()) return refuse();
@@ -349,6 +439,16 @@ export async function makeDestination(
           resolve({ ...accepted });
           // Retain original demand only; no status read can start a worker.
           const evidence = await placement.audit({ conversation }, ctx);
+          if (
+            confirmationReceipt &&
+            evidence.text === "Report the isolated test decision." &&
+            evidence.confirmed === confirmationReceipt.handle &&
+            evidence.marker === expectedMarker &&
+            evidence.submissionId === accepted.submission_id &&
+            evidence.plugin === fixture.name &&
+            evidence.inputs === "1"
+          )
+            confirmationReceipt.disposition = "confirmed";
           if (
             evidence.outcome === "unknown" ||
             evidence.submissionId !== receipt.submissionId ||

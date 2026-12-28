@@ -244,3 +244,20 @@ The busy observation is synthetic, not a simultaneous user turn. Opt-out
 finished in one pass without wake. Withdrawal stopped at the first refusal.
 A separate cancellation test interrupted eligibility before reservation.
 Neither an ambiguous read nor a lost delivery receipt is a retry signal.
+
+## ADR 0057 — held confirmation, local controller only
+
+39 stock cases passed. A scripted main tool blocked on a fresh opaque handle.
+Both boolean choices were tested independently; two concurrent submissions
+of the authorized choice yielded one confirmed receipt. The committed call,
+result, marker, fixed input, transcript order and settlement were checked.
+Wrong caller, tuple, handle, type, value and unrelated grants left the same
+request pending. Expiry, abort, terminal stop and Roam restart retired it.
+The receipt records attribution, not the choice. This is a disposable custom
+tool, not a production Pi permission prompt or a remote decision method.
+
+Independent review found a grant installation race and incomplete transcript
+checks. Scratch mutations bypassing the grant epoch, changing the original
+input, reversing the boolean marker or breaking the expected transcript
+sequence all failed their named assertions. Review also distinguishes
+reservation from application: withdrawal cannot recall a dispatched answer.

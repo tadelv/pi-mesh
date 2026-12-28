@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { makeHost } from "./fence-fixture/host.mjs";
 import { makeDestination } from "./fence-fixture/destination.mjs";
 import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
-import { watchContinuation } from "./fence-fixture/reconcile.ts";
+import { reconcile, watchContinuation } from "./fence-fixture/reconcile.ts";
 import { Fence, Placement } from "./fence-fixture/contract.ts";
 
 import {
@@ -206,6 +206,7 @@ for (const [kind, passive] of [
         return "ready";
       };
       let calls = 0;
+      const initialWatch = new AbortController();
       const place = async (offer) => {
         calls++;
         const grants = new Map([
@@ -240,6 +241,8 @@ for (const [kind, passive] of [
             attempt: target.attempt,
           };
           const ack = await placement.place(request, ctx);
+          // Once a call has reached Durable, cancellation must not discard its receipt.
+          if (kind === "failed") initialWatch.abort();
           assert.equal(ack.requestId, `mesh.fence-fixture:${offer.requestId}`);
           const proof = await placement.audit(
             { conversation: target.conversation },
@@ -285,7 +288,7 @@ for (const [kind, passive] of [
           event,
         );
       const event = selected ? { ...selected } : undefined;
-      const running = dispatch(undefined, event);
+      const running = dispatch(initialWatch.signal, event);
       if (event) Object.assign(event, siblings[0]);
       assert.equal(
         await dispatch(),
@@ -301,6 +304,11 @@ for (const [kind, passive] of [
         passes,
         passive ? 1 : 2,
         "only verified busy retries without a human poll",
+      );
+      assert.equal(
+        initialWatch.signal.aborted,
+        kind === "failed",
+        "failure branch cancels in flight before returning the verified receipt",
       );
       const notices = await use((store) => store.listNotifications());
       let notice = notices.rows[0];
@@ -1135,3 +1143,97 @@ for (const permitted of [true, false])
       assert.deepEqual(host.starts, [session]);
     },
   );
+
+test(
+  "ADR 0056 cancellation during committed recheck prevents the final handoff",
+  { timeout: 15000 },
+  async (t) => {
+    const host = await makeHost(t, async () => "denied");
+    const scope = {
+      originSessionId: host.session,
+      conversationId: host.conversation,
+    };
+    const use = (fn) =>
+      host.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+    const peerId = randomUUID();
+    const { attempt } = await use((store) =>
+      store.create({
+        requestId: randomUUID(),
+        peerId,
+        assignment: "Cancel after recheck",
+      }),
+    );
+    const ref = {
+      delegationId: attempt.delegationId,
+      attemptId: attempt.attemptId,
+    };
+    const binding = {
+      ...ref,
+      peerId,
+      sessionId: randomUUID(),
+      submissionId: "3",
+    };
+    await use((store) => store.bind(binding));
+    const read = async () => ({
+      ...binding,
+      revision: 1,
+      outcome: { kind: "completed" },
+    });
+    const ready = async () => "ready";
+    let calls = 0,
+      checked;
+    const cancel = new AbortController();
+    const place = async () => {
+      calls++;
+      return undefined;
+    };
+    const result = await use((store) =>
+      reconcile(
+        {
+          ...store,
+          recheckContinuation: async (...args) => {
+            checked = await store.recheckContinuation(...args);
+            cancel.abort();
+            return checked;
+          },
+        },
+        scope,
+        read,
+        ready,
+        place,
+        () => !cancel.signal.aborted,
+        ref,
+      ),
+    );
+    assert.equal(
+      checked?.notice,
+      "A delegated attempt completed.",
+      "cancellation follows a real checked reservation",
+    );
+    assert.equal(
+      calls,
+      0,
+      "cancelled controller must not dispatch after the asynchronous recheck",
+    );
+    assert.equal(result, "unknown");
+    const notice = () => use((store) => store.currentNotification(ref));
+    const frozen = await notice();
+    assert.equal(frozen.requestId, checked.requestId);
+    assert.equal(frozen.state, "unknown");
+    await host.restart();
+    assert.equal(
+      await watchContinuation(
+        use,
+        scope,
+        read,
+        ready,
+        place,
+        new AbortController().signal,
+        ref,
+      ),
+      "not-reserved",
+    );
+    assert.deepEqual(await notice(), frozen);
+    assert.equal(calls, 0, "no retry after cancelled reservation");
+  },
+);

@@ -53,6 +53,7 @@ export async function reconcile(
   if (!binding || row.binding?.jobId !== undefined) return "unbound";
   const ref = { delegationId: row.delegationId, attemptId: row.attemptId };
   const observe = async () => {
+    if (!active()) return undefined;
     const result = await read({ ...binding });
     if (
       !result ||
@@ -92,7 +93,9 @@ export async function reconcile(
       busy = eligibility === "busy";
       return { projection: current, eligibility };
     },
-    place,
+    // The store recheck can yield after the final eligibility check.
+    // Fence dispatch here even for single-pass callers, never the receipt.
+    (offer) => (active() ? place(offer) : Promise.resolve(undefined)),
   );
   if (!busy || result !== "not-reserved" || !active()) return result;
   // A concurrent suppression or reservation also returns null.
@@ -140,15 +143,7 @@ async function drain(
   for (let pass = 0; pass < 8; pass++) {
     if (!active()) return "closed";
     const result = await open((store) =>
-      reconcile(
-        store,
-        scope,
-        (target) => (active() ? read(target) : Promise.resolve(undefined)),
-        eligible,
-        (offer) => (active() ? place(offer) : Promise.resolve(undefined)),
-        active,
-        selected,
-      ),
+      reconcile(store, scope, read, eligible, place, active, selected),
     );
     if (result !== "busy") return result;
     if (pass === 7) break;

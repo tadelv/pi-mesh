@@ -427,3 +427,21 @@ for that session with `No fresh attempt permit`. Only the original worker
 forked. The pending main and binding remain unchanged; loss is not a report.
 Substituting an unrelated failure tripped the spent-permit assertion. This
 is not proof of OS-level enforcement or safe replay of interrupted tools.
+
+## ADR 0056 — cancellation at final release
+
+A direct, single-pass `reconcile` test cancelled after Chord committed its
+final reservation check but before the call returned. It observed **one**
+placement callback instead of zero: only the outer watch guarded release.
+The shared reconciler now checks activity immediately before each observation
+and handoff. The checked reservation stays `unknown` with zero dispatches
+across restart; cancellation before reservation still leaves it pending.
+Conversely the real failure-notice case cancels after Durable placement and
+still records the exact accepted receipt. All 56 isolated cases passed.
+
+The preceding tree passed recursive build, typecheck, lint, formatting,
+33 browser tests, plugin typecheck and both packaged cases. During concurrent
+fixture runs two agent tests failed (`jobs.test.ts` disconnected before the
+handler started; `spawner.test.ts` prompt stderr not yet observed). A separate
+workspace run passed 914 tests with four real-Pi skips. The isolated rerun
+does not show that the timing failures are fixed.

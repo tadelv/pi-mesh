@@ -210,8 +210,32 @@ both directions, each attributed to the expected mesh peer, with local model
 answers. Neither sender had an authoritative receipt (`unknown`). The second
 message was an explicit reverse send, not an automatically routed model reply.
 
-**Pending:** phone navigation, withdrawal, rollback and functional checks.
-Do not resend a chat on an unknown result.
+**Phone and withdrawal:** Vid confirmed the exact Artemis conversation opened
+on iPhone in authenticated Safari; the installed PWA needed a sign-in workaround.
+Vid withdrew Phobos first. Artemis displayed “Host unavailable” after the last
+Phobos export disconnected and the trial secondary exited. The primary and
+HTTPS were healthy. Restoring only the Phobos trial secondary at its original
+path yielded a successful signed mTLS roster with zero Roam exports, while the
+reverse read still showed `m6 artemis`. The empty broker exited again after
+that read. An unavailable host alone would not have proved withdrawal.
+
+**M6.6 completed and rolled back, 28 December 2026.** After Vid withdrew
+Artemis, its idle broker also exited. Restored that trial broker only and
+verified zero Artemis Roam exports via a signed mTLS read from Phobos.
+Neither agent had live jobs. On both hosts, removed only the canary plugin
+and config from the active directories, applied and verified no provider,
+then bootstrapped the original unchanged launch files. The first Artemis
+bootstrap returned 5; the bounded retry succeeded. Verified the pinned Phobos
+cooperation bundle and Artemis stock CLI paths, signed job and Intercom
+listings on 7330, no 17475 listener, both trial brokers absent and the
+Phobos trial terminal exited. Both live HTTPS roots returned 200 with valid
+certificates. Both Pocket nodes answered signed read-only `process.list`
+through the Pocket client configuration on Artemis. No Pocket UI turn was
+performed. No sessions or credentials were deleted.
+
+This completes the attended trial, **not** approval for unattended deployment.
+The idle-broker lifecycle, independent PWA sign-in and lack of automatic chat
+receipts or return routing remain limitations.
 
 **Rollback notes:** operator withdraws first. Move only the canary plugin out
 of each private plugin root, apply and verify provider removal. Move its

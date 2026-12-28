@@ -107,6 +107,8 @@ export interface IntercomSendPin {
   targetId: string;
   /** Endpoint epoch observed for that id; the broker refuses a changed epoch. */
   targetEpoch: string;
+  /** Require the broker's exact-send feature and bypass disconnected mailboxes. */
+  liveOnly?: boolean;
   /**
    * Synchronous guard run AFTER connect/registerSender and immediately BEFORE
    * the send frame is written. Throwing refuses before submission: no send
@@ -455,9 +457,9 @@ class BrokerConnection {
 async function registerSender(
   connection: BrokerConnection,
   timeoutMs: number,
-): Promise<string> {
+): Promise<{ exactSend: boolean }> {
   const now = Date.now();
-  const sessionId = await connection.request(
+  return connection.request(
     {
       type: "register",
       session: {
@@ -476,13 +478,16 @@ async function registerSender(
         message.type === "registered" &&
         typeof message.sessionId === "string"
       ) {
-        return message.sessionId;
+        return {
+          exactSend:
+            Array.isArray(message.features) &&
+            message.features.includes("exact-send-v1"),
+        };
       }
       return undefined;
     },
     timeoutMs,
   );
-  return sessionId;
 }
 
 export class IntercomClient {
@@ -594,8 +599,12 @@ export class IntercomClient {
         `intercom.send refused: no live broker at ${this.socketPath} (${errorMessage(error)})`,
       );
     }
+    let submitted = false;
     try {
-      await registerSender(connection, this.timeoutMs);
+      const { exactSend } = await registerSender(connection, this.timeoutMs);
+      if (pin?.liveOnly && !exactSend) {
+        throw new PiMeshError(-32004, "intercom.send requires exact-send-v1");
+      }
       pin?.beforeWrite?.();
       // M1.3 slice 3 race guard: connect/register awaited above, so the lease
       // (or any other pin invariant) is rechecked synchronously here, in the
@@ -610,10 +619,14 @@ export class IntercomClient {
             reason: string;
           };
       const messageId = randomUUID();
+      submitted = true;
       const outcome = await connection.request<SendOutcome>(
         {
           type: "send",
-          to: pin === undefined ? to : pin.targetId,
+          // Intercom 0.19 lets a disconnected exact `to` bypass targetId/epoch
+          // into its mailbox. Blank `to` cannot be a registered ID; the
+          // negotiated exact-send branch uses only the pinned ID and epoch.
+          to: pin?.liveOnly ? " " : (pin?.targetId ?? to),
           ...(pin === undefined
             ? {}
             : { targetId: pin.targetId, targetEpoch: pin.targetEpoch }),
@@ -682,9 +695,23 @@ export class IntercomClient {
         if (outcome.code !== undefined) result.code = outcome.code;
         return result;
       }
+      if (pin?.liveOnly && outcome.delivery === "queued") {
+        return {
+          delivery: "unknown",
+          injected: false,
+          note: "broker unexpectedly queued an exact send; do not retry",
+        };
+      }
       const injected = await this.waitForInjected(connection, messageId);
       return { delivery: outcome.delivery, injected };
     } catch (error) {
+      if (pin?.liveOnly && submitted) {
+        return {
+          delivery: "unknown",
+          injected: false,
+          note: "delivery unknown: the message may have arrived; do not retry",
+        };
+      }
       if (error instanceof PiMeshError) throw error;
       throw new PiMeshError(
         -32004,

@@ -77,6 +77,10 @@ interface FixtureBehavior {
   sessions: FixtureSession[];
   healthProtocol?: string;
   healthVersion?: number;
+  exactFeature?: boolean;
+  /** Disconnect this id after the lists, immediately before broker delivery. */
+  disconnectOnSend?: string;
+  dropReplyFor?: string;
   /** Reply per send target. Unknown targets get E_TARGET_NOT_FOUND, as the real broker does. */
   send?: (to: string, messageId: string) => SendScript;
   /** An unsolicited frame pushed right after register: must be ignored, never answered. */
@@ -149,6 +153,7 @@ async function startFixtureBroker(
             encodeIntercomFrame({
               type: "registered",
               sessionId: randomUUID(),
+              ...(behavior.exactFeature ? { features: ["exact-send-v1"] } : {}),
             }),
           );
           if (behavior.pushAfterRegister !== undefined) {
@@ -203,8 +208,18 @@ async function startFixtureBroker(
             );
             return;
           }
-          // Exact target requires both targetId and targetEpoch, and the
-          // broker refuses a rebound endpoint, like the real broker.
+          // Stock 0.19 gives its disconnected mailbox priority over a pin.
+          if (message.to === behavior.disconnectOnSend) {
+            socket.write(
+              encodeIntercomFrame({
+                type: "delivered",
+                messageId,
+                delivery: "queued",
+              }),
+            );
+            return;
+          }
+          // Exact target otherwise requires a live id and matching epoch.
           const hasTargetId = message.targetId !== undefined;
           const hasTargetEpoch = message.targetEpoch !== undefined;
           let effectiveTo = message.to as string;
@@ -233,7 +248,9 @@ async function startFixtureBroker(
             effectiveTo = message.targetId;
           }
           const targetSession = behavior.sessions.find(
-            (session) => session.id === effectiveTo,
+            (session) =>
+              session.id === effectiveTo &&
+              session.id !== behavior.disconnectOnSend,
           );
           if (targetSession === undefined) {
             socket.write(
@@ -265,6 +282,10 @@ async function startFixtureBroker(
                 outcomeKnown: true,
               }),
             );
+            return;
+          }
+          if (effectiveTo === behavior.dropReplyFor) {
+            socket.destroy();
             return;
           }
           const script = behavior.send?.(effectiveTo, messageId) ?? {
@@ -1097,6 +1118,116 @@ describe("ADR 0023 intercom as a local channel", () => {
     }
   });
 
+  it.each([true, false])(
+    "handles M6 exact live-only chat (broker support: %s)",
+    async (exactFeature) => {
+      const dir = await mkdtemp(join(tmpdir(), "m6-exact-"));
+      const target = liveSession(randomUUID());
+      const vanished = liveSession(randomUUID());
+      const missing = randomUUID();
+      const decoy = { ...liveSession(randomUUID()), name: missing };
+      const lost = liveSession(randomUUID());
+      const broker = await startFixtureBroker(dir, {
+        sessions: [target, vanished, decoy, lost],
+        exactFeature,
+        disconnectOnSend: vanished.id,
+        dropReplyFor: lost.id,
+      });
+      try {
+        const presence = new SessionPresence();
+        const lease = randomUUID();
+        for (const session of [target, vanished, decoy, lost])
+          presence.register(session.id, lease);
+        let allowed = true;
+        const server = createAgentServer({
+          host: "127.0.0.1",
+          port: 0,
+          identity: testIdentity,
+          swarmKey: testKey,
+          intercom: {
+            available: true,
+            socketPath: broker.socketPath,
+            receiptWaitMs: 20,
+          },
+          presence,
+          spawnPolicy: { allows: () => allowed, enabled: true, source: "cli" },
+        });
+        const { port } = await server.start();
+        try {
+          const send = async (id: string) =>
+            (
+              await postRpc(
+                port,
+                sendMessage("intercom.send", {
+                  target_id: id,
+                  message: "M6 test chat",
+                }),
+              )
+            ).parsed;
+          if (!exactFeature) {
+            await expect(send(target.id)).resolves.toMatchObject({
+              error: {
+                code: -32004,
+                message: expect.stringContaining("exact-send-v1"),
+              },
+            });
+            expect(
+              broker.received.filter(({ type }) => type === "send"),
+              "unknown broker must not receive an exact send",
+            ).toHaveLength(0);
+            return;
+          }
+          const speak = (response: Awaited<ReturnType<typeof send>>) =>
+            (
+              response.result as
+                | {
+                    message?: {
+                      parts: Array<{ data: { result: IntercomSendResult } }>;
+                    };
+                  }
+                | undefined
+            )?.message?.parts[0]?.data.result;
+          expect(
+            speak(await send(target.id)),
+            "positive control: exact id receives chat",
+          ).toMatchObject({ delivery: "delivered" });
+          expect(
+            await send(missing),
+            "same-name decoy never matches a missing exact id",
+          ).toMatchObject({ error: { code: -32101 } });
+          allowed = false;
+          expect(
+            await send(target.id),
+            "exact chat still requires the execution grant",
+          ).toMatchObject({ error: { code: -32102 } });
+          allowed = true;
+          presence.withdraw(target.id, lease);
+          expect(
+            await send(target.id),
+            "withdrawn exact endpoint is refused",
+          ).toMatchObject({ error: { code: -32101 } });
+          expect(
+            speak(await send(vanished.id)),
+            "disconnect after selection must fail without queuing a mailbox message",
+          ).toMatchObject({ delivery: "failed", code: "E_TARGET_NOT_FOUND" });
+          expect(
+            speak(await send(lost.id)),
+            "a lost broker reply is unknown, not a refusal",
+          ).toMatchObject({ delivery: "unknown", injected: false });
+          expect(
+            broker.received.filter(({ type }) => type === "send"),
+            "only the live, raced and unanswered exact sends reach the broker, once each",
+          ).toHaveLength(3);
+        } finally {
+          await server.stop();
+        }
+      } finally {
+        await broker.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("skill input is validated before any broker contact", async () => {
     const registry = createSkillRegistry({
       intercom: {
@@ -1113,5 +1244,15 @@ describe("ADR 0023 intercom as a local channel", () => {
     await expect(
       registry.invoke("intercom.send", { to: "x" }),
     ).rejects.toMatchObject({ code: -32602 });
+    await expect(
+      registry.invoke("intercom.send", {
+        to: "alias",
+        target_id: "exact",
+        message: "hi",
+      }),
+    ).rejects.toMatchObject({ code: -32602 });
+    await expect(
+      registry.invoke("intercom.send", { target_id: "exact", message: "hi" }),
+    ).rejects.toMatchObject({ code: -32100 });
   });
 });

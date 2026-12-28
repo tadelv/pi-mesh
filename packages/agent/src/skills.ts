@@ -1633,17 +1633,40 @@ export function createSkillRegistry(
     };
   });
   skills.registerExecution("intercom.send", async (input) => {
-    const to = requiredString(input, "to");
+    // A distinct field, not a flag: older agents reject the missing `to`
+    // instead of silently interpreting the exact ID as a legacy alias.
+    const exact = "target_id" in input;
+    if (exact && "to" in input) {
+      throw new PiMeshError(
+        -32602,
+        "intercom.send takes to or target_id, not both",
+      );
+    }
+    const to = requiredString(input, exact ? "target_id" : "to");
     const message = requiredString(input, "message");
+    if (
+      exact &&
+      (Buffer.byteLength(to) > 256 || Buffer.byteLength(message) > 4096)
+    ) {
+      throw new PiMeshError(
+        -32602,
+        "intercom.send exact id or message exceeds its size limit",
+      );
+    }
     if (to.trim().length === 0 || message.trim().length === 0) {
       throw new PiMeshError(
         -32602,
-        "intercom.send to and message must be non-blank",
+        "intercom.send target and message must be non-blank",
       );
     }
     assertSkillRequirement("intercom.send", availability);
     const principal = principalFromInput(input);
     if (principal === undefined) {
+      if (exact)
+        throw new PiMeshError(
+          ErrorCode.Unauthorized,
+          "intercom.send exact requires mesh authentication",
+        );
       // Local non-mesh Intercom use is untouched.
       return localBroker().sendMessage(to, message);
     }
@@ -1664,7 +1687,7 @@ export function createSkillRegistry(
     };
     const resolveUnique = async () => {
       const matches = (await listEndpoints()).filter(
-        (session) => session.id === to || session.name === to,
+        (session) => session.id === to || (!exact && session.name === to),
       );
       return matches.length === 1 ? matches[0] : undefined;
     };
@@ -1702,6 +1725,7 @@ export function createSkillRegistry(
     return client.sendMessage(pinnedId, message, {
       targetId: pinnedId,
       targetEpoch: pinnedEpoch,
+      liveOnly: exact,
       beforeWrite: () => {
         if (!presence.isActive(pinnedId, broker)) return refuseTarget();
       },

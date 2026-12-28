@@ -549,6 +549,11 @@ async function browserLink(source, remote, history) {
           `Array.from(document.querySelectorAll('[aria-label="Mesh Overseer"]')).some(x=>x.getBoundingClientRect().width>0&&x.textContent.includes('Inbox on this installation')&&x.textContent.includes('Worker:'))`,
         ),
     );
+    await untilClause("missing monitoring data is not reported as zero", () =>
+      page.evaluate(
+        `document.querySelector('[aria-label="Mesh Overseer"]')?.textContent.includes('Spend, token totals and failure streaks are unavailable.')`,
+      ),
+    );
     await untilClause(
       "phone wraps an expanded long assignment within the pane",
       () =>

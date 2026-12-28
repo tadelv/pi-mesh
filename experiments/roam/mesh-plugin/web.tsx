@@ -494,6 +494,7 @@ function OverseerView({ session }: { session: SessionId }) {
               ? "unavailable"
               : `${snapshot.pending} actionable`}
           </p>
+          <p>Spend, token totals and failure streaks are unavailable.</p>
           <p>Last reports, not task outcomes</p>
           {!snapshot.local.runs.some((r) => r.id === snapshot.local.main) && (
             <p>Main · no report yet</p>

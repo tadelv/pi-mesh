@@ -31,6 +31,7 @@ export type Skill =
   | "intercom.send"
   | "session.presence"
   | "intercom.claim"
+  | "intercom.ack"
   | "session.decisions"
   | "session.decision.respond"
   | "session.decisions.configure";

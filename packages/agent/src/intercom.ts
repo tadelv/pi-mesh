@@ -116,9 +116,14 @@ export interface IntercomSendPin {
    * delivery and the agent cannot recall it.
    */
   beforeWrite?: () => void;
+  /** Monotonic deadline shared by the Roam send's broker operations. */
+  deadlineAt?: number;
+  /** A Roam notification has an independent proof path; ignore all broker replies. */
+  waitForAcceptance?: (notice: string) => Promise<boolean>;
 }
 
-export type IntercomDelivery = "delivered" | "queued" | "unknown" | "failed";
+export type IntercomDelivery =
+  "delivered" | "queued" | "unknown" | "failed" | "accepted";
 
 export interface IntercomSendResult {
   delivery: IntercomDelivery;
@@ -127,9 +132,9 @@ export interface IntercomSendResult {
   /** The broker's own reason, passed through unchanged. */
   reason?: string;
   /**
-   * True only when a `message_receipt` with status `injected` arrived within
-   * the bounded wait - the only receipt that means a turn started. Never
-   * inferred from `socket_delivered` or `queued`, which are transport facts.
+   * True only for non-Roam Intercom when a `message_receipt` with status
+   * `injected` arrives within the bounded wait. Never inferred from
+   * `socket_delivered`, `queued`, or Roam `accepted` (input acceptance only).
    */
   injected: boolean;
   /**
@@ -305,8 +310,10 @@ class BrokerConnection {
    * what makes wait-for-receipt-after-reply non-flaky.
    */
   private readonly stashed: unknown[] = [];
+  private ignoreReplies = false;
 
   private deliver(message: unknown): void {
+    if (this.ignoreReplies) return;
     if (
       isRecord(message) &&
       message.type === "error" &&
@@ -431,6 +438,12 @@ class BrokerConnection {
     });
   }
 
+  notify(payload: unknown): void {
+    this.ignoreReplies = true;
+    this.stashed.length = 0;
+    this.socket.write(encodeIntercomFrame(payload));
+  }
+
   /**
    * Resolve with the first inbound frame matching `match`, without sending
    * anything. Used for the bounded `injected` receipt wait: the only frame
@@ -503,11 +516,25 @@ export class IntercomClient {
     this.receiptWaitMs = options.receiptWaitMs ?? 2000;
   }
 
+  private operationTimeout(deadlineAt?: number): number {
+    if (deadlineAt === undefined) return this.timeoutMs;
+    const remaining = deadlineAt - performance.now();
+    if (remaining <= 0)
+      throw new PiMeshError(
+        -32004,
+        "Roam send deadline elapsed before submission",
+      );
+    return Math.min(this.timeoutMs, Math.ceil(remaining));
+  }
+
   /** Live sessions on this machine, as the broker reports them. */
-  async listSessions(): Promise<IntercomSession[]> {
+  async listSessions(deadlineAt?: number): Promise<IntercomSession[]> {
     let connection: BrokerConnection;
     try {
-      connection = await BrokerConnection.open(this.socketPath, this.timeoutMs);
+      connection = await BrokerConnection.open(
+        this.socketPath,
+        this.operationTimeout(deadlineAt),
+      );
     } catch (error) {
       throw new PiMeshError(
         -32004,
@@ -515,7 +542,7 @@ export class IntercomClient {
       );
     }
     try {
-      await registerSender(connection, this.timeoutMs);
+      await registerSender(connection, this.operationTimeout(deadlineAt));
       const requestId = randomUUID();
       const sessions = await connection.request(
         { type: "list", requestId },
@@ -541,7 +568,7 @@ export class IntercomClient {
           }
           return undefined;
         },
-        this.timeoutMs,
+        this.operationTimeout(deadlineAt),
       );
       // cwd, name and pid pass through as display data only (types.ts): the
       // broker's trust model is a same-UID file permission, not an identity,
@@ -592,7 +619,10 @@ export class IntercomClient {
     }
     let connection: BrokerConnection;
     try {
-      connection = await BrokerConnection.open(this.socketPath, this.timeoutMs);
+      connection = await BrokerConnection.open(
+        this.socketPath,
+        this.operationTimeout(pin?.deadlineAt),
+      );
     } catch (error) {
       throw new PiMeshError(
         -32004,
@@ -601,7 +631,11 @@ export class IntercomClient {
     }
     let submitted = false;
     try {
-      const { exactSend } = await registerSender(connection, this.timeoutMs);
+      const { exactSend } = await registerSender(
+        connection,
+        this.operationTimeout(pin?.deadlineAt),
+      );
+      this.operationTimeout(pin?.deadlineAt);
       if (pin?.liveOnly && !exactSend) {
         throw new PiMeshError(-32004, "intercom.send requires exact-send-v1");
       }
@@ -620,23 +654,34 @@ export class IntercomClient {
             reason: string;
           };
       const messageId = randomUUID();
-      submitted = true;
-      const outcome = await connection.request<SendOutcome>(
-        {
-          type: "send",
-          // Intercom 0.19 lets a disconnected exact `to` bypass targetId/epoch
-          // into its mailbox. Blank `to` cannot be a registered ID; the
-          // negotiated exact-send branch uses only the pinned ID and epoch.
-          to: pin?.liveOnly ? " " : (pin?.targetId ?? to),
-          ...(pin === undefined
-            ? {}
-            : { targetId: pin.targetId, targetEpoch: pin.targetEpoch }),
-          message: {
-            id: messageId,
-            timestamp: Date.now(),
-            content: { text: brokerText },
-          },
+      const payload = {
+        type: "send",
+        // Intercom 0.19 lets a disconnected exact `to` bypass targetId/epoch
+        // into its mailbox. Blank `to` cannot be a registered ID; the
+        // negotiated exact-send branch uses only the pinned ID and epoch.
+        to: pin?.liveOnly ? " " : (pin?.targetId ?? to),
+        ...(pin === undefined
+          ? {}
+          : { targetId: pin.targetId, targetEpoch: pin.targetEpoch }),
+        message: {
+          id: messageId,
+          timestamp: Date.now(),
+          content: { text: brokerText },
         },
+      };
+      submitted = true;
+      if (pin?.waitForAcceptance !== undefined) {
+        connection.notify(payload);
+        return (await pin.waitForAcceptance(brokerText))
+          ? { delivery: "accepted", injected: false }
+          : {
+              delivery: "unknown",
+              injected: false,
+              note: "No authoritative Roam input receipt; do not retry automatically",
+            };
+      }
+      const outcome = await connection.request<SendOutcome>(
+        payload,
         (message): SendOutcome | undefined => {
           if (!isRecord(message) || message.messageId !== messageId)
             return undefined;

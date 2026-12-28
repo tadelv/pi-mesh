@@ -555,22 +555,22 @@ export class HttpAgentServer implements AgentServer {
   }
 
   async stop(): Promise<void> {
+    const closing: Promise<void>[] = [];
     if (this.listening) {
-      const listeners = [closeListener(this.server)];
+      closing.push(closeListener(this.server));
       if (this.tlsServer !== undefined) {
-        listeners.push(closeListener(this.tlsServer));
+        closing.push(closeListener(this.tlsServer));
         // HTTPS closeAllConnections does not cover sockets still negotiating TLS.
         for (const socket of this.tlsSockets) socket.destroy();
         this.tlsServer = undefined;
       }
-      await Promise.all(listeners);
-      this.listening = false;
-      this.actualPort = undefined;
     }
-    // Release the skills' owned resources even when the listener was never
-    // started: an in-flight catalog helper is not tied to the socket's
-    // lifetime, and leaving it running would outlive the agent that owns it.
-    await this.skills.close();
+    // Retire in-flight Roam proofs before yielding to the listener close;
+    // release all owned skill resources even if the listener never started.
+    closing.push(this.skills.close());
+    await Promise.all(closing);
+    this.listening = false;
+    this.actualPort = undefined;
   }
 
   agentCard(): AgentCard {
@@ -1049,7 +1049,9 @@ export class HttpAgentServer implements AgentServer {
         throw restrictedTls();
       }
       const localPresence =
-        call.skill === "session.presence" || call.skill === "intercom.claim";
+        call.skill === "session.presence" ||
+        call.skill === "intercom.claim" ||
+        call.skill === "intercom.ack";
       if (
         localPresence &&
         !this.localSwarmAllowed(principal, incoming, remoteTls)
@@ -1071,7 +1073,12 @@ export class HttpAgentServer implements AgentServer {
           const allowed =
             call.skill === "session.presence"
               ? ["action", "session_id", "instance_id", "broker", "roam"]
-              : ["notice_id", "endpoint_id", "instance_id"];
+              : [
+                  "notice_id",
+                  "endpoint_id",
+                  "instance_id",
+                  call.skill === "intercom.claim" ? "want_ack" : "ack_token",
+                ];
           for (const key of Object.keys(call.input)) {
             if (!allowed.includes(key)) {
               throw new PiMeshError(

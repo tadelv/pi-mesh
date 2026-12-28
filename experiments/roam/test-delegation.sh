@@ -11,7 +11,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/mesh-plugin" "$scratch/home" "$scratch/tmp"
 ln -s "$ROAM_MODULES" "$scratch/node_modules"
 printf '{"type":"module"}\n' > "$scratch/package.json"
-cp -R experiments/roam/{fence-fixture,interrupted.test.mjs,cold.test.mjs,start-fence.test.mjs,destination.test.mjs,delegation.test.mjs,attempts.test.mjs} "$scratch/"
+cp -R experiments/roam/{fence-fixture,continuity.test.mjs,interrupted.test.mjs,cold.test.mjs,start-fence.test.mjs,destination.test.mjs,delegation.test.mjs,attempts.test.mjs} "$scratch/"
 cp experiments/roam/mesh-plugin/{plugin.ts,attempts.ts,plugin.json,package.json} "$scratch/mesh-plugin/"
 node_modules/.bin/tsc --noEmit --target es2022 --module nodenext --strict \
   --exactOptionalPropertyTypes --noUncheckedIndexedAccess --noUnusedLocals \

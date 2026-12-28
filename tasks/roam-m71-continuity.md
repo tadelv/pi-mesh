@@ -53,6 +53,24 @@ This tests the persisted policy, not remote authentication or live delivery.
 The script links installed dependencies and does not install or change them;
 the link is not a read-only mount.
 
+## Authenticated late-result variant (Phobos)
+
+`experiments/roam/test-delegation.sh` also runs the same eight-turn proof
+against a separate disposable destination. This variant binds the actual
+four-field `roam.delegate` receipt over loopback mTLS before switching models.
+The scripted destination reports completion and restarts. Only the **read**
+is delayed until after origin compaction and both origin restarts. No job ID
+is inferred. A first read is refused (`-32004`) and leaves the relationship
+outstanding. With a fresh independent grant the reconciler reconstructs the
+exact tuple, records completion and never calls readiness or placement. The
+owner sees the passive outcome, the unrelated session does not, and there is
+only one cumulative destination worker start. A scratch change substituting
+the submission ID failed `recovered origin reconstructs exact accepted
+submission` before the wire call.
+
+This is a scripted, operator-authorized loopback test, not a physical network
+or general unattended scheduler test. It adds no execution path to the panel.
+
 ## Reproduce
 
 From the repository root with existing dependencies, build first: packaging
@@ -103,6 +121,6 @@ The model IDs changed on the real worker, but both use the same deterministic
 provider. This proves context cutting and continuation of the same workspace,
 not model quality, summary fidelity, or the effective thinking level. Restart
 was a graceful in-process test-server close/reopen with real worker processes,
-not host outage, crash recovery or a live deployment. No remote execution or delivery was attempted. The initial Artemis proof
+not host outage, crash recovery or a live deployment. The standalone test attempts no remote execution or delivery. The initial Artemis proof
 asserted only the persisted notification choice; the Phobos extension above
 adds a local synthetic outcome. No CI result is implied.

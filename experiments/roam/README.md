@@ -183,6 +183,8 @@ the loopback test uses a synthetic current discovery record.
 `ROAM_MODULES=/absolute/path/to/stock/node_modules bash experiments/roam/test-continuity.sh`
 checks the same origin through a model switch, manual compaction and restart,
 then verifies a late synthetic completion respects notification-only mode.
+The normal `experiments/roam/test-delegation.sh` suite also checks this with
+an authenticated placement and a separately granted late read over mTLS.
 See [evidence and scope](../../tasks/roam-m71-continuity.md).
 
 ### Nine-hour cold interval (opt in)

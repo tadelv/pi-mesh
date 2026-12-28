@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/* global AbortSignal */
+/* global AbortSignal, AbortController, process */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -56,13 +56,22 @@ async function observed(clause, probe) {
   assert.fail(clause);
 }
 
+// The standalone runner supplies no agent modules. The isolated delegation
+// suite additionally exercises the four-field mTLS binding (no job ID).
+if (process.env.M7_ROOT)
+  test(
+    "M7.1: reconcile authenticated late outcome after model switch and compaction",
+    { timeout: 90000 },
+    (t) => proveContinuity(t, true),
+  );
+
 test(
   "M7.1: same-main outstanding binding survives model switch, manual compaction and restart",
   { timeout: 90_000 },
   proveContinuity,
 );
 
-async function proveContinuity(t) {
+async function proveContinuity(t, authenticated = false) {
   const version = JSON.parse(
     await readFile("node_modules/@earendil-works/pi-roam/package.json", "utf8"),
   ).version;
@@ -145,17 +154,13 @@ async function proveContinuity(t) {
 
   const peerId = randomUUID();
   const assignment = `Private assignment ${randomUUID()}`;
-  // Seed the plugin via its supported trusted-server API; no dispatch, fake remote service or transcript writes.
-  const binding = {
-    sessionId: randomUUID(),
-    jobId: randomUUID(),
-    submissionId: "17",
-  };
-  const { delegationId, attemptId } = await server.host.root(async (ctx) => {
-    const store = attemptsForOrigin(ctx, async () => ({
-      originSessionId: session,
-      conversationId: conversation,
-    }));
+  const scope = { originSessionId: session, conversationId: conversation };
+  const use = (fn) =>
+    server.host.root(
+      (ctx) => fn(attemptsForOrigin(ctx, async () => scope)),
+      context(),
+    );
+  const { delegationId, attemptId } = await use(async (store) => {
     const { created, attempt } = await store.create({
       requestId: randomUUID(),
       peerId,
@@ -167,18 +172,134 @@ async function proveContinuity(t) {
       true,
       "fixture creates exactly one delegation attempt",
     );
+    return attempt;
+  });
+  async function bind(binding) {
     assert.equal(
-      await store.bind({
-        ...binding,
-        peerId,
-        delegationId: attempt.delegationId,
-        attemptId: attempt.attemptId,
-      }),
+      await use((store) =>
+        store.bind({ ...binding, peerId, delegationId, attemptId }),
+      ),
       "bound",
       "fixture commits a supported acceptance binding",
     );
-    return attempt;
-  }, context());
+    return binding;
+  }
+  let observeLate;
+  let binding;
+  if (authenticated) {
+    const { makeDestination } = await import("./fence-fixture/destination.mjs");
+    const { agent, connect, verifiedOutcome } =
+      await import("./fence-fixture/transport.mjs");
+    const caller = randomUUID();
+    const tuple = { delegation_id: delegationId, attempt_id: attemptId };
+    const dest = await makeDestination(
+      t,
+      { peer: caller, destinationId: peerId, ...tuple },
+      [
+        '\u0001call report_attempt {"kind":"completed"}',
+        "Scripted remote response",
+      ],
+    );
+    const { receipt, peer, options } = await connect(
+      t,
+      caller,
+      peerId,
+      dest,
+      tuple,
+    );
+    binding = await bind({
+      sessionId: receipt.session_id,
+      submissionId: receipt.submission_id,
+    });
+    assert.equal(
+      await dest.observed(),
+      true,
+      "exact held-back result persisted at destination",
+    );
+    await dest.host.restart();
+    observeLate = async () => {
+      const { watchContinuation } =
+        await import("./fence-fixture/reconcile.ts");
+      let calls = 0,
+        eligibility = 0,
+        reads = 0;
+      const run = () =>
+        watchContinuation(
+          use,
+          scope,
+          async ({ peerId: actual, ...target }) => {
+            reads++;
+            assert.equal(actual, peerId);
+            assert.deepEqual(
+              target,
+              receipt,
+              "recovered origin reconstructs exact accepted submission",
+            );
+            const report = verifiedOutcome(
+              await agent.sendSkill(peer, "roam.outcome", target, options),
+              target,
+            );
+            assert.equal(report.outcome.kind, "completed");
+            return {
+              peerId,
+              delegationId: report.delegation_id,
+              attemptId: report.attempt_id,
+              sessionId: report.session_id,
+              submissionId: report.submission_id,
+              revision: report.revision,
+              outcome: report.outcome,
+            };
+          },
+          async () => {
+            eligibility++;
+            return "ready";
+          },
+          async () => {
+            calls++;
+            return undefined;
+          },
+          new AbortController().signal,
+          { delegationId, attemptId },
+        );
+      await assert.rejects(
+        run(),
+        (error) => {
+          if (error instanceof assert.AssertionError) throw error;
+          return error.code === -32004;
+        },
+        "placement and persisted relationship cannot authorize observation",
+      );
+      await checkBinding("after refused remote read");
+      dest.allowRead(caller, receipt);
+      assert.equal(await run(), "not-reserved");
+      dest.revokeRead();
+      assert.equal(
+        reads,
+        2,
+        "only one refused read and one explicitly granted read",
+      );
+      assert.equal(
+        eligibility,
+        0,
+        "passive completion never consults worker readiness",
+      );
+      assert.equal(
+        calls,
+        0,
+        "no delivery callback after a real opted-out outcome",
+      );
+      assert.deepEqual(
+        dest.host.starts,
+        [dest.host.session],
+        "no destination wake for a recovered result",
+      );
+    };
+  } else
+    binding = await bind({
+      sessionId: randomUUID(),
+      jobId: randomUUID(),
+      submissionId: "17",
+    });
   const expected = {
     delegation: delegationId,
     attempt: attemptId,
@@ -186,7 +307,7 @@ async function proveContinuity(t) {
     assignment,
     dispatch: "bound",
     session: binding.sessionId,
-    job: binding.jobId,
+    ...(binding.jobId ? { job: binding.jobId } : {}),
     submission: binding.submissionId,
   };
   async function checkBinding(stage) {
@@ -472,7 +593,7 @@ async function proveContinuity(t) {
     delegationId,
     attemptId,
     binding.sessionId,
-    binding.jobId,
+    ...(binding.jobId ? [binding.jobId] : []),
     "notification-only",
   ])
     assert.ok(
@@ -481,7 +602,7 @@ async function proveContinuity(t) {
     );
   assert.deepEqual(server.errors, [], "no background errors after restart");
 
-  // A late synthetic projection exercises the persisted choice, not just
+  // A late projection exercises the persisted choice, not just
   // its label. Retire the worker first so that reads cannot hide a wake.
   server = await server.restart(context(35_000));
   client = await server.client(admin, context());
@@ -499,12 +620,10 @@ async function proveContinuity(t) {
     revision: 1,
     outcome: { kind: "completed" },
   };
-  const requestId = await server.host.root(async (ctx) => {
-    const store = attemptsForOrigin(ctx, async () => ({
-      originSessionId: session,
-      conversationId: conversation,
-    }));
-    assert.equal(await store.reviseOutcome(projection), "applied");
+  if (observeLate) await observeLate();
+  const requestId = await use(async (store) => {
+    if (!observeLate)
+      assert.equal(await store.reviseOutcome(projection), "applied");
     const notice = await store.currentNotification({ delegationId, attemptId });
     assert.equal(
       notice?.state,
@@ -517,7 +636,7 @@ async function proveContinuity(t) {
       "even a ready origin cannot reserve an opted-out completion",
     );
     return notice.requestId;
-  }, context());
+  });
   assert.ok(requestId);
   const completed = await snapshot();
   assert.deepEqual(completed.attempts, [

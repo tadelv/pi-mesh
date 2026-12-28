@@ -43,6 +43,24 @@ for (const [kind, passive] of [
       };
       const use = (fn) =>
         origin.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+      // Synthetic sibling history, never dispatched. Only the selected
+      // input-required target and the origin notice run real workers.
+      const siblings = [];
+      if (kind === "input-required")
+        await use(async (store) => {
+          for (let i = 0; i < 52; i++) {
+            const { attempt } = await store.create({
+              requestId: randomUUID(),
+              peerId: destinationId,
+              assignment: `Sibling ${i}`,
+              ...(i === 1 ? { continuation: "notification-only" } : {}),
+            });
+            siblings.push({
+              delegationId: attempt.delegationId,
+              attemptId: attempt.attemptId,
+            });
+          }
+        });
       const { attempt } = await use((store) =>
         store.create({
           requestId: randomUUID(),
@@ -111,7 +129,44 @@ for (const [kind, passive] of [
         /outcome unavailable/,
         "read authority is scoped to the exact submission",
       );
+      const selected = siblings.length
+        ? { delegationId: attempt.delegationId, attemptId: attempt.attemptId }
+        : undefined;
+      const history = async (store) =>
+        Promise.all(siblings.map((ref) => store.currentNotification(ref)));
+      let before;
+      if (selected)
+        await use(async (store) => {
+          for (const [index, ref] of siblings.entries()) {
+            const binding = {
+              ...ref,
+              peerId: destinationId,
+              sessionId: receipt.session_id,
+              submissionId: String(1000 + index),
+            };
+            await store.bind(binding);
+            await store.reviseOutcome({
+              ...binding,
+              revision: 1,
+              outcome: { kind: "completed" },
+            });
+          }
+          before = await history(store);
+          assert.equal(before[0].state, "pending");
+          assert.equal(before[1].state, "notification-only");
+          const page = await store.list();
+          assert.ok(
+            page.next &&
+              !page.rows.some((row) => row.attemptId === selected.attemptId),
+            "target beyond first attempt page",
+          );
+        });
       const read = async ({ peerId, ...bound }) => {
+        assert.deepEqual(
+          bound,
+          receipt,
+          "only the selected submission may be observed",
+        );
         assert.equal(peerId, destinationId);
         const report = verifiedOutcome(await fetchOutcome(bound), bound);
         const { kind, request_id } = report.outcome;
@@ -201,7 +256,10 @@ for (const [kind, passive] of [
         });
       };
       let passes = 0;
-      const dispatch = (signal = new AbortController().signal) =>
+      const dispatch = (
+        signal = new AbortController().signal,
+        event = selected,
+      ) =>
         watchContinuation(
           (fn) => {
             passes++;
@@ -224,29 +282,51 @@ for (const [kind, passive] of [
           },
           place,
           signal,
+          event,
         );
-      const running = dispatch();
+      const event = selected ? { ...selected } : undefined;
+      const running = dispatch(undefined, event);
+      if (event) Object.assign(event, siblings[0]);
       assert.equal(
         await dispatch(),
         "running",
         "overlapping signal must not start another pass",
       );
-      assert.equal(await running, passive ? "not-reserved" : "accepted");
+      assert.equal(
+        await running,
+        passive ? "not-reserved" : "accepted",
+        "current transition must be selected independently of the first notification page",
+      );
       assert.equal(
         passes,
         passive ? 1 : 2,
         "only verified busy retries without a human poll",
       );
       const notices = await use((store) => store.listNotifications());
-      assert.equal(notices.rows.length, 1);
+      let notice = notices.rows[0];
+      if (selected) {
+        assert.ok(
+          notices.next &&
+            !notices.rows.some((row) => row.attemptId === selected.attemptId),
+          "target beyond first notification page",
+        );
+        notice = await use((store) => store.currentNotification(selected));
+      } else assert.equal(notices.rows.length, 1);
       assert.equal(
-        notices.rows[0].state,
+        notice.state,
         passive ? "notification-only" : "accepted",
+        "only the selected transition can be handed off",
       );
-      assert.equal(notices.rows[0].outcome.kind, kind);
+      assert.equal(notice.outcome.kind, kind);
       await origin.restart();
       assert.equal(await dispatch(), "not-reserved");
       assert.equal(calls, passive ? 0 : 1, "no repeat after restart");
+      if (selected)
+        assert.deepEqual(
+          await use(history),
+          before,
+          "no sibling transition changed across either restart",
+        );
       assert.deepEqual(
         origin.starts,
         passive ? [] : [origin.session],
@@ -365,8 +445,10 @@ test("ADR 0056 cancellation before reservation leaves a pending notice and no ha
   const store = {
     list: async () => ({ rows: [row] }),
     reviseOutcome: async () => "applied",
-    listNotifications: async () => ({
-      rows: [{ ...row, requestId: "notice", state: "pending" }],
+    currentNotification: async () => ({
+      ...row,
+      requestId: "notice",
+      state: "pending",
     }),
     reserveContinuation: async () =>
       assert.fail("cancelled watch reserved a notice"),
@@ -555,3 +637,95 @@ test(
     assert.deepEqual(dest.host.starts, [dest.host.session]);
   },
 );
+
+test("ADR 0066 exact selection precedes any outcome write, including for a valid sibling", async (t) => {
+  const host = await makeHost(t, async () => "denied");
+  const scope = {
+    originSessionId: host.session,
+    conversationId: host.conversation,
+  };
+  const use = (fn) =>
+    host.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+  const peerId = randomUUID(),
+    sessionId = randomUUID();
+  async function seed(submissionId, passive = false) {
+    return use(async (store) => {
+      const { attempt } = await store.create({
+        requestId: randomUUID(),
+        peerId,
+        assignment: "Recorded only",
+        ...(passive ? { continuation: "notification-only" } : {}),
+      });
+      const ref = {
+        delegationId: attempt.delegationId,
+        attemptId: attempt.attemptId,
+      };
+      const binding = { ...ref, peerId, sessionId, submissionId };
+      await store.bind(binding);
+      return { ref, binding };
+    });
+  }
+  const one = await seed("1"),
+    two = await seed("2", true);
+  const observe = (row, revision = 1, requestId = randomUUID()) => ({
+    ...row.binding,
+    revision,
+    outcome: { kind: "input-required", requestId },
+  });
+  const watch = (ref, projection) =>
+    watchContinuation(
+      use,
+      scope,
+      async () => projection,
+      async () => assert.fail("unselected or suppressed attempted eligibility"),
+      async () => assert.fail("unexpected handoff"),
+      new AbortController().signal,
+      ref,
+    );
+  const sibling = observe(two);
+  assert.equal(
+    await watch(undefined, sibling),
+    "unavailable",
+    "no implicit selection across attempts",
+  );
+  assert.equal(
+    await watch(one.ref, sibling),
+    "unverified",
+    "valid sibling cannot be substituted",
+  );
+  assert.equal(
+    await use((store) => store.currentNotification(two.ref)),
+    null,
+    "no sibling transition written before matching",
+  );
+  assert.equal(await watch(two.ref, sibling), "not-reserved");
+  assert.equal(
+    (await use((store) => store.currentNotification(two.ref))).state,
+    "notification-only",
+  );
+  const earlier = observe(one),
+    latest = observe(one, 2);
+  await use(async (store) => {
+    await store.reviseOutcome(earlier);
+    await store.reviseOutcome(latest);
+    await store.reviseOutcome({ ...latest, revision: 3 });
+    const current = await store.currentNotification(one.ref);
+    assert.equal(
+      current.revision,
+      2,
+      "current decision is keyed by transition, not revision",
+    );
+    assert.equal(current.outcome.requestId, latest.outcome.requestId);
+    await store.create(
+      { requestId: randomUUID(), retryOf: one.ref },
+      async () => true,
+    );
+  });
+  assert.equal(await watch(one.ref, earlier), "stale");
+  assert.equal(
+    await watch(one.ref, { ...latest, revision: 3 }),
+    "not-reserved",
+    "superseded attempt cannot continue",
+  );
+  assert.deepEqual(host.starts, []);
+});

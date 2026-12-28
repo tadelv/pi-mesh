@@ -122,7 +122,7 @@ export type VerifiedContinuationAcceptance = Static<typeof Acceptance>;
 
 // The local object is never served as a remote or imported by the web facet.
 const Store = meshPlugin.local("attempt-store", {
-  version: 1,
+  version: 2,
   params: {},
   members: {
     create: method(
@@ -142,6 +142,10 @@ const Store = meshPlugin.local("attempt-store", {
     reviseOutcome: method(
       obj({ origin: Origin, projection: Projection }),
       oneOf("applied", "duplicate", "stale"),
+    ),
+    currentNotification: method(
+      obj({ origin: Origin, ref: Ref }),
+      nullable(Notification),
     ),
     listNotifications: method(
       obj({ origin: Origin, after: opt(str()) }),
@@ -258,15 +262,43 @@ const originRows = ({ originSessionId, conversationId }: AttemptOrigin) =>
     ),
   );
 
+// Keep storage-only fields out of both point lookups and list projections.
 function project({
-  requestId: _requestId,
-  bindingKey: _bindingKey,
-  ...row
-}: AttemptRecord & {
-  requestId: string;
-  bindingKey: string;
-}): AttemptRecord {
-  return row;
+  originSessionId,
+  conversationId,
+  delegationId,
+  attemptId,
+  peerId,
+  assignment,
+  continuation,
+  dispatch,
+  retryOfAttemptId,
+  binding,
+  outcome,
+}: AttemptRecord): AttemptRecord {
+  return {
+    originSessionId,
+    conversationId,
+    delegationId,
+    attemptId,
+    peerId,
+    assignment,
+    continuation,
+    dispatch,
+    ...(retryOfAttemptId === undefined ? {} : { retryOfAttemptId }),
+    ...(binding ? { binding } : {}),
+    ...(outcome ? { outcome } : {}),
+  };
+}
+function projectNotification({
+  delegationId,
+  attemptId,
+  requestId,
+  revision,
+  outcome,
+  state,
+}: ContinuationNotification): ContinuationNotification {
+  return { delegationId, attemptId, requestId, revision, outcome, state };
 }
 
 function sameBinding(
@@ -634,6 +666,20 @@ export function serveAttemptStore(host: RoamFacetHost): void {
           }
           return "applied";
         }, ctx),
+      currentNotification: ({ origin, ref }, ctx) =>
+        self.tx(async (tx) => {
+          const row = await tx.get(rows, key(origin, ref));
+          if (!row?.outcome) return null;
+          const found = await findTransition(
+            tx,
+            origin,
+            ref,
+            transitionId(row.outcome.outcome),
+          );
+          if (!found || !sameOutcome(found.outcome, row.outcome.outcome))
+            return null;
+          return projectNotification(found);
+        }, ctx),
       listNotifications: async ({ origin, after }, ctx) => {
         const page = await outbox.page(
           notificationRows(origin),
@@ -642,23 +688,7 @@ export function serveAttemptStore(host: RoamFacetHost): void {
           after === undefined ? {} : { after },
         );
         return {
-          rows: page.items.map(
-            ({
-              delegationId,
-              attemptId,
-              requestId,
-              revision,
-              outcome,
-              state,
-            }) => ({
-              delegationId,
-              attemptId,
-              requestId,
-              revision,
-              outcome,
-              state,
-            }),
-          ),
+          rows: page.items.map(projectNotification),
           ...(page.next === undefined ? {} : { next: page.next }),
         };
       },
@@ -810,6 +840,8 @@ export function attemptsForOrigin<C extends Ctx>(
     /** Pass only an explicit projection already verified and authorized by trusted server code. */
     reviseOutcome: (projection: VerifiedOutcomeProjection) =>
       run((store, origin) => store.reviseOutcome({ origin, projection }, ctx)),
+    currentNotification: (ref: AttemptRef) =>
+      run((store, origin) => store.currentNotification({ origin, ref }, ctx)),
     listNotifications: (after?: string) =>
       run((store, origin) =>
         store.listNotifications(

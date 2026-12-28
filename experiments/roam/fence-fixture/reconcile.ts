@@ -6,6 +6,7 @@ import type {
   attemptsForOrigin,
   AttemptOrigin,
   AttemptRecord,
+  AttemptRef,
   VerifiedOutcomeProjection,
   ContinuationEligibility,
 } from "../mesh-plugin/attempts.ts";
@@ -34,30 +35,44 @@ export async function reconcile(
   eligible: () => Promise<ContinuationEligibility>,
   place: Parameters<typeof continueOnce>[4],
   active: () => boolean = () => true,
+  selected?: AttemptRef,
 ) {
-  // This is a one-delegation test origin. Refuse extra rows instead of
-  // choosing a candidate by recency, project or a convenient first page.
-  const page = await store.list();
-  const row = page.rows[0];
+  const page = selected ? undefined : await store.list();
+  const row = selected ? await store.get(selected) : page?.rows[0];
   if (
     !row ||
-    page.next !== undefined ||
-    page.rows.length !== 1 ||
+    (page && (page.next !== undefined || page.rows.length !== 1)) ||
     row.originSessionId !== scope.originSessionId ||
-    row.conversationId !== scope.conversationId
+    row.conversationId !== scope.conversationId ||
+    (selected &&
+      (row.delegationId !== selected.delegationId ||
+        row.attemptId !== selected.attemptId))
   )
     return "unavailable";
   const binding = tuple(row);
-  if (!binding) return "unbound";
-  const projection = await read({ ...binding });
+  if (!binding || row.binding?.jobId !== undefined) return "unbound";
+  const ref = { delegationId: row.delegationId, attemptId: row.attemptId };
+  const observe = async () => {
+    const result = await read({ ...binding });
+    if (
+      !result ||
+      !active() ||
+      result.delegationId !== binding.delegation_id ||
+      result.attemptId !== binding.attempt_id ||
+      result.peerId !== binding.peerId ||
+      result.sessionId !== binding.session_id ||
+      result.submissionId !== binding.submission_id ||
+      result.jobId !== undefined
+    )
+      return undefined;
+    return result;
+  };
+  const projection = await observe();
   if (!projection) return "unverified";
   const applied = await store.reviseOutcome(projection);
   if (applied === "stale") return "stale";
-  const notices = await store.listNotifications();
-  const notice = notices.rows[0];
+  const notice = await store.currentNotification(ref);
   if (
-    notices.next !== undefined ||
-    notices.rows.length !== 1 ||
     !notice ||
     notice.delegationId !== row.delegationId ||
     notice.attemptId !== row.attemptId ||
@@ -70,7 +85,7 @@ export async function reconcile(
     scope,
     notice.requestId,
     async () => {
-      const current = await read({ ...binding });
+      const current = await observe();
       if (!current || !active()) return undefined;
       const eligibility = await eligible();
       if (!active()) return undefined;
@@ -81,11 +96,8 @@ export async function reconcile(
   );
   if (!busy || result !== "not-reserved" || !active()) return result;
   // A concurrent suppression or reservation also returns null.
-  const after = await store.listNotifications();
-  return !after.next &&
-    after.rows.length === 1 &&
-    after.rows[0]?.requestId === notice.requestId &&
-    after.rows[0].state === "pending"
+  const after = await store.currentNotification(ref);
+  return after?.requestId === notice.requestId && after.state === "pending"
     ? "busy"
     : result;
 }
@@ -108,12 +120,21 @@ async function drain(
   open: (
     pass: (store: ReturnType<typeof attemptsForOrigin>) => Promise<string>,
   ) => Promise<string>,
-  scope: AttemptOrigin,
+  origin: AttemptOrigin,
   read: Parameters<typeof reconcile>[2],
   eligible: Parameters<typeof reconcile>[3],
   place: Parameters<typeof reconcile>[4],
   signal: AbortSignal,
+  event?: AttemptRef,
 ) {
+  // Pin identifiers across the busy delay; the caller may reuse its event object.
+  const scope = {
+    originSessionId: origin.originSessionId,
+    conversationId: origin.conversationId,
+  };
+  const selected = event
+    ? { delegationId: event.delegationId, attemptId: event.attemptId }
+    : undefined;
   const deadline = performance.now() + 30_000;
   const active = () => !signal.aborted && performance.now() < deadline;
   for (let pass = 0; pass < 8; pass++) {
@@ -126,6 +147,7 @@ async function drain(
         eligible,
         (offer) => (active() ? place(offer) : Promise.resolve(undefined)),
         active,
+        selected,
       ),
     );
     if (result !== "busy") return result;

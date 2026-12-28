@@ -339,3 +339,21 @@ restart. Forcing a `WorkerBusy` contribution for the watch alone failed
 `idle retirement with subscription=true`. All 47 ordinary isolated cases
 passed, not including the separate overnight wait. No amounts were published;
 this is not evidence about the effect of worker-to-server reporting.
+
+## ADR 0066 — select an off-page attempt, not a session
+
+In one real disposable origin, 52 synthetic sibling bindings and transitions
+preceded an actual mTLS decision from the same destination peer and session,
+with distinct submission IDs. Only the exact selected attempt was observed.
+After both servers restarted the selected notification reached a real worker
+once, despite a controlled busy pass and caller reuse of the input object.
+After another restart no delivery repeated. The 52 sibling notifications were
+unchanged. Separate store cases withheld an authentic-but-unselected sibling
+projection before mutation, a stale decision, a superseded attempt and an
+opt-out; revision 3 resolved the existing revision 2 transition.
+
+A scratch session-only matcher failed `valid sibling cannot be substituted`;
+selecting the first visible notification failed `current transition must be
+selected independently of the first notification page`. This proves scoped
+selection against sibling history, not simultaneous execution of multiple
+real submissions in a single destination worker or a general scheduler.

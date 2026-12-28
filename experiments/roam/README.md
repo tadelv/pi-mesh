@@ -66,7 +66,7 @@ that cannot be a registered ID, the negotiated exact path refuses the departed
 endpoint. Separate connections can also register the same sender label: broker
 metadata does not prove who passed a mesh grant.
 
-## Live relay and native pane (about 15 seconds on Artemis)
+## Packaged relay, native pane and lifecycle
 
 Use the same installed Roam package and Chromium as above, plus the installed
 Intercom 0.19.0 and Pi 1.12.0. Run in Bash from the repo root. Replace the three
@@ -84,16 +84,15 @@ state=$(mktemp -d /tmp/pi-mesh-m6.XXXXXX)
 pnpm -r build
 (
   umask 077
-  mkdir -p "$state/home" "$state/tmp" "$state/plugin/node_modules/@pi-mesh"
+  mkdir -p "$state/home" "$state/tmp"
   ln -s "$stock" "$state/node_modules"
-  ln -s "$repo/packages/agent" "$state/plugin/node_modules/@pi-mesh/agent"
-  cp experiments/roam/mesh-plugin/* "$state/plugin/"
+  node experiments/roam/package-plugin.mjs "$state/plugin"
   cp experiments/roam/{live-m6.test.mjs,manual-terminal.mjs} "$state/"
   cd "$state" || exit 1
   env -i HOME="$state/home" TMPDIR="$state/tmp" PATH="$PATH" \
     CHROMIUM_BIN="$chrome" PI_ROAM_BROWSER_TESTS=1 \
     M6_AGENT_MODULE="$repo/packages/agent/dist/index.js" \
-    M6_PLUGIN_ROOT="$state/plugin" \
+    M6_PACKAGED=1 M6_PLUGIN_ROOT="$state/plugin" \
     M6_BROKER_ENTRY="$intercom/pi-intercom/broker/broker.ts" \
     M6_TSX_LOADER="$intercom/tsx/dist/loader.mjs" \
     M6_PI_CLI="$pi_cli" M6_INTERCOM_EXTENSION="$intercom/pi-intercom/index.ts" \
@@ -127,3 +126,23 @@ client is HTTP: the facet dials only loopback endpoints from the local mesh
 registry and does not add LAN encryption or direct static peers. A physical
 two-host trial needs independently configured confidential transport and has
 not been verified here. No production cutover or M7 work is implied.
+
+## Disposable package lifecycle
+
+The package script requires a new output directory. It includes a Node-only
+bundle of the bridge and built mesh client, the server and web facets, public
+contract and license. No workspace dependency or agent symlink goes into the
+plugin. The harness links stock Roam for its **test driver** and starts its own
+agents separately. `M6_PACKAGED=1` adds a cold install under a fresh Roam data
+directory's `plugins/mesh.federation`, edits the server facet, applies it, then
+restarts and removes it. Each transition checks opt-in against a positive
+export, and the final check reads the same session after removing the plugin.
+
+For this isolated build start a private secondary Intercom broker first, then
+the disposable swarmed mesh agent with that secondary socket, then Roam. Never
+reuse an occupied secondary slot. Put `roam-mesh.json` in the private Roam
+data directory, mode 0600. It names `agentPort` (local loopback), absolute
+`identityFile`, `swarmKeyFile`, `secondarySocket`, and `origins` (peer ID to
+pinned browser HTTPS origin). Only the disposable harness permits loopback
+HTTP navigation. Withdraw before removal; remove only the plugin directory
+and restart the disposable host. Do not remove its sessions or credentials.

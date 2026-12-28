@@ -8,6 +8,8 @@ import {
   mkdir,
   readFile,
   copyFile,
+  cp,
+  appendFile,
   writeFile,
   rm,
 } from "node:fs/promises";
@@ -190,7 +192,7 @@ async function holdExit(release, start) {
   }
 }
 
-async function fixture(closers) {
+async function fixture(closers, dataDir) {
   let runner;
   let stateObserver;
   const starts = [];
@@ -219,7 +221,10 @@ async function fixture(closers) {
   );
   const roam = await testServer(
     {
-      plugins: [TEST_MODEL_PROVIDER, process.env.M6_PLUGIN_ROOT],
+      dataDir,
+      plugins: dataDir
+        ? [TEST_MODEL_PROVIDER]
+        : [TEST_MODEL_PROVIDER, process.env.M6_PLUGIN_ROOT],
       idleMs: 1800,
       facets: [{ name: "m6.probe", facet: probe }],
     },
@@ -1222,6 +1227,80 @@ test(
     } finally {
       for (const close of closers.reverse()) await close();
       await rm(base, { recursive: true, force: true, maxRetries: 3 });
+    }
+  },
+);
+
+test(
+  "packaged plugin survives reload and restart without restoring participation; removal keeps the session",
+  { skip: !process.env.M6_PACKAGED },
+  async () => {
+    const base = await mkdtemp(join(tmpdir(), "pk."));
+    const closers = [];
+    try {
+      const agent = await import(pathToFileURL(process.env.M6_AGENT_MODULE));
+      const me = await machine(agent, randomBytes(32), "p", base, closers);
+      const data = join(base, "data");
+      const installed = join(data, "plugins", "mesh.federation");
+      await cp(process.env.M6_PLUGIN_ROOT, installed, { recursive: true });
+      const side = await fixture(closers, data);
+      await setConfig(me, { peer: { id: randomUUID() }, port: 12345 }, side);
+      const { MeshPanel } = await import(
+        pathToFileURL(join(process.env.M6_PLUGIN_ROOT, "own.ts"))
+      );
+      let server = side.roam;
+      closers.push(() => server.close(c));
+      async function panel(enabled) {
+        const client = await server.client(side.admin, c);
+        return client.root(
+          async (ctx) => {
+            const route = await ctx.get(MeshPanel, { session: side.session });
+            return enabled === undefined
+              ? route.status({}, ctx)
+              : route.participate({ enabled }, ctx);
+          },
+          withAbortSignal(AbortSignal.timeout(3000), c),
+        );
+      }
+      assert.equal(
+        await panel(true),
+        true,
+        "fresh install exports on explicit request",
+      );
+      await appendFile(
+        join(installed, "server.ts"),
+        "\nexport const testReload = true;\n",
+      );
+      await untilClause(
+        "Roam detected the package edit",
+        () => server.plugins.value.dirty.length > 0,
+      );
+      await server.apply(c);
+      assert.equal(await panel(), false, "reload clears participation");
+      assert.equal(await panel(true), true, "reloaded plugin can export");
+      server = await server.restart(c);
+      assert.equal(await panel(), false, "restart clears participation");
+      assert.equal(await panel(true), true, "restarted plugin can export");
+      assert.equal(await panel(false), false, "withdraw before removal");
+      await rm(installed, { recursive: true });
+      server = await server.restart(c);
+      await assert.rejects(
+        panel(),
+        /timeout|abort|not found|unavailable/i,
+        "no provider after removal",
+      );
+      await server.host.root(async (ctx) => {
+        const place = await ctx.get(Workspace, { workspace: side.session });
+        assert.equal(
+          (await until(place.info, () => true, ctx)).kind,
+          SessionWorkspace.name,
+          "removal preserves existing session",
+        );
+      }, c);
+      assert.deepEqual(server.errors, []);
+    } finally {
+      for (const close of closers.reverse()) await close();
+      await rm(base, { recursive: true, force: true });
     }
   },
 );

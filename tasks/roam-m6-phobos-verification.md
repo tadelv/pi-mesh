@@ -69,3 +69,21 @@ and refusal of the withdrawn Artemis endpoint. The fixture used scripted
 responses and manually populated registries. It was not a persistent fleet
 transport or a test of the actual desktop installations. Finding 4 remains
 open. No permanent tunnel or deployment was authorized by this test.
+
+## Navigation and packaging follow-up (Phobos, 28 December 2026)
+
+With ADR 0040 implementation `314bde8` plus the disposable package build,
+stock 1.12.0 `plugin check` reported no findings. Both live tests passed
+(Chromium and manual Pi enabled; no skips). A separately copied v1 contract
+read two same-title hosts with distinct identities and only one pinned origin.
+Missing/wrong-version providers can wait indefinitely, so the consumer bounds
+acquisition as well as reading. Viewer, unexported and withdrawn sources were
+refused. Replacing the generation check with a check for *any* active export
+in a temporary copy failed specifically at “withdrawal during a read discards
+even a successful old response”. The unmodified build passed again.
+
+The packaged plugin loaded from the disposable user plugin directory without
+an agent symlink or config environment override. Apply and server restart each
+cleared a proven active export. Re-export succeeded after both; withdrawal,
+removal and restart left the original session readable and no mesh provider.
+This was a synthetic, loopback-only run, **not** confidential LAN or canary evidence.

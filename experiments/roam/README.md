@@ -156,7 +156,7 @@ path does not require restarting a running agent that already probed that
 path. Recovery must not restore a withdrawn session. See the proposed
 [attended canary procedure](../../docs/adr/0041-roam-broker-lifetime.md).
 
-## Isolated M7 tests (ADRs 0045, 0048–0059)
+## Isolated M7 tests (ADRs 0045, 0048–0068)
 
 Use Node 26 with OpenSSL, a built checkout and stock Roam 1.12.0 dependencies:
 
@@ -169,7 +169,11 @@ The script uses disposable homes, two loopback Roam servers, a scripted
 provider, an ephemeral test CA and loopback agent. It exercises persistent
 relationships, reservation, all three explicit outcomes, notification-only
 opt-out, restart recovery and separately granted held-turn controls over mTLS. It also checks preauthorized confirmations and a clean cold destination
-process replacement with fresh read permission. The injected
+process replacement with fresh read permission. The paired cold test packages
+the actual owner pane and compares its private snapshot with the dispatcher
+before and after recovery. Separate cases exercise held confirmation evidence,
+real busy-to-idle and busy-to-stop transitions, and an intentionally interrupted
+private scripted worker under an isolated start fence. The injected
 destination adapter and required worker fence belong only to this test. Never
 install them in a shared server. The separate physical trial uses real mDNS;
 the loopback test uses a synthetic current discovery record.

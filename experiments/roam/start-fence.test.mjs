@@ -351,7 +351,7 @@ test(
         async () => "task",
         ["One answer"],
         undefined,
-        500,
+        { idleMs: 500 },
       );
       const { root, session, conversation } = host;
       const probe = await root(async (ctx) => {

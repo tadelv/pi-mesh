@@ -36,7 +36,32 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 
 import { fixture, Authority, Seal } from "./contract.ts";
-export async function makeHost(t, authority, script, seal, idleMs = 30000) {
+async function storeOnly(t) {
+  const storeDir = await mkdtemp(join(tmpdir(), "outbox-"));
+  t.after(() => rm(storeDir, { recursive: true, force: true }));
+  for (const name of [
+    "attempts.ts",
+    "plugin.ts",
+    "plugin.json",
+    "package.json",
+  ])
+    await copyFile(
+      new URL(`../mesh-plugin/${name}`, import.meta.url),
+      join(storeDir, name),
+    );
+  await writeFile(
+    join(storeDir, "server.ts"),
+    `import {defineFacet} from '@earendil-works/pi-roam/v1';import {serveAttemptStore} from './attempts.ts';export default defineFacet(serveAttemptStore);`,
+  );
+  return storeDir;
+}
+export async function makeHost(
+  t,
+  authority,
+  script,
+  seal,
+  { idleMs = 30000, packagedStore } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), "fence-"));
   let runtime;
   t.after(async () => {
@@ -66,22 +91,7 @@ export async function makeHost(t, authority, script, seal, idleMs = 30000) {
       peerDependencies: { "@earendil-works/pi-roam": "1.12.0" },
     }),
   );
-  const storeDir = await mkdtemp(join(tmpdir(), "outbox-"));
-  t.after(() => rm(storeDir, { recursive: true, force: true }));
-  for (const name of [
-    "attempts.ts",
-    "plugin.ts",
-    "plugin.json",
-    "package.json",
-  ])
-    await copyFile(
-      new URL(`../mesh-plugin/${name}`, import.meta.url),
-      join(storeDir, name),
-    );
-  await writeFile(
-    join(storeDir, "server.ts"),
-    `import {defineFacet} from '@earendil-works/pi-roam/v1';import {serveAttemptStore} from './attempts.ts';export default defineFacet(serveAttemptStore);`,
-  );
+  const storeDir = packagedStore ?? (await storeOnly(t));
   runtime = await openRuntime({ dir, storeDir }, authority, seal, idleMs);
   const { root, server } = runtime;
   const admin = await owner(server, c);
@@ -168,9 +178,11 @@ export async function reopenHost(
   t,
   { paths, session, conversation, project, machine, folder, provider },
   authority = async () => "denied",
+  onOpened,
 ) {
   const runtime = await openRuntime(paths, authority);
   t.after(() => runtime.server.stop(c));
+  onOpened?.(runtime.server);
   return {
     root: runtime.root,
     starts: runtime.starts,

@@ -58,11 +58,16 @@ session can choose **Share one snapshot**. This publishes only the worker
 state, conversation IDs, turn states and times to all approved observer peers
 for at most 15 seconds. The pane refreshes reads, never shares automatically.
 No observation is a control grant. Withdraw to invalidate the export.
+Only set `observerReportVersion: 2` with a local agent supporting ADR 0061.
+That enables elapsed time warnings at the source snapshot time for compatible
+observers. Legacy snapshots provide status without time warnings.
 
 ## Conversation records
 
 The owner-only **Mesh Overseer** snapshot shows the current main conversation's
-first 50 attempts and first 50 recorded notifications independently. A later
+attempts and recorded notifications in independent pages of 50. Use Next or
+First for either list. Reset evidence pages after a reload or expired cursor.
+Page tokens never confer access. A later
 revision of the same decision does not add another notification. Follow-up
 state describes delivery to the origin, not success at the destination.
 `pending` is outside the worker inbox; `reserved` and `unknown` must not be

@@ -16,6 +16,7 @@ cp experiments/roam/mesh-plugin/{plugin.ts,attempts.ts,plugin.json,package.json}
 node_modules/.bin/tsc --noEmit --target es2022 --module nodenext --strict \
   --exactOptionalPropertyTypes --noUncheckedIndexedAccess --noUnusedLocals \
   --allowImportingTsExtensions --skipLibCheck --types node "$scratch/fence-fixture/"*.ts
+node experiments/roam/package-plugin.mjs "$scratch/packaged"
 cd "$scratch"
 args=(--test-concurrency=2 ./*.test.mjs)
 overnight=0

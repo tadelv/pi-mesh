@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/* global process, AbortController */
+/* global process, AbortController, URL */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { owner } from "@earendil-works/pi-roam/v1/testing";
+import { MeshOverseer } from "../packaged/own.ts";
 import { BACKGROUND_CONTEXT as c } from "@earendil-works/pi-roam/v1";
 import { makeHost, reopenHost } from "./host.mjs";
 import { makeDestination, verifyPrivateTarget } from "./destination.mjs";
@@ -26,22 +29,31 @@ function manifest({
 }) {
   return { paths, session, conversation, project, machine, folder, provider };
 }
-let permit;
+let permit, reopened;
 const origin = paths
-  ? await reopenHost(t, paths.origin, async (target) => {
-      if (
-        !permit ||
-        target.attempt !== permit ||
-        target.peer !== destinationId ||
-        target.session !== origin.session ||
-        target.conversation !== origin.conversation
-      )
-        return "denied";
-      permit = undefined;
-      await verifyPrivateTarget(origin);
-      return "continuation";
-    })
-  : await makeHost(preserve, async () => "denied");
+  ? await reopenHost(
+      t,
+      paths.origin,
+      async (target) => {
+        if (
+          !permit ||
+          target.attempt !== permit ||
+          target.peer !== destinationId ||
+          target.session !== origin.session ||
+          target.conversation !== origin.conversation
+        )
+          return "denied";
+        permit = undefined;
+        await verifyPrivateTarget(origin);
+        return "continuation";
+      },
+      (server) => {
+        reopened = server;
+      },
+    )
+  : await makeHost(preserve, async () => "denied", undefined, undefined, {
+      packagedStore: fileURLToPath(new URL("../packaged", import.meta.url)),
+    });
 const scope = {
   originSessionId: origin.session,
   conversationId: origin.conversation,
@@ -55,6 +67,22 @@ const use = (fn, target = origin) =>
       }),
     ),
   );
+// Actual packaged owner contract, not a projection of the store in this test.
+async function snapshot() {
+  const server = reopened ?? origin.server;
+  const client = await server.client(await owner(server, c), c);
+  const view = await client.root(
+    async (ctx) =>
+      (await ctx.get(MeshOverseer, { session: origin.session })).snapshot(
+        {},
+        ctx,
+      ),
+    c,
+  );
+  assert.equal(view.main, origin.conversation);
+  assert.equal(view.attempts.length, 1);
+  return view;
+}
 let result;
 if (!paths) {
   const { attempt } = await use((store) =>
@@ -91,6 +119,14 @@ if (!paths) {
     receipt,
   );
   assert.equal(expected.outcome.kind, "input-required");
+  const before = await snapshot();
+  assert.equal(before.attempts[0].dispatch, "bound");
+  assert.equal(
+    before.attempts[0].outcome,
+    undefined,
+    "panel cannot infer a decision from placement",
+  );
+  assert.deepEqual(before.notifications, []);
   assert.deepEqual(origin.starts, []);
   assert.deepEqual(dest.host.starts, [dest.host.session]);
   result = {
@@ -205,10 +241,67 @@ if (!paths) {
     "cold read requires fresh permission",
   );
   assert.equal(calls, 0);
+  const offline = await snapshot();
+  assert.deepEqual(
+    origin.starts,
+    [],
+    "owner evidence read cannot start a cold origin",
+  );
   dest.allowRead(caller, receipt);
   const disposition = await run();
   const notices = await use((store) => store.listNotifications());
   assert.equal(notices.rows.length, 1);
+  const view = await snapshot();
+  const [notice] = notices.rows;
+  if (calls === 0) {
+    assert.deepEqual(
+      offline.attempts,
+      view.attempts,
+      "recorded binding survives loss of live grant",
+    );
+    assert.deepEqual(
+      offline.notifications,
+      view.notifications,
+      "panel history does not require a live read grant",
+    );
+  } else
+    assert.deepEqual(
+      offline.notifications,
+      [],
+      "no premature result during refusal",
+    );
+  assert.deepEqual(
+    view.attempts,
+    [
+      {
+        delegation: tuple.delegation_id,
+        attempt: tuple.attempt_id,
+        peer: destinationId,
+        assignment: "Report the isolated test decision.",
+        continuation: "automatic",
+        dispatch: "bound",
+        session: receipt.session_id,
+        submission: receipt.submission_id,
+        outcome: "input-required",
+        revision: 1,
+      },
+    ],
+    "native owner panel reflects the exact authenticated placement and reported outcome",
+  );
+  assert.deepEqual(
+    view.notifications,
+    [
+      {
+        delegation: tuple.delegation_id,
+        attempt: tuple.attempt_id,
+        decision: notice.outcome.requestId,
+        delivery: notice.state,
+        outcome: "input-required",
+        revision: 1,
+      },
+    ],
+    "native panel agrees with the durable dispatcher, including unknown delivery",
+  );
   for (const close of cleanups.reverse()) await close();
   result = {
     calls,

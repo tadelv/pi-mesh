@@ -186,3 +186,25 @@ placement and authorized outcome reads crossed native LAN mTLS.
 
 These were short, clean process outages. They do not prove physical power
 loss, interrupted-turn recovery, an autonomous grant or a nine-hour outage.
+
+## Cold owner panel agreement (Phobos → Artemis)
+
+Repeated the three-generation process test with the actual packaged
+federation plugin as the origin's store owner, not the store-only fixture.
+The private `MeshOverseer` snapshot was read via an owner client. Both
+placements had submission `8` in distinct Artemis sessions. No outcome was
+inferred at binding. Each reopening first refused live observation before a
+fresh grant. Local history survived refusal; the panel then agreed with the
+verified original decision and dispatcher state after recovery. No additional
+worker was started by these checks. All six process pairs exited 0/0.
+
+| Attempt | Phobos notification | Delivery across both recoveries |
+| --- | --- | --- |
+| `01a2bddc-8cac-7259-89fc-184237cd5a44` | `01a2bddc-a3d8-7561-b1df-be345bc40e38` | unknown, one handoff then zero |
+| `01a2bddc-ee22-7379-af1b-0bd8c10c5597` | `01a2bddd-0664-7542-bc51-c12529c96510` | accepted, one handoff then zero |
+
+Same scope and limitations as the cold controller test above. The evidence
+is the pane's actual RPC data, not a browser rendering on each physical Mac.
+The corresponding loopback cases are part of the 54-case isolated suite.
+Forcing `accepted` on the packaged server failed the named unknown-delivery
+comparison. This extension is **not** part of the earlier frozen overnight run.

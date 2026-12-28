@@ -2,6 +2,7 @@
 /* global AbortSignal, URL */
 import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
 import { continueOnce } from "./fence-fixture/continue.ts";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -215,7 +216,11 @@ for (const terminal of [true, false])
         return projection;
       });
       const notice = async () =>
-        root(async (ctx) => (await storeAt(ctx).listNotifications()).rows[0]);
+        root(async (ctx) =>
+          (await storeAt(ctx).listNotifications()).rows.find(
+            (n) => n.attemptId === projection.attemptId,
+          ),
+        );
       const { requestId } = await notice();
       const ref = {
         session,
@@ -259,6 +264,48 @@ for (const terminal of [true, false])
         "busy leaves the notice outside the worker inbox",
       );
       assert.deepEqual((await runner()).pids(), []);
+      // Revoke on the second observation of a separate decision. No worker
+      // or pending delivery may survive this change of authority.
+      const withdrawn = await root(async (ctx) => {
+        const store = storeAt(ctx);
+        const { attempt } = await store.create({
+          requestId: randomUUID(),
+          peerId: projection.peerId,
+          assignment: "Revocation test",
+        });
+        const binding = {
+          peerId: attempt.peerId,
+          delegationId: attempt.delegationId,
+          attemptId: attempt.attemptId,
+          sessionId: randomUUID(),
+          submissionId: "3",
+        };
+        await store.bind(binding);
+        const current = { ...projection, ...binding };
+        await store.reviseOutcome(current);
+        const item = (await store.listNotifications()).rows.find(
+          (n) => n.attemptId === attempt.attemptId,
+        );
+        let reads = 0;
+        const outcome = await continueOnce(
+          store,
+          origin,
+          item.requestId,
+          async () => ({
+            projection: current,
+            eligibility: ++reads === 1 ? "ready" : "revoked",
+          }),
+          unexpected,
+        );
+        assert.equal(
+          outcome,
+          "withheld",
+          "revocation between reserve and placement prevents handoff",
+        );
+        assert.equal(reads, 2);
+        assert.equal(calls, 0, "revoked notice cannot acquire a worker");
+        return { id: item.requestId, projection: current };
+      });
       const submit = async (offer) => {
         calls++;
         assert.equal(offer.notice, "A delegated attempt needs input.");
@@ -281,7 +328,21 @@ for (const terminal of [true, false])
             /Attempt not permitted/,
             "a fresh worker is not admission for another attempt",
           );
-          const receipt = await placement.place(input, ctx);
+          const race = await Promise.allSettled([
+            placement.place(input, ctx),
+            placement.place(input, ctx),
+          ]);
+          const won = race.filter((r) => r.status === "fulfilled");
+          assert.equal(
+            won.length,
+            1,
+            "server grants one placement under contention",
+          );
+          assert.match(
+            String(race.find((r) => r.status === "rejected").reason),
+            /Attempt not permitted/,
+          );
+          const receipt = won[0].value;
           assert.equal(receipt.session, session);
           assert.equal(receipt.conversation, conversation);
           assert.equal(receipt.requestId, `mesh.fence-fixture:${ref.attempt}`);
@@ -293,7 +354,7 @@ for (const terminal of [true, false])
           assert.ok(["queued", "placed", "done"].includes(receipt.status));
           await assert.rejects(
             placement.place({ ...input, attempt: randomUUID() }, ctx),
-            /Placement already consumed/,
+            /Attempt not permitted/,
             "worker cannot admit a second attempt",
           );
           return { ...receipt, requestId: offer.requestId };
@@ -313,6 +374,29 @@ for (const terminal of [true, false])
       if (failure) throw failure;
       assert.ok(verified, "trusted offer produced a real verified placement");
       assert.equal(result, terminal ? "accepted" : "unknown");
+      const auditOutbox = () => {
+        const db = new DatabaseSync(
+          join(server.dataDir, "server", "store.sqlite"),
+          { readOnly: true },
+        );
+        try {
+          const { name } = db
+            .prepare("SELECT name FROM chord_tables WHERE name LIKE ?")
+            .get("%:mesh.federation.continuation-outbox");
+          const rows = db
+            .prepare(`SELECT * FROM "${name.replaceAll('"', '""')}"`)
+            .all();
+          assert.equal(rows.length, 2);
+          assert.equal(
+            rows.find((r) => r.requestId === requestId).acceptedSubmissionId,
+            terminal ? verified.submissionId : null,
+            "only a verified acceptance stores the actual numeric submission ID",
+          );
+        } finally {
+          db.close();
+        }
+      };
+      auditOutbox();
       assert.equal((await notice()).state, result);
       assert.equal(calls, 1, "busy did not hand off; ready did exactly once");
       await root(async (ctx) => {
@@ -322,7 +406,21 @@ for (const terminal of [true, false])
             { conversation, entries: 10 },
             ctx,
           );
-          if (answer.answers.length) {
+          if (answer.state === "idle" && answer.answers.length) {
+            const audit = await (
+              await ctx.get(Placement, { session })
+            ).audit({ conversation }, ctx);
+            assert.deepEqual(
+              audit,
+              {
+                inputs: "1",
+                answers: "1",
+                text: "A delegated attempt needs input.",
+                plugin: fixture.name,
+                submissionId: verified.submissionId,
+              },
+              "one persisted input and answer with exact author, notice and submission",
+            );
             assert.deepEqual(
               answer.answers.map((a) => a.text),
               ["One verified answer"],
@@ -369,6 +467,7 @@ for (const terminal of [true, false])
       running.retry(session);
       await denied(session, "stock retry does not rearm the start fence");
       server = await server.restart(c);
+      auditOutbox();
       assert.equal(
         await fence("phase"),
         terminal ? "stopped" : "reserved",
@@ -380,6 +479,22 @@ for (const terminal of [true, false])
         "dedicated slot cannot be reused",
       );
       await denied(session, "restart cannot reopen a stopped worker");
+      assert.equal(
+        await root((ctx) =>
+          continueOnce(
+            storeAt(ctx),
+            origin,
+            withdrawn.id,
+            async () => ({
+              projection: withdrawn.projection,
+              eligibility: "ready",
+            }),
+            unexpected,
+          ),
+        ),
+        "not-reserved",
+        "restored permission cannot revive a suppressed reservation",
+      );
       assert.equal(await dispatch("ready", unexpected), "not-reserved");
       assert.equal(
         (await notice()).state,

@@ -135,3 +135,14 @@ stayed unknown. Neither could issue another placement after server restart.
 This fixture supplies trusted eligibility and destination evidence, not a
 live adapter. It does not prove a stop race during submit or autonomous remote
 reconciliation. Neither the fixture nor the controller ships in the plugin.
+
+After independent review, two competing placements now race the actual server
+claim. The test checks the committed input's text and author, counts exactly
+one input and answer after idle, matches their entry IDs to the settled Durable
+record, and checks the outbox's accepted ID directly before and after restart.
+A separate projection loses eligibility between observations. Scratch changes
+to the submitted text, server claim consumption, stored submission ID and
+second eligibility observation each failed their own clause. At `17279b1` the
+Phobos workspace passed build, typecheck, lint, 899 tests (4 skipped) and 33
+Chromium cases. Format initially flagged `continue.ts`; corrected and reran
+`pnpm format:check` successfully. No live changes.

@@ -110,6 +110,7 @@ async function start(
   readOutcome?: NonNullable<
     AgentServerOptions["roamDelegation"]
   >["readOutcome"],
+  controls?: NonNullable<AgentServerOptions["roamDelegation"]>["controls"],
 ) {
   // Hold all three ports concurrently so fixture configs cannot collide.
   const held = await Promise.all(
@@ -163,6 +164,7 @@ async function start(
         tls: configs[2]!,
         place,
         ...(readOutcome ? { readOutcome } : {}),
+        ...(controls ? { controls } : {}),
       },
     }),
   });
@@ -821,4 +823,113 @@ it("ADR 0052 outcome: independent grant and exact profile, no placement or repla
   expect(denied).toMatchObject({ error: { code: -32004 } });
   expect(JSON.stringify(denied)).not.toContain("secret");
   expect(place, "a read cannot place work").not.toHaveBeenCalled();
+});
+
+it("ADR 0055 controls: explicit per-action opt-in, binding, gate, tuple and exact results", async () => {
+  const place = vi.fn<Place>(async (_, request) => accepted(request));
+  const input = accepted(newAttempt());
+  const noActions = await start(place);
+  for (const [skill, state] of [
+    ["roam.steer", "steered"],
+    ["roam.abort", "aborted"],
+    ["roam.stop", "exit-confirmed"],
+  ] as const) {
+    const body = wire(input, skill);
+    expect(
+      (await rpc(noActions.delegation, body)).body,
+      "placement does not opt into " + skill,
+    ).toMatchObject(unauthorized);
+    const action = vi.fn(
+      async (
+        caller: string,
+        target: typeof input,
+        check: () => void,
+      ): Promise<unknown> => {
+        check();
+        return { ...target, state };
+      },
+    );
+    const adapters = { [skill]: action };
+    const ports = await start(place, {}, undefined, adapters);
+    expect(
+      (await plain(ports.ordinary, "/", body, headers(body))).body,
+      "ordinary control refused",
+    ).toMatchObject(unauthorized);
+    for (const port of [ports.relay, ports.observer])
+      expect(
+        (await rpc(port, body)).body,
+        "cross-profile control refused",
+      ).toMatchObject(unauthorized);
+    expect(
+      (await rpc(ports.delegation, wire(input, skill, "message/stream"))).body,
+    ).toMatchObject(unauthorized);
+    expect(
+      (
+        await rpc(
+          ports.delegation,
+          wire({ ...input, text: "not allowed" }, skill),
+        )
+      ).body,
+      "no unapproved payload",
+    ).toMatchObject({ error: { code: -32602 } });
+    expect(
+      (
+        await rpc(
+          ports.delegation,
+          wire(input, skill === "roam.stop" ? "roam.abort" : "roam.stop"),
+        )
+      ).body,
+      "one action is not another",
+    ).toMatchObject(unauthorized);
+    if (skill === "roam.steer") {
+      const closed = await start(
+        place,
+        { spawnPolicy: parseSpawnPolicy("", "") },
+        undefined,
+        adapters,
+      );
+      expect(
+        (await rpc(closed.delegation, body)).body,
+        "steer meets the shared execution gate",
+      ).toMatchObject({ error: { code: -32102 } });
+    }
+    expect(action).not.toHaveBeenCalled();
+    const proof = headers(body);
+    expect(
+      (await rpc(ports.delegation, body, proof)).body,
+      "enabled exact action " + skill,
+    ).toMatchObject({
+      result: {
+        message: { parts: [{ data: { result: { ...input, state } } }] },
+      },
+    });
+    expect(action).toHaveBeenCalledWith(
+      peer.peerId,
+      input,
+      expect.any(Function),
+    );
+    expect(
+      (await rpc(ports.delegation, body, proof)).body,
+      "no replayed control proof",
+    ).toMatchObject(unauthorized);
+    expect(action).toHaveBeenCalledTimes(1);
+    for (const bad of [
+      { ...input, state: "other" },
+      { ...input, state, submission_id: "5" },
+      { ...input, state, secret: "private" },
+    ]) {
+      action.mockResolvedValueOnce(bad);
+      expect(
+        (await rpc(ports.delegation, body)).body,
+        "unverified control result is unknown",
+      ).toMatchObject({
+        error: {
+          code: -32603,
+          message: "Roam action result unknown; do not retry",
+        },
+      });
+    }
+    expect(action).toHaveBeenCalledTimes(4);
+  }
+  expect(place).not.toHaveBeenCalled();
 });

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global process, URL */
+import { setTimeout as wait } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
@@ -27,12 +28,79 @@ const { loadRoamTlsConfig, resolveRoamTlsPeer } = await import(
 const { makeRoamPki, writeRoamConfig, reserveLoopbackPort, loopback } =
   await import(new URL("../test/roam-tls-fixture.ts", entry));
 
+async function connect(t, caller, destinationId, destination, tuple, controls) {
+  const dir = await mkdtemp(join(tmpdir(), "delegation-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pki = await makeRoamPki(dir);
+  const held = await reserveLoopbackPort();
+  const listen = { host: loopback, port: held.port };
+  const tls = await loadRoamTlsConfig(
+    await writeRoamConfig(dir, "agent", {
+      listen,
+      peers: [
+        { ...listen, id: caller, fingerprint256: pki.client.fingerprint256 },
+      ],
+    }),
+  );
+  const roamTls = await loadRoamTlsConfig(
+    await writeRoamConfig(dir, "client", {
+      peers: [
+        {
+          ...listen,
+          id: destinationId,
+          fingerprint256: pki.agent.fingerprint256,
+        },
+      ],
+    }),
+  );
+  const swarmKey = randomBytes(32);
+  const server = agent.createAgentServer({
+    host: loopback,
+    port: 0,
+    identity: { name: "Destination", peerId: destinationId },
+    swarmKey,
+    spawnPolicy: agent.parseSpawnPolicy(caller, ""),
+    roamDelegation: {
+      tls,
+      ...(controls ? { controls } : {}),
+      place: destination.place,
+      readOutcome: destination.readOutcome,
+    },
+  });
+  await held.close();
+  await server.start();
+  t.after(() => server.stop());
+  const options = {
+    swarmKey,
+    identity: { name: "Origin", peerId: caller },
+    roamTls,
+    timeoutMs: 8000,
+  };
+  const peer = resolveRoamTlsPeer(
+    [
+      {
+        id: destinationId,
+        serviceType: "mesh",
+        expiresAt: Date.now() + 30000,
+      },
+    ],
+    destinationId,
+    roamTls,
+  );
+  assert.equal(await agent.handshake(peer, options), destinationId);
+  const receipt = await agent.sendSkill(peer, "roam.delegate", tuple, options);
+  assert.deepEqual(receipt, {
+    ...tuple,
+    session_id: destination.host.session,
+    submission_id: receipt.submission_id,
+  });
+  assert.match(receipt.submission_id, /^[1-9][0-9]*$/);
+  return { receipt, peer, options };
+}
 test(
   "ADR 0050 mTLS placement → ADR 0052 authenticated projection → ADR 0048 real follow-up",
   { timeout: 45000 },
   async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "delegation-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
     const caller = randomUUID(),
       destinationId = randomUUID();
     const origin = await makeHost(t, async (target) =>
@@ -64,74 +132,13 @@ test(
       destinationId,
       ...tuple,
     });
-    const pki = await makeRoamPki(dir);
-    const held = await reserveLoopbackPort();
-    const listen = { host: loopback, port: held.port };
-    const tls = await loadRoamTlsConfig(
-      await writeRoamConfig(dir, "agent", {
-        listen,
-        peers: [
-          { ...listen, id: caller, fingerprint256: pki.client.fingerprint256 },
-        ],
-      }),
-    );
-    const roamTls = await loadRoamTlsConfig(
-      await writeRoamConfig(dir, "client", {
-        peers: [
-          {
-            ...listen,
-            id: destinationId,
-            fingerprint256: pki.agent.fingerprint256,
-          },
-        ],
-      }),
-    );
-    const swarmKey = randomBytes(32);
-    const server = agent.createAgentServer({
-      host: loopback,
-      port: 0,
-      identity: { name: "Destination", peerId: destinationId },
-      swarmKey,
-      spawnPolicy: agent.parseSpawnPolicy(caller, ""),
-      roamDelegation: {
-        tls,
-        place: destination.place,
-        readOutcome: destination.readOutcome,
-      },
-    });
-    await held.close();
-    await server.start();
-    t.after(() => server.stop());
-    const options = {
-      swarmKey,
-      identity: { name: "Origin", peerId: caller },
-      roamTls,
-      timeoutMs: 8000,
-    };
-    const peer = resolveRoamTlsPeer(
-      [
-        {
-          id: destinationId,
-          serviceType: "mesh",
-          expiresAt: Date.now() + 30000,
-        },
-      ],
+    const { receipt, peer, options } = await connect(
+      t,
+      caller,
       destinationId,
-      roamTls,
-    );
-    assert.equal(await agent.handshake(peer, options), destinationId);
-    const receipt = await agent.sendSkill(
-      peer,
-      "roam.delegate",
+      destination,
       tuple,
-      options,
     );
-    assert.deepEqual(receipt, {
-      ...tuple,
-      session_id: destination.host.session,
-      submission_id: receipt.submission_id,
-    });
-    assert.match(receipt.submission_id, /^[1-9][0-9]*$/);
     await use((store) =>
       store.bind({
         peerId: destinationId,
@@ -282,3 +289,75 @@ test(
     );
   },
 );
+
+for (const [operation, state] of [
+  ["abort", "aborted"],
+  ["steer", "steered"],
+  ["stop", "exit-confirmed"],
+])
+  test(
+    `ADR 0055 mTLS scoped held ${operation}`,
+    { timeout: 30000 },
+    async (t) => {
+      const caller = randomUUID(),
+        destinationId = randomUUID(),
+        tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
+      const dest = await makeDestination(
+        t,
+        { peer: caller, destinationId, ...tuple },
+        ["\u0001call hold_test {}", "Verified post-control answer"],
+      );
+      const { receipt, peer, options } = await connect(
+        t,
+        caller,
+        destinationId,
+        dest,
+        tuple,
+        dest.controls,
+      );
+      const { host } = dest;
+      const holding = () =>
+        host.root(async (ctx) =>
+          (await ctx.get(Placement, { session: host.session })).holding(
+            {},
+            ctx,
+          ),
+        );
+      for (let i = 0; i < 60 && !(await holding()); i++) await wait(25);
+      assert.equal(
+        await holding(),
+        true,
+        "real active tool before wire action",
+      );
+      const original = (await host.runner()).pids();
+      assert.equal(original.length, 1);
+      const send = (input) =>
+        agent.sendSkill(peer, `roam.${operation}`, input, options);
+      dest.allowRead(caller, receipt);
+      await assert.rejects(
+        send(receipt),
+        { code: -32603 },
+        "read and placement do not grant control",
+      );
+      if (operation === "stop") dest.allowStop(caller, receipt);
+      else dest.allowTurn(caller, receipt, operation);
+      await assert.rejects(
+        send({ ...receipt, submission_id: "999999" }),
+        { code: -32603 },
+        "wrong submission refused",
+      );
+      assert.equal(await holding(), true, "refusals preserve held work");
+      assert.deepEqual(
+        await send(receipt),
+        { ...receipt, state },
+        "verified scoped response",
+      );
+      assert.equal(await dest.observed(), false, "control is not a report");
+      assert.deepEqual(
+        (await host.runner()).pids(),
+        operation === "stop" ? [] : original,
+        "only terminal stop ends worker",
+      );
+      assert.deepEqual(host.starts, [host.session]);
+    },
+  );

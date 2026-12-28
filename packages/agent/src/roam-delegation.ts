@@ -87,7 +87,7 @@ export function outcomeRequest(value: unknown): RoamDelegationAcceptance {
   }
   throw new PiMeshError(
     -32602,
-    "roam.outcome requires the exact acceptance tuple",
+    "Expected the exact delegation acceptance tuple",
   );
 }
 
@@ -132,4 +132,43 @@ export function verifiedOutcome(
     }
   }
   throw new Error("Unverified outcome");
+}
+
+export const controls = ["roam.stop", "roam.abort", "roam.steer"] as const;
+export type Control = (typeof controls)[number];
+export type DedicatedSkill = Control | "roam.delegate" | "roam.outcome";
+export function dedicatedSkill(skill: string): skill is DedicatedSkill {
+  return (
+    skill === "roam.delegate" ||
+    skill === "roam.outcome" ||
+    controls.some((k) => k === skill)
+  );
+}
+export function controlReceipt(
+  value: unknown,
+  expected: RoamDelegationAcceptance,
+  skill: Control,
+) {
+  if (
+    exactObject(value, [
+      "delegation_id",
+      "attempt_id",
+      "session_id",
+      "submission_id",
+      "state",
+    ])
+  ) {
+    const { state, ...tuple } = value;
+    const accepted = delegationAcceptance(tuple, expected);
+    if (
+      accepted.session_id === expected.session_id &&
+      accepted.submission_id === expected.submission_id &&
+      ((skill === "roam.stop" &&
+        (state === "fenced" || state === "exit-confirmed")) ||
+        (skill === "roam.steer" && state === "steered") ||
+        (skill === "roam.abort" && state === "aborted"))
+    )
+      return { ...accepted, state };
+  }
+  throw Error("Unverified control receipt");
 }

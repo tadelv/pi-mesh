@@ -534,7 +534,8 @@ describe("the execution gate", () => {
       // an assertion that accepts either code passes even when a path has no
       // gate at all, which is exactly the bypass this test exists to catch.
       for (const skill of EXECUTION_SKILLS) {
-        const expected = skill === "roam.delegate" ? -32100 : -32102;
+        const expected =
+          skill === "roam.delegate" || skill === "roam.steer" ? -32100 : -32102;
         for (const method of ["message/send", "message/stream"]) {
           const request = sendMessage(skill);
           request.method = method;

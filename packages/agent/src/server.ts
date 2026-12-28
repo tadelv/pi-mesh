@@ -96,6 +96,11 @@ import {
   delegationRequest,
   outcomeRequest,
   verifiedOutcome,
+  controlReceipt,
+  controls,
+  dedicatedSkill,
+  type Control,
+  type DedicatedSkill,
 } from "./roam-delegation.js";
 import type { JobManager, LiveStreamEvent } from "./jobs.js";
 import {
@@ -139,6 +144,17 @@ export interface AgentServerOptions extends SkillRegistryOptions {
   roamObserverTls?: RoamTlsConfig;
   /** ADR 0050: only for an isolated, preauthorized destination fixture. */
   roamDelegation?: {
+    /** ADR 0055. No implicit controls. The adapter verifies its own one-action approval. */
+    controls?: Partial<
+      Record<
+        Control,
+        (
+          peerId: string,
+          request: RoamDelegationAcceptance,
+          recheck: () => void,
+        ) => Promise<unknown>
+      >
+    >;
     /** ADR 0052. An independent, exact read grant is required at the destination. */
     readOutcome?: (
       peerId: string,
@@ -500,6 +516,29 @@ export class HttpAgentServer implements AgentServer {
             throw new PiMeshError(-32004, "Roam outcome unavailable");
           }
         });
+      for (const skill of controls) {
+        const perform = options.roamDelegation.controls?.[skill];
+        if (!perform) continue;
+        const handler = async (args: unknown) => {
+          const { peerId, request, recheck } = args as {
+            peerId: string;
+            request: RoamDelegationAcceptance;
+            recheck: () => void;
+          };
+          recheck();
+          try {
+            const response = await perform(peerId, { ...request }, recheck);
+            return controlReceipt(response, request, skill);
+          } catch {
+            throw new PiMeshError(
+              -32603,
+              "Roam action result unknown; do not retry",
+            );
+          }
+        };
+        if (skill === "roam.steer") skills.registerExecution(skill, handler);
+        else skills.register(skill, handler);
+      }
       this.delegation = { tls, skills };
     }
     this.skills =
@@ -1152,12 +1191,10 @@ export class HttpAgentServer implements AgentServer {
       const call = invocation(params.message);
       const remoteTls = caller !== undefined;
       if (caller?.binding.profile === "delegation") {
-        if (call.skill !== "roam.delegate" && call.skill !== "roam.outcome")
-          throw restrictedTls();
+        if (!dedicatedSkill(call.skill)) throw restrictedTls();
         return this.delegate(params, call.input, principal, caller, call.skill);
       }
-      if (call.skill === "roam.delegate" || call.skill === "roam.outcome")
-        throw restrictedTls();
+      if (dedicatedSkill(call.skill)) throw restrictedTls();
       const observer = caller?.binding.profile === "observer";
       if (call.skill === "roam.report" && !this.options.roamObserverTls)
         throw restrictedTls();
@@ -1351,7 +1388,7 @@ export class HttpAgentServer implements AgentServer {
     input: unknown,
     principal: Principal,
     caller: RoamTlsCaller,
-    skill: "roam.delegate" | "roam.outcome",
+    skill: DedicatedSkill,
   ): Promise<unknown> {
     const skills = this.delegation?.skills;
     const peerId = caller.peerId;
@@ -1394,7 +1431,7 @@ export class HttpAgentServer implements AgentServer {
       ) {
         throw restrictedTls();
       }
-      if (skill === "roam.delegate") this.gateExecution(skill, peerId, skills);
+      this.gateExecution(skill, peerId, skills);
     };
     return {
       message: messageFrom(
@@ -1411,8 +1448,7 @@ export class HttpAgentServer implements AgentServer {
   ): Promise<void> {
     try {
       const call = invocation(objectParams(request.params).message);
-      if (call.skill === "roam.delegate" || call.skill === "roam.outcome")
-        throw restrictedTls();
+      if (dedicatedSkill(call.skill)) throw restrictedTls();
       // The same gate as message/send: this is a second dispatch path, and
       // gating only one of them would leave a silence hole the moment a gated
       // skill becomes streamable.

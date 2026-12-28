@@ -1366,3 +1366,28 @@ Result: exact echoed acceptance plus `revision` (positive safe integer) and
 No transcript or private errors. Revalidate at the origin before reconciling
 against the authenticated peer and stored binding. Read does not place work,
 continue an origin, or grant decision authority.
+
+### Isolated held-turn and terminal controls (ADR 0055)
+
+On the ADR 0050 binding only, inject `roamDelegation.controls` keyed by
+exact skill name. Each optional callback receives `(peerId, request, recheck)`.
+No CLI or production activation. Same `message/send` envelope as above;
+input is exactly `{delegation_id, attempt_id, session_id, submission_id}`.
+No message text, paths, options, or other selectors. The response is the
+same four fields plus only `state`, validated against the request and skill:
+
+- `roam.steer`: `steered` after verifying the predetermined correction and
+  original submission share an answer. Requires the execution gate.
+- `roam.abort`: `aborted` after confirming the held submission's cancellation.
+- `roam.stop`: `fenced` after irreversible terminal fencing if exit remains
+  uncertain, or `exit-confirmed` after checking worker exit.
+
+Each requires independent one-use authorization for that operation, original
+principal and exact acceptance. Recheck transport and current authority at
+consumption, inside the fence transaction for stop. A fresh approved stop is
+idempotent. Turn controls require the original live held route, not a new
+worker. Neither reducing operation requires spawn permission. Profile or
+adapter unavailable: `-32100`; invalid arguments: `-32602`; execution gate
+closed: `-32102`. After adapter dispatch, failure or unverifiable evidence:
+`-32603` unknown, never automatically retry. No outcome or decision authority
+follows from an action receipt.

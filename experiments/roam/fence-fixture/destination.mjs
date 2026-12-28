@@ -21,6 +21,7 @@ export async function makeDestination(
   let withdrawn = false,
     consumed = false,
     check;
+  const checks = new Map();
   let stopGeneration, turnApproval, route, action;
   let consumedControl = false;
   const host = await makeHost(
@@ -47,6 +48,9 @@ export async function makeDestination(
       "Isolated report finished",
     ],
     (target) => {
+      const recheck = checks.get(target.generation);
+      if (!recheck) return false;
+      recheck();
       if (
         !stopGeneration ||
         target.generation !== stopGeneration ||
@@ -157,7 +161,7 @@ export async function makeDestination(
     revokeTurn() {
       turnApproval = undefined;
     },
-    async act(caller, receipt, operation) {
+    async act(caller, receipt, operation, recheck) {
       const approval = turnApproval,
         current = route;
       if (
@@ -184,7 +188,7 @@ export async function makeDestination(
       };
       if (!(await current.placement.active(turn, current.ctx)) || !valid())
         return refuse();
-      current.recheck();
+      (recheck ?? current.recheck)();
       if (!valid()) return refuse();
       consumedControl = true;
       action = (async () => {
@@ -210,9 +214,14 @@ export async function makeDestination(
     revokeStop() {
       stopGeneration = undefined;
     },
-    async stopAccepted(caller, receipt) {
+    async stopAccepted(caller, receipt, recheck = () => {}) {
       const generation = stopGeneration;
-      if (!generation || caller !== peer || !matches(accepted, receipt))
+      if (
+        !generation ||
+        checks.has(generation) ||
+        caller !== peer ||
+        !matches(accepted, receipt)
+      )
         return refuse();
       const request = {
         ...ref,
@@ -220,9 +229,28 @@ export async function makeDestination(
         submission: receipt.submission_id,
         generation,
       };
-      return root(async (ctx) =>
-        (await ctx.get(Fence, {})).stopAccepted(request, ctx),
-      );
+      checks.set(generation, recheck);
+      try {
+        return await root(async (ctx) =>
+          (await ctx.get(Fence, {})).stopAccepted(request, ctx),
+        );
+      } finally {
+        checks.delete(generation);
+      }
+    },
+    controls: {
+      "roam.stop": async (caller, receipt, recheck) => ({
+        ...receipt,
+        state: await destination.stopAccepted(caller, receipt, recheck),
+      }),
+      "roam.abort": async (caller, receipt, recheck) => {
+        await destination.act(caller, receipt, "abort", recheck);
+        return { ...receipt, state: "aborted" };
+      },
+      "roam.steer": async (caller, receipt, recheck) => {
+        await destination.act(caller, receipt, "steer", recheck);
+        return { ...receipt, state: "steered" };
+      },
     },
     observed: () => observation,
     async read(caller, request, submission, recheck) {

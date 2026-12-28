@@ -575,10 +575,21 @@ describe("agent CLI", () => {
         ["stream", sessionId, "--peer", peerIdentity.peerId, "--timeout", "1"],
         { ...io, ...streamOutput.io },
       );
-      setTimeout(() => process.emit("SIGINT"), 50);
+      // Under workspace load 50 ms sometimes buys just the opening task
+      // frame. Stop after the peer-specific replay, not after a wall-clock guess.
+      try {
+        await expect
+          .poll(() => streamOutput.read().stdout, {
+            timeout: 2500,
+            interval: 10,
+          })
+          .toContain('"only-peer-b"');
+      } finally {
+        process.emit("SIGINT");
+        await streamRun;
+      }
       await expect(streamRun).resolves.toBe(0);
       const streamText = streamOutput.read().stdout;
-      expect(streamText).toContain('"only-peer-b"');
       for (const record of streamText.trim().split("\n\n")) {
         expect(record.startsWith("data: ")).toBe(true);
         expect(() => JSON.parse(record.slice("data: ".length))).not.toThrow();

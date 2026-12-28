@@ -95,3 +95,32 @@ interaction or production Pi permissions. The 42-case stock suite also raced
 two signed answers for each choice and dropped an adapter response after
 settlement. Only one answer was confirmed locally; lost evidence returned
 unknown and did not trigger a retry.
+
+## Passive confirmation evidence, Artemis → Phobos (`2afda47`)
+
+Two independent disposable trials on the same LAN used fresh private agents,
+CA, mTLS pins, discovery and stock scripted workers. SSH staged and coordinated
+the fixtures, never forwarded the protocol. The controller conveyed a private
+handle for the separate ADR 0058 test answer only after checking ADR 0065.
+
+| Fixed branch | Attempt | Destination session | Submission |
+| --- | --- | --- | --- |
+| decline | `01a2bdc5-f9e9-7522-a4a0-ba1900c1a08f` | `01a2bdc5-fd69-76d7-9df6-4cf93933cb1f` | `8` |
+| approve | `01a2bdc6-1863-746a-8b49-16854e582a6c` | `01a2bdc6-1d1d-77b0-bbf3-6055d6f34e53` | `8` |
+
+Each original worker produced a real held witness. Observation without a
+separate grant returned unavailable. Grant → exact tuple and pending state
+only; revoke → unavailable; regrant → visible. No origin worker. The separate
+answer matched the exact receipt and destination audit. Observation after
+settlement and after destination Roam restart returned unavailable, with
+one total destination start and zero remaining workers. Both processes exited
+0 in each trial. No standing answer permission or production decision support.
+
+A preliminary run preceded the independent binding review. Its positive result
+was insufficient: a second listener could have inherited the original held
+evidence. The final implementation checks both the original authorization
+and the exact listener generation. A loopback trial with two concurrent real
+mTLS bindings for the same peer refused the second, including after shutdown
+of the first. Removing the generation check failed the parallel-listener
+assertion. Replacing the pending grant, losing the worker generation and
+crossing the deadline also have discriminating local tests.

@@ -73,7 +73,9 @@ not proof it belongs to a particular delegation.
 directions and three scoped held controls from Artemis to Phobos.
 [Isolated tests](roam-m7-evidence.md) cover all three outcomes, opt-out and
 bounded busy deferral. Both preauthorized confirmation choices passed on the LAN.
-No general scheduler, pending discovery or human approval acceptance yet.
+Exact held-confirmation evidence now has an isolated independent read grant
+(ADRs 0064–0065). No general scheduler, decision discovery or human approval
+acceptance yet.
 
 ### Alongside M7 — Roam Overseer pane
 

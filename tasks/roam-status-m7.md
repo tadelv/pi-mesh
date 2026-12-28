@@ -6,7 +6,7 @@ Agreed M7 scope, not a wire change. In the first M6 delegation Artemis's Pi proc
 
 | Area | Demonstrated | Still open |
 | --- | --- | --- |
-| M7.1 relationships | Origin-scoped records and exact bindings across restarts, including independent process replacement | End-to-end model change and compaction with an outstanding delegation |
+| M7.1 relationships | [Exact binding and opt-out through an actual model switch, compaction and restart](roam-m71-continuity.md); late passive outcome | Scripted provider and synthetic binding; not a live delegation through compaction |
 | M7.2 control | Single-use authorization, held-turn actions and scoped boolean confirmations on two Macs | General session control, real approval workflow and continuous start enforcement |
 | M7.3 status | Owner reports, independently expiring remote snapshots and source-time advisories | Continuous remote status, trustworthy budget and failure history |
 | M7.4–5 outcomes | Exact pending confirmation read, three declared outcomes, opt-out, targeted reconciliation, real busy → ready or stopped, no retry after receipt loss | Repeated real decisions, spontaneous change detection and production recovery |

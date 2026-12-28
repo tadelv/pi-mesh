@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Run from a built checkout, using an existing stock installation read-only.
+# Run from a built checkout, linking existing stock dependencies without installing.
 set -euo pipefail
 umask 077
 : "${ROAM_MODULES:?Absolute path to stock Roam 1.12.0 node_modules}"

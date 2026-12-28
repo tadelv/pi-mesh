@@ -430,6 +430,41 @@ async function proveContinuity(t) {
     "the exact compaction entry survives restart",
   );
   await checkBinding("after restarted model turn");
+  // Audit the entire untruncated log independently of the notification list.
+  // The compaction marker is not a user turn or a delegated input.
+  const expectedInputs = [
+    "History 1",
+    "History 2",
+    "History 3",
+    "History 4",
+    "History 5",
+    "After model switch",
+    "After compaction",
+    "After restart",
+  ];
+  const turns = restored.flatMap((entry) => {
+    const author = inputAuthor(entry);
+    if (author)
+      return [
+        {
+          kind: author.kind,
+          text: saidParts(entry.model[0].content, entry).map((part) =>
+            part.type === "text" ? part.text : null,
+          ),
+        },
+      ];
+    return AssistantEntry.is(entry)
+      ? [{ kind: "assistant", model: entry.model[0].model }]
+      : [];
+  });
+  assert.deepEqual(
+    turns,
+    expectedInputs.flatMap((input, index) => [
+      { kind: "person", text: [input] },
+      { kind: "assistant", model: index < 5 ? "faux-1" : "faux-thinking" },
+    ]),
+    "exactly eight owner inputs and their answers; no additional committed turn across compaction or restart",
+  );
   const history = JSON.stringify(restored);
   for (const value of [
     assignment,
@@ -445,4 +480,80 @@ async function proveContinuity(t) {
       "private delegation evidence must not appear in the model transcript",
     );
   assert.deepEqual(server.errors, [], "no background errors after restart");
+
+  // A late synthetic projection exercises the persisted choice, not just
+  // its label. Retire the worker first so that reads cannot hide a wake.
+  server = await server.restart(context(35_000));
+  client = await server.client(admin, context());
+  await checkBinding("before late outcome");
+  assert.deepEqual(
+    await server.workers(context()),
+    {},
+    "no worker before late completion",
+  );
+  const projection = {
+    ...binding,
+    peerId,
+    delegationId,
+    attemptId,
+    revision: 1,
+    outcome: { kind: "completed" },
+  };
+  const requestId = await server.host.root(async (ctx) => {
+    const store = attemptsForOrigin(ctx, async () => ({
+      originSessionId: session,
+      conversationId: conversation,
+    }));
+    assert.equal(await store.reviseOutcome(projection), "applied");
+    const notice = await store.currentNotification({ delegationId, attemptId });
+    assert.equal(
+      notice?.state,
+      "notification-only",
+      "late completion preserves opt-out after compaction",
+    );
+    assert.equal(
+      await store.reserveContinuation(notice.requestId, projection, "ready"),
+      null,
+      "even a ready origin cannot reserve an opted-out completion",
+    );
+    return notice.requestId;
+  }, context());
+  assert.ok(requestId);
+  const completed = await snapshot();
+  assert.deepEqual(completed.attempts, [
+    {
+      ...expected,
+      continuation: "notification-only",
+      outcome: "completed",
+      revision: 1,
+    },
+  ]);
+  assert.deepEqual(
+    completed.notifications,
+    [
+      {
+        delegation: delegationId,
+        attempt: attemptId,
+        revision: 1,
+        outcome: "completed",
+        delivery: "notification-only",
+      },
+    ],
+    "owner sees exactly one passive completion",
+  );
+  assert.deepEqual(
+    (await snapshot(unrelated)).notifications,
+    [],
+    "passive completion belongs only to its origin",
+  );
+  assert.deepEqual(
+    await server.workers(context()),
+    {},
+    "late projection and owner reads leave the origin asleep",
+  );
+  assert.deepEqual(
+    server.errors,
+    [],
+    "no background errors during late result",
+  );
 }

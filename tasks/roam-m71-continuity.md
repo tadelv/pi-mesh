@@ -36,6 +36,23 @@ values never appear in the model transcript. The stock compactor processes
 its own genuine conversation history normally. No private database writes,
 transcript edits, delegated work, or mesh calls were used.
 
+## Phobos cross-check and extension
+
+After merging `4f7fd4a`, the stock Phobos run reproduced summary 34,
+retained boundary 32 and one of six prior answers. A full ordered transcript
+check now requires exactly eight owner inputs and their eight model-specific
+answers. An extra real scripted turn failed this clause. This counts committed
+turns; it cannot detect an attempted send that never reached the transcript.
+
+After a second restart, a **synthetic** completed projection against the
+original full binding produced one notification-only record, no record on
+the unrelated session, and no active worker before or after. The store
+refused reservation even with `ready` eligibility. Ignoring opt-out at
+projection time failed `late completion preserves opt-out after compaction`.
+This tests the persisted policy, not remote authentication or live delivery.
+The script links installed dependencies and does not install or change them;
+the link is not a read-only mount.
+
 ## Reproduce
 
 From the repository root with existing dependencies, build first: packaging
@@ -86,7 +103,6 @@ The model IDs changed on the real worker, but both use the same deterministic
 provider. This proves context cutting and continuation of the same workspace,
 not model quality, summary fidelity, or the effective thinking level. Restart
 was a graceful in-process test-server close/reopen with real worker processes,
-not host outage, crash recovery or a live deployment. No remote execution,
-outcome publication or delivery was attempted; this test asserts the persisted
-notification **choice**, not the delivery of a notification. No full workspace
-unit/browser suites or CI ran.
+not host outage, crash recovery or a live deployment. No remote execution or delivery was attempted. The initial Artemis proof
+asserted only the persisted notification choice; the Phobos extension above
+adds a local synthetic outcome. No CI result is implied.

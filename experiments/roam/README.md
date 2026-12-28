@@ -178,6 +178,13 @@ destination adapter and required worker fence belong only to this test. Never
 install them in a shared server. The separate physical trial uses real mDNS;
 the loopback test uses a synthetic current discovery record.
 
+### Model and compaction continuity
+
+`ROAM_MODULES=/absolute/path/to/stock/node_modules bash experiments/roam/test-continuity.sh`
+checks the same origin through a model switch, manual compaction and restart,
+then verifies a late synthetic completion respects notification-only mode.
+See [evidence and scope](../../tasks/roam-m71-continuity.md).
+
 ### Nine-hour cold interval (opt in)
 
 From the same isolated built checkout, use

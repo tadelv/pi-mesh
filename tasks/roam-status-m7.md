@@ -1,0 +1,36 @@
+# M7 investigation: how does the delegator learn the outcome?
+
+Agreed M7 scope, not a wire change. In the first M6 delegation Artemis's Pi process was alive for nine hours after the turn ended with an architectural blocker. `process.list` was correct but it could not answer the operator's question.
+
+## Delivery plan
+
+The originating Roam conversation owns its delegation records, not the current model, browser or worker. The destination remains authoritative for execution. A conversation reopening after a week must be able to show its own work without reconstructing relationships from chat history or matching project names.
+
+1. **M7.1 — Persistent relationships.** Record the originating conversation, delegation and attempt IDs, verified destination, returned session and job references, and continuation choice. Preserve the relationship through compaction, model switches and restart. An unrelated conversation must not inherit it.
+2. **M7.2 — Execution and control.** Prove one authorized start and correlated result, scoped approval, steer, abort and terminal stop against the exact destination. A relationship never grants control.
+3. **M7.3 — Live status.** Observe activity and freshness separately from worker lifetime and task outcome. Mark disconnected observations stale.
+4. **M7.4 — Actionable outcomes.** Deliver completion, failure and decision requests to the correct origin, including when the remote process remains alive.
+5. **M7.5 — Continuation and recovery.** Apply ADR 0038, reconcile missed events and prevent repeated actions after reconnect.
+6. **M7.6 — Native Roam panel.** Show this conversation's delegations on desktop and phone, with destination, assignment, status, last observation and available actions. Open the owning host rather than mirroring transcripts. Recheck permissions for every action.
+7. **M7.7 — Multi-host acceptance.** Run the proofs below across hosts, including the original overnight blocker scenario. Verify the panel and agent agree after reconnect without manual SSH or transcript inspection.
+
+## Separate the facts
+
+- Host reachability and freshness: record the last confirmed observation. A disconnect makes live state stale, not failed. Silence is not evidence of a stall.
+- Session and worker: a reachable Roam session can have a retired worker. A worker can be running with no active turn. Reading status must not wake it.
+- Turn: active, waiting on a known request, settled, aborted or failed, based on host events. Settlement is not success. Never infer a decision request from elapsed time or classify free text as an authoritative result.
+- Delegation: bind the verified destination, delegation ID, session and accepted attempt to its actual turn(s). Require an explicit outcome or input request from that work. A settled turn without one should surface as needing review, not silently report completion. A later unrelated chat must not resolve the delegation.
+
+## Existing evidence to evaluate
+
+`docs/PROTOCOL.md`: `mesh.watch` provides inventory snapshots and changes; `session.stream` live replay is bounded. `session.status` is model/usage, not completion. ADR 0032 queue revisions are volatile, paired-owner only, and include aborts. Existing A2A tasks expire after 15 minutes and do not survive restart. Do not expose confidential queues, rely on a live subscriber, or silently change existing task semantics.
+
+## Proposed proof before choosing a wire contract
+
+1. Trace Pi RPC and Roam separately for acceptance, busy, pending question, normal settlement, abort, crash and idle retirement. Identify exact durable records and their correlation to the initiating request. Verify which facts can be read with no worker. Report missing evidence explicitly.
+2. Evaluate standard A2A task states/events for live notification plus an authorized destination snapshot reconstructed from existing append-only records, not an agent database. On reconnect reconcile against that snapshot and deduplicate by delegation, attempt and revision. If history cannot prove an outcome, return unknown. Never retry execution to recover status.
+3. Deliver completion, decision needed and failure to the originating conversation, including after offline periods. Apply [ADR 0038](../docs/adr/0038-delegation-continuation.md): automatic continuation by default for new Roam delegations, with explicit per-delegation notification-only opt-out. Check recipient permission again at delivery. No transcript or result in swarm-wide presence.
+4. Test a nine-hour disconnect, dropped final event, duplicate/out-of-order notification, restart on either host, closed grant, two delegations sharing one session, unrelated chat, stale result from a previous attempt, and an alive worker after a blocked turn. Require one visible actionable notification per distinct transition after reconciliation.
+5. Test the default and opt-out across idle, busy, explicitly stopped and reconnected origins. Prove one follow-up for a current actionable outcome by default, none for opt-out, stale outcomes or repeated progress, and no bypass of human approval.
+
+Open an ADR for any gap before implementing. Keep M6 limited to federation.

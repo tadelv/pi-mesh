@@ -303,7 +303,13 @@ type RemoteStatus = {
     main: string;
     worker: string;
     remaining: number;
-    runs: { id: string; state: string; activity: number; started: number }[];
+    runs: {
+      id: string;
+      state: string;
+      activity: number;
+      started: number;
+      warnings: string[];
+    }[];
   }[];
 };
 function remoteState(
@@ -329,6 +335,9 @@ function remoteState(
               {run.activity
                 ? new Date(run.activity).toLocaleString()
                 : "no entry reported"}
+              {run.warnings.map((w) => (
+                <p key={w}>At source snapshot: {w}</p>
+              ))}
             </li>
           ))}
         </ul>

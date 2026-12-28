@@ -311,3 +311,20 @@ Phobos private staged copy `/tmp/m6x.lzrIUS/night60/`, `overnight.log` and
 17:27:38.053 UTC. Earliest recovery 2026-12-29 02:27:38.053 UTC. This is a
 local two-store controller outage, not a physical network partition or a
 nine-hour live worker. A shortened scratch smoke run is not timed evidence.
+
+## ADR 0061 — remote snapshot advisories
+
+The new observer read requests v2. Legacy reads retain the exact v1 shape;
+legacy publishers remain visible without elapsed warnings. A real intercom
+case caught the local wire key allowlist rejecting `observedAt`. The agent
+now validates the optional sibling, with plugin publication defaulting to v1
+until the operator opts in. No duplicate publication or new control grant.
+
+The packaged observer verified an actual owner timestamp and carried two
+synthetic busy rows through the pinned transport and private projection:
+only long for one, only stale for the other. The source worker stayed asleep.
+Unit tests checked ±24 h skew, threshold equality and +1 ms, invalid timing,
+legacy negotiation, expiry, generation and failure boundaries. Substituting
+receiver time and allowing fallback on denial each failed a named clause.
+Both packaged cases and the expanded observer case passed. This is not a
+physical clock-skew experiment or evidence of live budget/failure tracking.

@@ -276,6 +276,7 @@ export default defineFacet((host) => {
                         : 0,
                   })),
                 },
+                observed,
                 active,
               )
             : false;

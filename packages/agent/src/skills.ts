@@ -1770,7 +1770,7 @@ export function createSkillRegistry(
         ErrorCode.UnknownSession,
         "Report export unavailable",
       );
-    reports.publish(endpoint, binding, input.report);
+    reports.publish(endpoint, binding, input.report, input.observedAt);
     return { published: true };
   });
   skills.register("roam.observe", async (input) => {
@@ -1779,7 +1779,11 @@ export function createSkillRegistry(
         ErrorCode.Unauthorized,
         "Observer profile required",
       );
-    return { observations: reports.read(await liveEpoch()) };
+    const v2 = input.version === 2;
+    return {
+      ...(v2 ? { version: 2 } : {}),
+      observations: reports.read(await liveEpoch(), v2 ? 2 : 1),
+    };
   });
   const returns = new RoamReturns(presence);
   const roamId = (value: string) =>

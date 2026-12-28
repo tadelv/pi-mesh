@@ -1491,6 +1491,46 @@ describe("ADR 0023 intercom as a local channel", () => {
           },
         ],
       });
+      const timed = () =>
+        sendSkill(observer, "roam.observe", { version: 2 }, watchOpts);
+      expect(
+        await timed(),
+        "legacy publication has no source timestamp",
+      ).toEqual({
+        version: 2,
+        observations: [
+          {
+            endpoint: target.id,
+            session: sessionId,
+            ageMs: expect.any(Number),
+            report: publication.report,
+          },
+        ],
+      });
+      expect(
+        (await local("roam.report", { ...publication, observedAt: 1000 }))
+          .parsed.error,
+      ).toBeUndefined();
+      expect(
+        await timed(),
+        "explicit v2 receives the source timestamp",
+      ).toMatchObject({
+        version: 2,
+        observations: [{ observedAt: 1000, report: publication.report }],
+      });
+      expect(
+        await observe(),
+        "v1 has no extra fields after v2 publication",
+      ).toEqual({
+        observations: [
+          {
+            endpoint: target.id,
+            session: sessionId,
+            ageMs: expect.any(Number),
+            report: publication.report,
+          },
+        ],
+      });
       expect(
         server.agentCard().skills.filter((x) => x.id.startsWith("roam.")),
         "no observer capabilities on LAN",

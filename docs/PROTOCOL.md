@@ -1405,3 +1405,15 @@ and `state: "confirmed"` for either choice. No echoed choice, handle or text.
 As in ADR 0055: `-32100` unavailable profile/adapter, `-32602` invalid input,
 `-32102` execution denied, `-32603` unknown after dispatch; never resend an
 uncertain answer. No remote pending listing or production permission changes.
+
+### Observer source time (ADR 0061)
+
+`roam.report` optionally adds `observedAt` beside `report` (positive safe
+integer epoch milliseconds ≤ 8640000000000000). The exact v1 report shape
+and `{}` observer response above stay unchanged. `roam.observe` also accepts
+exactly `{version:2}` and returns `{version:2, observations:[...]}`. Rows
+have the v1 fields and optional `observedAt` from publication. Absence means
+no source clock evidence. Only `-32602` on the versioned read permits one
+freshly signed v1 read, never a fallback for malformed results or refused
+authority. No new method or advertisement. The receiver uses monotonic age
+for expiry, source time for snapshot advisories and neither for outcomes.

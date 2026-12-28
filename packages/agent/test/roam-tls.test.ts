@@ -231,10 +231,16 @@ describe("Roam TLS binding", () => {
       ).resolves.toMatchObject({ body: restricted });
       const client = await outbound(watch);
       await handshake(client.peer, client.opts);
-      for (const extra of [{ _observer: true }, { target: "other" }])
+      for (const extra of [
+        { _observer: true },
+        { target: "other" },
+        { version: 1 },
+        { version: "2" },
+        { version: 2, other: true },
+      ])
         await expect(
           sendSkill(client.peer, "roam.observe", extra, client.opts),
-          "only empty input accepted on observer",
+          "only exact supported versions accepted on observer",
         ).rejects.toMatchObject({ code: -32602 });
     } finally {
       await server.stop();

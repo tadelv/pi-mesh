@@ -184,3 +184,13 @@ starts fresh processes for recovery and duplicate suppression. Keep the
 private test tree and dependencies unchanged. Sleep may lengthen the wait.
 Check the elapsed diagnostic, one completed case and exit code; the start
 line alone is not evidence of recovery. The ordinary suite has no long wait.
+
+### Shared snapshot timing (ADR 0061)
+
+The optional observer binding still requires `observerTlsConfig`, a separately
+configured observer agent and an explicit owner share. Leave
+`observerReportVersion` unset with old local agents. Only after the local
+agent supports ADR 0061, set `observerReportVersion: 2` in the disposable
+plugin config to include the source observation time. No automatic retry of
+a failed publication. Legacy remote reports remain visible without elapsed
+time warnings. The private Overseer contract is now v6; navigation stays v1.

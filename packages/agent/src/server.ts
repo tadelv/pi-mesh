@@ -1233,9 +1233,17 @@ export class HttpAgentServer implements AgentServer {
         (!call.input ||
           typeof call.input !== "object" ||
           Array.isArray(call.input) ||
-          Object.keys(call.input).length !== 0)
+          (Object.keys(call.input).length !== 0 &&
+            !(
+              Object.keys(call.input).length === 1 &&
+              Object.hasOwn(call.input, "version") &&
+              objectParams(call.input).version === 2
+            )))
       )
-        throw new PiMeshError(-32602, "roam.observe requires an empty object");
+        throw new PiMeshError(
+          -32602,
+          "roam.observe requires {} or {version:2}",
+        );
       if (
         remoteTls &&
         !observer &&
@@ -1270,7 +1278,7 @@ export class HttpAgentServer implements AgentServer {
         ) {
           const allowed =
             call.skill === "roam.report"
-              ? ["endpoint_id", "instance_id", "report"]
+              ? ["endpoint_id", "instance_id", "report", "observedAt"]
               : call.skill === "session.presence"
                 ? ["action", "session_id", "instance_id", "broker", "roam"]
                 : call.skill === "intercom.return"

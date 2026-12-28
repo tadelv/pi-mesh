@@ -431,6 +431,7 @@ async function setConfig(host, other, side) {
       agentPort: host.peer.port,
       roamTlsConfig: host.tlsFile,
       observerTlsConfig: host.observerFile,
+      observerReportVersion: 2,
       secondarySocket: host.socket,
       identityFile: join(host.dir, "identity"),
       swarmKeyFile: join(host.dir, "key"),
@@ -905,6 +906,60 @@ test(
         [],
         "no worker demanded for observation",
       );
+      // Feed a controlled remote clock through the real mTLS, roster join and
+      // packaged owner contract. The source worker itself remains asleep.
+      const { RunReports } = await import(
+        new URL("./roam-observer.js", pathToFileURL(M6_AGENT_MODULE))
+      );
+      const originalRead = RunReports.prototype.read;
+      let version, stamp;
+      try {
+        RunReports.prototype.read = function (epoch, v) {
+          version = v;
+          return originalRead.call(this, epoch, v).map((row) => {
+            stamp = row.observedAt;
+            const now = 100000000;
+            return {
+              ...row,
+              observedAt: now,
+              report: {
+                main: "1",
+                worker: "running",
+                runs: [
+                  {
+                    id: "1",
+                    state: "busy",
+                    started: now - 1800001,
+                    activity: now - 1,
+                  },
+                  {
+                    id: "2",
+                    state: "busy",
+                    started: now - 300001,
+                    activity: now - 300001,
+                  },
+                ],
+              },
+            };
+          });
+        };
+        const synthetic = await observeB();
+        assert.equal(version, 2, "packaged observer explicitly selects v2");
+        assert.ok(
+          Number.isSafeInteger(stamp) && stamp > 0,
+          "publisher supplied the source observation timestamp",
+        );
+        const runs = synthetic.rows[0].runs;
+        assert.deepEqual(
+          runs.map((r) => r.warnings.length),
+          [1, 1],
+          "only source clock thresholds apply across the packaged bridge",
+        );
+        assert.match(runs[0].warnings[0], /Long run/);
+        assert.match(runs[1].warnings[0], /does not prove a stall/);
+      } finally {
+        RunReports.prototype.read = originalRead;
+      }
       for (const [label, code] of [
         ["wrong-version", schema.replace("version: 1", "version: 2")],
         ["absent-provider", schema.replace('"navigation"', '"absent"')],

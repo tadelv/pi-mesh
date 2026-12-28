@@ -144,7 +144,16 @@ export class Bridge {
       config.observerTlsConfig === undefined
         ? undefined
         : path(config.observerTlsConfig);
-    return { agent, broker, origins, local, options, tlsFile, observerFile };
+    return {
+      agent,
+      broker,
+      origins,
+      local,
+      options,
+      tlsFile,
+      observerFile,
+      sourceTime: config.observerReportVersion === 2,
+    };
   }
 
   private ready() {
@@ -457,7 +466,12 @@ export class Bridge {
     }
   }
 
-  async publish(session: SessionId, report: unknown, current: () => void) {
+  async publish(
+    session: SessionId,
+    report: unknown,
+    observedAt: number,
+    current: () => void,
+  ) {
     const active = this.guard(session, current);
     const entry = this.exports.get(session)!;
     const config = await this.ready();
@@ -471,6 +485,7 @@ export class Bridge {
           endpoint_id: entry.endpoint,
           instance_id: entry.instance,
           report: agent.parseRunReport(report),
+          ...(config.sourceTime ? { observedAt } : {}),
         },
         config.options,
       ),
@@ -490,14 +505,12 @@ export class Bridge {
         await agent.handshake(peer, options);
         active();
         const start = performance.now();
-        const values = record(
-          await agent.sendSkill(peer, "roam.observe", {}, options),
-        )?.observations;
-        if (!Array.isArray(values) || values.length > 128)
-          throw new Error("Invalid status");
+        const values = await agent.observationRows((input) => {
+          active();
+          return agent.sendSkill(peer, "roam.observe", input, options);
+        });
         const seen = new Set<string>();
-        const rows = values.flatMap((value) => {
-          const v = record(value);
+        const rows = values.flatMap((v) => {
           if (
             !v ||
             !uuid(v.session) ||
@@ -510,7 +523,7 @@ export class Bridge {
           seen.add(v.session);
           if (typeof v.endpoint !== "string")
             throw new Error("No observation endpoint");
-          const report = agent.parseRunReport(v.report);
+          const report = v.report;
           const expires = start + 15000 - v.ageMs;
           return [
             {
@@ -519,7 +532,8 @@ export class Bridge {
               expires,
               worker: report.worker,
               main: report.main,
-              runs: report.runs,
+              report,
+              observedAt: v.observedAt,
             },
           ];
         });
@@ -540,12 +554,19 @@ export class Bridge {
       return {
         peer,
         available: !!host && !!nav,
-        rows: (host?.rows ?? []).flatMap(({ expires, endpoint, ...r }) =>
-          nav?.rows.some(
-            (row) => row.session === r.session && row.id === endpoint,
-          ) && expires > now + 1
-            ? [{ ...r, remaining: Math.floor(expires - now) }]
-            : [],
+        rows: (host?.rows ?? []).flatMap(
+          ({ expires, endpoint, report, observedAt, ...r }) =>
+            nav?.rows.some(
+              (row) => row.session === r.session && row.id === endpoint,
+            ) && expires > now + 1
+              ? [
+                  {
+                    ...r,
+                    runs: agent.observedRuns(report, observedAt),
+                    remaining: Math.floor(expires - now),
+                  },
+                ]
+              : [],
         ),
       };
     });
@@ -854,35 +875,4 @@ export class Bridge {
   }
 }
 
-// Only the two supported time observations are supplied. No synthetic cost,
-// token count, session file, failure streak or action policy.
-export function activityWarnings(
-  id: string,
-  startedAt: number,
-  lastActivity: number,
-  now: number,
-) {
-  if (startedAt <= 0 || startedAt > now) return [];
-  const lastUpdate = Math.max(startedAt, lastActivity);
-  return agent
-    .evaluateRules(
-      [
-        {
-          runId: id,
-          runDir: "",
-          state: "running",
-          startedAt,
-          lastUpdate,
-          statusAgeMs: Math.max(0, now - lastUpdate),
-          steps: [],
-        },
-      ],
-      agent.DEFAULT_RULES,
-      now,
-    )
-    .map((f) =>
-      f.rule === "run-stale"
-        ? `Check activity: latest entry ${Math.floor((now - lastUpdate) / 60000)} min ago. This does not prove a stall.`
-        : f.summary,
-    );
-}
+export const activityWarnings = agent.activityWarnings;

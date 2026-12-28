@@ -156,3 +156,33 @@ and Artemis `01a2bdce-1fb1-731b-a751-89b351630992`. In both directions:
 4. After final withdrawal and another 6 s all four brokers responded. Both
    trials exited 0 on both hosts. This covers positive acceptance and explicit
    return, not a dropped LAN acknowledgment or a live deployment.
+
+## Cold controllers on two physical Macs (`b9cae94`)
+
+Phobos → Artemis, three **independent Node processes on each host** in
+sequence per trial. Each generation closed both servers cleanly and both
+processes exited 0 before advancing. New agent, multicast discovery, private
+swarm key, CA, certificate pins and listener ports each generation, same
+peer IDs and original stock disposable Roam data, projects and plugins.
+No live services changed. SSH staged and coordinated fixtures, including
+passing the newly reconstructed acceptance to the destination operator;
+placement and authorized outcome reads crossed native LAN mTLS.
+
+| Receipt after real handoff | Attempt | Original Artemis decision | Phobos notification |
+| --- | --- | --- | --- |
+| withheld | `01a2bdd0-ddcf-76f6-8b26-12de52f6bdb6` | `01a2bdd0-e629-7174-ab09-ef4224ade6d6` | `01a2bdd0-f2c0-7369-bfd8-01431aa12a72` |
+| returned | `01a2bdd1-0de1-708d-a8c7-00ac2c48eff6` | `01a2bdd1-15ab-7674-87f4-0b080627eaf8` | `01a2bdd1-220e-7377-aa71-87ec8296d005` |
+
+1. Seed: one actual scripted destination worker and verified submission `8`.
+   Phobos bound the placement, with no worker start. The controller retained
+   the original decision for comparison only, not as recovery input.
+2. Reopen: Phobos reconstructed the tuple from Chord. No placement policy
+   enabled. Unapproved read refused, fresh destination grant, exact original
+   decision, one fixed notice verified against its committed input, author,
+   request, answer and submission. No Artemis start. Losing the local handoff
+   acknowledgment left `unknown`; returning it recorded `accepted`.
+3. Reopen again: denied before a new grant, original decision and notification
+   IDs and dispositions unchanged, zero handoff calls, zero worker starts.
+
+These were short, clean process outages. They do not prove physical power
+loss, interrupted-turn recovery, an autonomous grant or a nine-hour outage.

@@ -51,3 +51,12 @@ default. A reply requires a verified return address and a new reverse grant
 check; until verified, select the exact recipient explicitly. Automatic
 continuation applies to delegation outcomes under ADR 0038, never recursively
 to replies. Include the [Overseer pane](roam-roadmap.md) in the M7 proofs.
+
+## Isolated hardware checkpoint
+
+See [the exact Phobos → Artemis trial](roam-m7-physical.md) and
+[the evidence and limits](roam-m7-evidence.md). Persistent origin records,
+preapproved placement, explicit decision projection and one restart-triggered
+follow-up now work together in the disposable fixture. M7 remains open:
+scoped control, real unattended scheduling and recovery, further decision
+transitions, native actions and the full multi-host matrix are not established.

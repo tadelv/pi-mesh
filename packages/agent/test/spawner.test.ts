@@ -12,7 +12,7 @@ import {
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ErrorCode } from "@pi-mesh/shared";
 import { JobManager } from "../src/jobs.js";
 import { createSkillRegistry } from "../src/skills.js";
@@ -237,8 +237,11 @@ describe("spawn policy primitives", () => {
         prompt: "exact initial prompt",
         _peerId: "peer",
       })) as { job_id: string };
-      expect(jobs.output(result.job_id)).toContain(
-        "prompt=exact initial prompt\n",
+      // The RPC acknowledgement on stdout does not order the stderr echo.
+      await vi.waitFor(() =>
+        expect(jobs.output(result.job_id)).toContain(
+          "prompt=exact initial prompt\n",
+        ),
       );
     } finally {
       await jobs.shutdown();

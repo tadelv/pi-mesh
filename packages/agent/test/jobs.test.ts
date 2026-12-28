@@ -2,7 +2,7 @@
 
 import { request } from "node:http";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ErrorCode } from "@pi-mesh/shared";
 import { AGENT_CARD_ROUTE } from "@pi-mesh/protocol";
 import {
@@ -329,10 +329,14 @@ describe("JobManager", () => {
     const running: Running[] = [];
     const jobs = new JobManager({
       spawnJob: realSpawner(running),
-      unacknowledgedTtlMs: 40,
+      unacknowledgedTtlMs: 250,
       logger: silentLogger,
     });
     const skills = new SkillRegistry();
+    // A disconnect before dispatch never tests the delivery deadline. Hold
+    // the response until the server has observed the real client disconnect.
+    let client: ReturnType<typeof request>;
+    let closed: Promise<void>;
     let started: ReturnType<JobManager["start"]> | undefined;
     skills.registerExecution("process.spawn", async (input) => {
       started = jobs.start({
@@ -341,7 +345,8 @@ describe("JobManager", () => {
         cwd: process.cwd(),
         name: "disconnect-test",
       });
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      client.destroy();
+      await closed;
       return { job_id: started.id, pid: started.pid };
     });
     const server = createAgentServer({
@@ -375,8 +380,11 @@ describe("JobManager", () => {
       body,
     });
     try {
-      await new Promise<void>((resolve, reject) => {
-        const client = request({
+      closed = new Promise<void>((resolve, reject) => {
+        server.server.once("request", (_req, res) =>
+          res.once("close", resolve),
+        );
+        client = request({
           host: "127.0.0.1",
           port: address.port,
           method: "POST",
@@ -392,12 +400,12 @@ describe("JobManager", () => {
             reject(error);
         });
         client.end(body);
-        setTimeout(() => {
-          client.destroy();
-          resolve();
-        }, 10);
       });
-      await new Promise((resolve) => setTimeout(resolve, 350));
+      await withDeadline(
+        closed,
+        1500,
+        "server-side response close after spawn",
+      );
       // A REAL liveness probe. The old assertion here was
       // `expect(() => process.kill(process.pid, 0)).not.toThrow()` - the server
       // runs inside this very process, so that line could never fail and proved
@@ -405,7 +413,11 @@ describe("JobManager", () => {
       // the server is still serving requests.
       await expect(cardStatus(address.port)).resolves.toBe(200);
       expect(started).toBeDefined();
-      assertGone(started!.pid!);
+      expect(
+        jobs.get(started!.id)?.acknowledged,
+        "disconnected result must not be acknowledged",
+      ).toBe(false);
+      await vi.waitFor(() => assertGone(started!.pid!), { timeout: 2000 });
     } finally {
       await server.stop();
       await jobs.shutdown();

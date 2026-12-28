@@ -72,6 +72,10 @@ export const Placement = fixture.remote("placement", {
       obj({ attempt: str(), submission: str(), conversation: ConversationKey }),
       str(),
     ),
+    probeDemand: method(
+      obj({ subscribe: bool() }),
+      obj({ observed: bool(), activity: str() }),
+    ),
     holding: method(obj({}), bool()),
     audit: method(
       obj({ conversation: ConversationKey }),

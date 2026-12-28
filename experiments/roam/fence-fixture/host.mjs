@@ -36,7 +36,7 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 
 import { fixture, Authority, Seal } from "./contract.ts";
-export async function makeHost(t, authority, script, seal) {
+export async function makeHost(t, authority, script, seal, idleMs = 30000) {
   const dir = await mkdtemp(join(tmpdir(), "fence-"));
   let runtime;
   t.after(async () => {
@@ -82,7 +82,7 @@ export async function makeHost(t, authority, script, seal) {
     join(storeDir, "server.ts"),
     `import {defineFacet} from '@earendil-works/pi-roam/v1';import {serveAttemptStore} from './attempts.ts';export default defineFacet(serveAttemptStore);`,
   );
-  runtime = await openRuntime({ dir, storeDir }, authority, seal);
+  runtime = await openRuntime({ dir, storeDir }, authority, seal, idleMs);
   const { root, server } = runtime;
   const admin = await owner(server, c);
   const folder = await realpath(server.home);
@@ -215,7 +215,12 @@ function inspectSession(session) {
   };
   return inspect;
 }
-async function openRuntime({ dir, storeDir, dataDir }, authority, seal) {
+async function openRuntime(
+  { dir, storeDir, dataDir },
+  authority,
+  seal,
+  idleMs = 30000,
+) {
   let server;
   let runner;
   const starts = [];
@@ -253,7 +258,7 @@ async function openRuntime({ dir, storeDir, dataDir }, authority, seal) {
       ...(dataDir ? { dataDir } : {}),
       facets: [{ name: "test.fence-probe", facet }],
       plugins: [TEST_MODEL_PROVIDER, dir, storeDir],
-      idleMs: 30000,
+      idleMs,
     },
     c,
   );

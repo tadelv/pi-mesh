@@ -328,3 +328,14 @@ legacy negotiation, expiry, generation and failure boundaries. Substituting
 receiver time and allowing fallback on denial each failed a named clause.
 Both packaged cases and the expanded observer case passed. This is not a
 physical clock-skew experiment or evidence of live budget/failure tracking.
+
+## ADR 0062 — worker-local demand, not a budget projection
+
+A scratch paired root with and without a `SessionSpend` self-reference
+retired under the 500 ms idle setting. The committed paired case adds a live
+watch, checks the matching main conversation inside the worker, compares
+actual host activity during the probe and verifies natural retirement and no
+restart. Forcing a `WorkerBusy` contribution for the watch alone failed
+`idle retirement with subscription=true`. All 47 ordinary isolated cases
+passed, not including the separate overnight wait. No amounts were published;
+this is not evidence about the effect of worker-to-server reporting.

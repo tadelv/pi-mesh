@@ -338,3 +338,78 @@ for (const terminal of [true, false])
       assert.deepEqual(host.server.errors, []);
     },
   );
+
+test(
+  "ADR 0062 worker-local spend watch preserves activity and idle retirement",
+  { timeout: 30000 },
+  async (t) => {
+    const counts = [];
+    for (const subscribe of [false, true]) {
+      const host = await makeHost(
+        t,
+        async () => "task",
+        ["One answer"],
+        undefined,
+        500,
+      );
+      const { root, session, conversation } = host;
+      const probe = await root(async (ctx) => {
+        const attempt = randomUUID();
+        assert.equal(
+          await (
+            await ctx.get(Fence, {})
+          ).reserve(
+            { peer: randomUUID(), attempt, session, conversation },
+            ctx,
+          ),
+          true,
+        );
+        const placement = await ctx.get(Placement, { session });
+        await placement.place({ conversation, attempt }, ctx);
+        const proof = await placement.audit({ conversation }, ctx);
+        assert.equal(proof.answers, "1");
+        return placement.probeDemand({ subscribe }, ctx);
+      });
+      assert.equal(
+        probe.observed,
+        subscribe,
+        "positive control must see the actual main conversation through SessionSpend",
+      );
+      const activity = JSON.parse(probe.activity);
+      assert.ok(
+        activity.calls > 0,
+        "instrumentation measures a real worker call",
+      );
+      counts.push(activity);
+      assert.equal(
+        (await host.runner()).pids().length,
+        1,
+        "real original worker before idle",
+      );
+      for (let i = 0; i < 60 && (await host.runner()).pids().length; i++)
+        await wait(50);
+      assert.deepEqual(
+        (await host.runner()).pids(),
+        [],
+        `idle retirement with subscription=${subscribe}`,
+      );
+      assert.equal(
+        (await host.root(host.inspect)).turn,
+        "idle",
+        "settled turn remains idle",
+      );
+      await host.restart();
+      await wait(700);
+      assert.deepEqual(
+        host.starts,
+        [session],
+        "reading spend never restarts the worker",
+      );
+    }
+    assert.deepEqual(
+      counts[1],
+      counts[0],
+      "self-watch cannot add holds, calls, jobs or lingering work",
+    );
+  },
+);

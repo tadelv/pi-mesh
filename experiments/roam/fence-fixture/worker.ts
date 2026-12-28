@@ -2,6 +2,7 @@
 import type { Context } from "@earendil-works/pi-roam/v1";
 import {
   uuidv7,
+  untilAborted,
   allow,
   contribute,
   obj,
@@ -21,12 +22,69 @@ import {
   inputAuthor,
   conversationId,
 } from "@earendil-works/pi-roam/v1/harness";
-import { defineExtension, InboxDoc } from "@earendil-works/pi-roam/v1/worker";
+import { SessionSpend } from "@earendil-works/pi-roam/v1/sessions";
+import {
+  WorkerRuntime,
+  defineExtension,
+  InboxDoc,
+} from "@earendil-works/pi-roam/v1/worker";
 import { Claim, Placement, fixture } from "./contract.ts";
 
 // Disposable single-start worker only. Failed or uncertain placement consumes
 // the right to try; the stock harness is never called to recover the result.
 export default defineFacet((host) => {
+  // Test instrumentation, no cost values cross the worker boundary. The
+  // worker root outlives the original Placement call, including at idle.
+  function latch() {
+    let resolve!: (value: boolean) => void;
+    const promise = new Promise<boolean>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+  const demand = latch(),
+    measured = latch();
+  let requested = false;
+  contribute(host, fixture.id("spend-demand"), (self) => {
+    const runtime = self.registry(WorkerRuntime);
+    self.onLive(async (ctx) => {
+      const stopped = untilAborted(ctx);
+      const subscribe = await Promise.race([
+        demand.promise,
+        stopped.then(() => undefined),
+      ]);
+      if (subscribe === undefined) return;
+      const { host: worker, session } = runtime.value;
+      await worker.root(async (inner) => {
+        if (!subscribe) {
+          measured.resolve(false);
+          await untilAborted(inner);
+          return;
+        }
+        const hold = await inner.get(SessionSpend, { session });
+        if (!hold.spend) throw forbidden("Spend not admitted");
+        const watch = await hold.spend.watch(inner);
+        try {
+          watch.start(async () => {});
+          const snapshot = await until(
+            hold.spend,
+            (value) => value !== null,
+            inner,
+          );
+          measured.resolve(
+            !!snapshot?.conversations.some(
+              (row) =>
+                row.conversation === snapshot.main &&
+                conversationId(snapshot.main) === admitted,
+            ),
+          );
+          await untilAborted(inner);
+        } finally {
+          await watch.stop();
+        }
+      }, ctx);
+    });
+  });
   let pending:
     | { handle: string; deadline: number; apply: (value: boolean) => void }
     | undefined;
@@ -174,6 +232,7 @@ export default defineFacet((host) => {
   host.serve(
     Placement,
     ({ session }, _principal, _admitted, self) => {
+      const runtime = self.registry(WorkerRuntime);
       const harness = self.registry(SessionHarness),
         settings = self.registry(SessionSettings);
 
@@ -206,6 +265,19 @@ export default defineFacet((host) => {
         verifyAbort: async (turn, ctx) => {
           if (!aborted) throw forbidden("Not admitted");
           return aborted(turn, ctx);
+        },
+        probeDemand: async ({ subscribe }) => {
+          if (requested || !admitted)
+            throw forbidden("Only on the original disposable task");
+          requested = true;
+          demand.resolve(subscribe);
+          const observed = await measured.promise;
+          const { references, calls, jobs, lingering } =
+            runtime.value.host.activity.value;
+          return {
+            observed,
+            activity: JSON.stringify({ references, calls, jobs, lingering }),
+          };
         },
         holding: async () => holding,
         audit: async ({ conversation }, ctx) => {

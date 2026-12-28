@@ -124,3 +124,35 @@ mTLS bindings for the same peer refused the second, including after shutdown
 of the first. Removing the generation check failed the parallel-listener
 assertion. Replacing the pending grant, losing the worker generation and
 crossing the deadline also have discriminating local tests.
+
+## Post-canary M6 improvements on two Macs (`8d73c4c`)
+
+Two new isolated trials used the packaged plugin in stock Roam test servers,
+two stock private Intercom brokers per Mac, ADR 0042 holders, an isolated
+built agent on each side and fresh per-trial identities. Remote discovery was
+multicast; separate pinned relay and observer listeners used the same host
+certificate on distinct ports. Ordinary agent HTTP stayed on loopback. SSH
+staged and coordinated the trial only. No live plugin, browser access, system
+configuration, forwarding or production broker was needed.
+
+The stronger second run used Phobos `01a2bdce-20fc-76c7-adec-a15a5b39cb6e`
+and Artemis `01a2bdce-1fb1-731b-a751-89b351630992`. In both directions:
+
+1. List returned one matching peer and owner-host link. Closed chat policy
+   refused. Navigation did not imply observation. Explicit shares produced
+   the exact sleeping session with positive remaining lifetime. After 16 s
+   both hosts were still readable but the reports were gone. Re-share worked.
+   No worker started on either host during these checks.
+2. Withdrawal on both sides for 11 s left both brokers per Mac responsive.
+   Re-enabling exports did not restore old observations. The holder was in
+   process throughout; this does not prove cold-boot broker supervision.
+3. An authorized offer returned `accepted by Roam — no model response
+   confirmed`. Independent checks found the exact input once and the expected
+   numbered scripted answer with remote peer attribution. No unsolicited
+   return started a worker. The single owner-selected reply was accepted and
+   checked the same way. Both return lists were empty. Both workers retired
+   before the direction reversed. Two total starts per Mac, no extra session,
+   no job actions and no refused text in the checked histories.
+4. After final withdrawal and another 6 s all four brokers responded. Both
+   trials exited 0 on both hosts. This covers positive acceptance and explicit
+   return, not a dropped LAN acknowledgment or a live deployment.

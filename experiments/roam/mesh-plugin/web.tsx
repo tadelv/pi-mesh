@@ -266,6 +266,8 @@ type Report = {
   observed: string;
   more: boolean;
   moreNotifications: boolean;
+  nextAttempt?: string;
+  nextNotice?: string;
   notifications: {
     delegation: string;
     attempt: string;
@@ -358,6 +360,13 @@ function OverseerView({ session }: { session: SessionId }) {
     remote?: RemoteStatus[];
     checked?: number;
   }>();
+  type Pages = { attemptPage?: string; noticePage?: string };
+  const [pages, setPages] = useState<Pages>({});
+  const select = (selection: Pages) => {
+    setSnapshot(undefined);
+    setMessage("Reading recorded evidence…");
+    setPages(selection);
+  };
   const [sharing, setSharing] = useState("");
   const [message, setMessage] = useState("Checking session access…");
   const [refresh, setRefresh] = useState(0);
@@ -385,7 +394,7 @@ function OverseerView({ session }: { session: SessionId }) {
       try {
         const started = performance.now();
         const [local, pending, observation] = await Promise.all([
-          api.snapshot({}, ctx),
+          api.snapshot(pages, ctx),
           requests?.count({}, ctx).catch(() => undefined),
           // Remote unavailability must not invalidate an authorized local snapshot.
           api
@@ -458,11 +467,14 @@ function OverseerView({ session }: { session: SessionId }) {
       clear();
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [api, requests, refresh]);
+  }, [api, requests, refresh, pages]);
   return (
     <section aria-label="Mesh Overseer" style={{ overflowWrap: "anywhere" }}>
       <h3>Mesh Overseer</h3>
       <button onClick={() => setRefresh((n) => n + 1)}>Refresh status</button>
+      {(pages.attemptPage || pages.noticePage) && (
+        <button onClick={() => select({})}>Reset evidence pages</button>
+      )}
       {!snapshot ? (
         <p role="status">
           {status.kind === "ready" || status.kind === "loading"
@@ -558,7 +570,7 @@ function OverseerView({ session }: { session: SessionId }) {
                     </li>
                   ))}
                 </ul>
-                {snapshot.local.moreNotifications && (
+                {snapshot.local.moreNotifications && !pages.noticePage && (
                   <p>Showing only the first 50 notifications.</p>
                 )}
               </details>
@@ -609,8 +621,52 @@ function OverseerView({ session }: { session: SessionId }) {
                 )}
               </details>
             ))}
-            {snapshot.local.more && <p>Showing only the first 50 attempts.</p>}
+            {snapshot.local.more && !pages.attemptPage && (
+              <p>Showing only the first 50 attempts.</p>
+            )}
           </section>
+          <nav aria-label="Evidence pages">
+            {pages.attemptPage && (
+              <button
+                onClick={() =>
+                  select(
+                    pages.noticePage ? { noticePage: pages.noticePage } : {},
+                  )
+                }
+              >
+                First attempts
+              </button>
+            )}
+            {snapshot.local.nextAttempt && (
+              <button
+                onClick={() =>
+                  select({ ...pages, attemptPage: snapshot.local.nextAttempt! })
+                }
+              >
+                Next attempts
+              </button>
+            )}
+            {pages.noticePage && (
+              <button
+                onClick={() =>
+                  select(
+                    pages.attemptPage ? { attemptPage: pages.attemptPage } : {},
+                  )
+                }
+              >
+                First notifications
+              </button>
+            )}
+            {snapshot.local.nextNotice && (
+              <button
+                onClick={() =>
+                  select({ ...pages, noticePage: snapshot.local.nextNotice! })
+                }
+              >
+                Next notifications
+              </button>
+            )}
+          </nav>
           <section aria-label="Authorized navigation">
             <h4>Open on the owning host</h4>
             <p>

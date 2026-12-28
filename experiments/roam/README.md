@@ -193,4 +193,4 @@ configured observer agent and an explicit owner share. Leave
 agent supports ADR 0061, set `observerReportVersion: 2` in the disposable
 plugin config to include the source observation time. No automatic retry of
 a failed publication. Legacy remote reports remain visible without elapsed
-time warnings. The private Overseer contract is now v6; navigation stays v1.
+time warnings. The private Overseer contract is now v7 (ADR 0063); navigation stays v1.

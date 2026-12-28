@@ -97,3 +97,14 @@ lint, formatting, 910 workspace tests (4 skipped) and 33 browser tests.
 
 This is not a live action panel. Further work includes authority-preserving
 remote status, scope-aware paging and trusted controls under ADR 0046.
+
+## M7.6 private history paging — ADR 0063
+
+Private Overseer v7 now provides independent first/next navigation outside
+recorded evidence. The 52-attempt/51-notice Chromium fixture reached 2/50,
+2/1, 50/1 and 50/50 without turning records into links or actions. Owner
+reads refused exchanged and invented tokens, and a Viewer with a real token.
+A separate 51-attempt session exercised a valid second page, denied transfer
+between two sessions of the same owner, and rejected old tokens after Apply
+and restart. Removing the scope comparison failed the cross-session clause.
+Pages do not pin history or prove current remote status. No public API change.

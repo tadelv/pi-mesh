@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   BACKGROUND_CONTEXT,
@@ -159,12 +160,20 @@ export default defineFacet((host) => {
     }));
   });
 
+  const cursors = new Map<
+    string,
+    { scope: string; bridge: Bridge; after: string }
+  >();
   host.serve(
     MeshOverseer,
     ({ session }, principal, _admitted, self) => {
       const engine = self.registry(Engine);
       const runtime = self.registry(ServerRuntime);
-      const read = async (ctx: Ctx<PiRoamPrincipal>, share: boolean) => {
+      const read = async (
+        ctx: Ctx<PiRoamPrincipal>,
+        share: boolean,
+        selection: { attemptPage?: string; noticePage?: string } = {},
+      ) => {
         const check = () =>
           authorize(ctx, principal, session, engine.value, runtime.value);
         const { bridge, agentThing } = await check();
@@ -220,8 +229,50 @@ export default defineFacet((host) => {
                   return null;
                 return { originSessionId: session, conversationId: main };
               });
-          const page = await store?.list();
-          const notices = await store?.listNotifications();
+          const scope = (kind: "attempt" | "notice") =>
+            JSON.stringify([
+              callerKey(principal),
+              session,
+              agentThing,
+              main,
+              kind,
+            ]);
+          function cursor(
+            token: string | undefined,
+            kind: "attempt" | "notice",
+          ) {
+            if (token === undefined) return;
+            const row = cursors.get(token);
+            if (!row || row.scope !== scope(kind) || row.bridge !== bridge)
+              throw forbidden("Evidence page unavailable");
+            return row.after;
+          }
+          function remember(
+            after: string | undefined,
+            kind: "attempt" | "notice",
+          ) {
+            if (after === undefined) return {};
+            const key = scope(kind);
+            const field = kind === "attempt" ? "nextAttempt" : "nextNotice";
+            for (const [id, row] of cursors)
+              if (
+                row.scope === key &&
+                row.bridge === bridge &&
+                row.after === after
+              )
+                return { [field]: id };
+            if (cursors.size >= 512)
+              cursors.delete(cursors.keys().next().value!);
+            const id = randomUUID();
+            cursors.set(id, { scope: key, bridge, after });
+            return { [field]: id };
+          }
+          const page = await store?.list(
+            cursor(selection.attemptPage, "attempt"),
+          );
+          const notices = await store?.listNotifications(
+            cursor(selection.noticePage, "notice"),
+          );
           const notifications = (notices?.rows ?? []).map((row) => ({
             delegation: row.delegationId,
             attempt: row.attemptId,
@@ -282,6 +333,8 @@ export default defineFacet((host) => {
             : false;
           return {
             published,
+            ...remember(page?.next, "attempt"),
+            ...remember(notices?.next, "notice"),
             attempts,
             notifications,
             moreNotifications: notices?.next !== undefined,
@@ -296,27 +349,10 @@ export default defineFacet((host) => {
         }
       };
       return {
-        snapshot: async (_input, ctx) => {
-          const {
-            main,
-            worker,
-            runs,
-            observed,
-            attempts,
-            more,
-            notifications,
-            moreNotifications,
-          } = await read(ctx, false);
-          return {
-            main,
-            worker,
-            runs,
-            observed,
-            attempts,
-            more,
-            notifications,
-            moreNotifications,
-          };
+        snapshot: async (input, ctx) => {
+          const { published, ...snapshot } = await read(ctx, false, input);
+          if (published) throw forbidden("Unexpected share");
+          return snapshot;
         },
         share: async (_input, ctx) => (await read(ctx, true)).published,
         observe: async (_input, ctx) => {

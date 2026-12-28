@@ -365,32 +365,34 @@ async function fixture(closers, dataDir) {
     },
     c,
   );
-  const session = await roam.host.root(
-    async (ctx) =>
-      sessionOf(
-        (
-          await makeWorkspace(
-            await ctx.get(Things, {}),
-            SessionWorkspace,
-            {
-              workspace: project,
-              by,
-              name: "Same title",
-              input: {
-                shared: false,
-                model: {
-                  provider,
-                  model: ids.model("faux-1"),
-                  thinking: "off",
+  const anotherSession = () =>
+    roam.host.root(
+      async (ctx) =>
+        sessionOf(
+          (
+            await makeWorkspace(
+              await ctx.get(Things, {}),
+              SessionWorkspace,
+              {
+                workspace: project,
+                by,
+                name: "Same title",
+                input: {
+                  shared: false,
+                  model: {
+                    provider,
+                    model: ids.model("faux-1"),
+                    thinking: "off",
+                  },
                 },
               },
-            },
-            ctx,
-          )
-        ).workspace,
-      ),
-    c,
-  );
+              ctx,
+            )
+          ).workspace,
+        ),
+      c,
+    );
+  const session = await anotherSession();
   const sessions = () =>
     roam.host.root(async (ctx) => {
       const root = await (await ctx.get(Things, {})).pi({}, ctx);
@@ -416,6 +418,7 @@ async function fixture(closers, dataDir) {
     session,
     port: roam.port,
     runner,
+    anotherSession,
     sessions,
     starts,
     observeState: (observer) => {
@@ -523,6 +526,21 @@ async function browserLink(source, remote, history) {
       observations?.textContent.includes('run state not shared') && !observations.querySelector('a');
     })()`),
     );
+    for (const [label, attempts, notices] of [
+      ["Next attempts", 2, 50],
+      ["Next notifications", 2, 1],
+      ["First attempts", 50, 1],
+      ["First notifications", 50, 50],
+    ]) {
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('[aria-label="Evidence pages"] button')).find(b=>b.textContent===${JSON.stringify(label)}).click()`,
+      );
+      await untilClause(`${label} changes just its own evidence page`, () =>
+        page.evaluate(
+          `(()=>{const history=${recorded};return history?.querySelectorAll('[data-mesh-attempt]').length===${attempts}&&history.querySelectorAll('li').length===${notices}&&!history.querySelector('button,a')})()`,
+        ),
+      );
+    }
     await page.size(PHONE);
     await untilClause(
       "mobile pane keeps local observation and explicit host scope",
@@ -657,12 +675,17 @@ test(
         },
         c,
       );
-      const overseer = async (side, who = side.admin, method = "snapshot") => {
+      const overseer = async (
+        side,
+        who = side.admin,
+        method = "snapshot",
+        input = {},
+      ) => {
         const client = await side.roam.client(who, c);
         return client.root(
           async (ctx) =>
             (await ctx.get(MeshOverseer, { session: side.session }))[method](
-              {},
+              input,
               ctx,
             ),
           withAbortSignal(AbortSignal.timeout(3000), c),
@@ -852,6 +875,49 @@ test(
         assert.ok(
           evidence.more && evidence.moreNotifications,
           "each projection exceeds its own page",
+        );
+        const page = (input, who = source.admin) =>
+          overseer(source, who, "snapshot", input);
+        assert.ok(
+          evidence.nextAttempt && evidence.nextNotice,
+          "two different next tokens issued",
+        );
+        const last = await page({
+          attemptPage: evidence.nextAttempt,
+          noticePage: evidence.nextNotice,
+        });
+        assert.equal(last.attempts.length, 2, "last two attempts");
+        assert.equal(last.notifications.length, 1, "last notification");
+        for (const key of ["attempts", "notifications"])
+          assert.equal(
+            new Set([...evidence[key], ...last[key]].map((row) => row.attempt))
+              .size,
+            key === "attempts" ? 52 : 51,
+            `unique ${key} across pages`,
+          );
+        assert.ok(
+          !last.nextAttempt && !last.nextNotice,
+          "no continuation beyond last page",
+        );
+        for (const input of [
+          { attemptPage: evidence.nextNotice },
+          { noticePage: evidence.nextAttempt },
+          { attemptPage: randomUUID() },
+        ])
+          await assert.rejects(
+            page(input),
+            /Evidence page unavailable/i,
+            "mixed or invented page token must fail closed",
+          );
+        const other = await person(
+          source.roam,
+          { name: "Page viewer", in: [source.session], role: "viewer" },
+          c,
+        );
+        await assert.rejects(
+          page({ attemptPage: evidence.nextAttempt }, other),
+          /owner|forbidden/i,
+          "paging never confers owner rights",
         );
         const unmatched = evidence.notifications.find(
           (n) =>
@@ -1759,17 +1825,45 @@ test(
       const { attemptsForOrigin } = await import(
         pathToFileURL(join(process.env.M6_PLUGIN_ROOT, "attempts.ts"))
       );
-      async function snapshot() {
+      async function snapshot(session = side.session, input = {}) {
         const client = await server.client(side.admin, c);
         return client.root(
           async (ctx) =>
-            (await ctx.get(MeshOverseer, { session: side.session })).snapshot(
-              {},
-              ctx,
-            ),
+            (await ctx.get(MeshOverseer, { session })).snapshot(input, ctx),
           withAbortSignal(AbortSignal.timeout(3000), c),
         );
       }
+      const second = await side.anotherSession();
+      const otherMain = (await snapshot(second)).main;
+      await server.host.root(async (ctx) => {
+        const store = attemptsForOrigin(ctx, async () => ({
+          originSessionId: second,
+          conversationId: otherMain,
+        }));
+        for (let i = 0; i < 51; i++)
+          await store.create({
+            requestId: randomUUID(),
+            peerId: randomUUID(),
+            assignment: `Other session ${i}`,
+          });
+      }, c);
+      async function issued() {
+        const { nextAttempt } = await snapshot(second);
+        assert.ok(nextAttempt, "positive second session page");
+        const input = { attemptPage: nextAttempt };
+        assert.equal(
+          (await snapshot(second, input)).attempts.length,
+          1,
+          "real second session cursor works",
+        );
+        return input;
+      }
+      const originalPage = await issued();
+      await assert.rejects(
+        snapshot(side.session, originalPage),
+        /Evidence page unavailable/,
+        "cannot transplant cursor to another authorized session",
+      );
       const initial = await snapshot();
       assert.deepEqual(
         initial.attempts,
@@ -1998,10 +2092,22 @@ test(
         () => server.plugins.value.dirty.length > 0,
       );
       await server.apply(c);
+      await assert.rejects(
+        snapshot(second, originalPage),
+        /Evidence page unavailable/,
+        "Apply fences previous cursor",
+      );
+      const secondPage = await issued();
       await assertScope();
       assert.equal(await panel(), false, "reload clears participation");
       assert.equal(await panel(true), true, "reloaded plugin can export");
       server = await server.restart(c);
+      await assert.rejects(
+        snapshot(second, secondPage),
+        /Evidence page unavailable/,
+        "restart fences previous cursor",
+      );
+      await issued();
       await assertScope();
       assert.equal(await panel(), false, "restart clears participation");
       assert.equal(await panel(true), true, "restarted plugin can export");

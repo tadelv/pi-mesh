@@ -65,6 +65,15 @@ abort, terminal stop and approval scope. Test dropped replies, closed-gate
 restart, unattended requests and duplicate answers. A recent answer alone is
 not proof it belongs to a particular delegation.
 
+### Proposed alongside M7 or as a follow-up — Roam Overseer pane
+
+Roadmap only; not an M6 blocker. Reuse `packages/pi-overseer` and existing Mesh
+status and control capabilities rather than building a parallel monitoring system.
+
+- Show authorized live sessions and subagent runs across hosts. Distinguish an unavailable host from a reachable host with no active work.
+- Surface pending human decisions, possible stalls, repeated failures and budget warnings. Show why a run was flagged; silence alone does not prove a stall.
+- Preserve M6 opt-in. Navigate to eligible sessions through [ADR 0040’s read-only contract](../docs/adr/0040-roam-federation-boundary.md). Offer steer, interrupt and stop only through a separate control surface that rechecks authorization for the exact target and action. Visibility never grants control.
+
 ## M8 — Daily-driver trial and cutover decision
 
 Repeat the [M4 workflow](pi-pocket-roadmap.md#m4--daily-driver-trial) through

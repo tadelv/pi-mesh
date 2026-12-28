@@ -56,3 +56,16 @@ passed without disabling host checks. All test forwards were torn down.
    browser origins pinned independently. Do not repurpose the existing
    Traefik browser routes as agent routes. Confirm isolated broker ownership,
    plugin loading, rollback and opt-in defaults before any persistent install.
+
+## Corrected revision — `1ab92b6`
+
+Findings 1–3 above were addressed on Artemis. Phobos rebuilt the corrected
+revision and passed 41 targeted tests and the strengthened Chromium/terminal
+trial. The idle-retirement overlap is exercised by the local harness. The
+separate temporary SSH trial then passed on the two Macs with the corrected
+code: both live rosters, closed grants without wake, two directions of chat
+**after** retirement, each destination's attributed history, the Phobos pane,
+and refusal of the withdrawn Artemis endpoint. The fixture used scripted
+responses and manually populated registries. It was not a persistent fleet
+transport or a test of the actual desktop installations. Finding 4 remains
+open. No permanent tunnel or deployment was authorized by this test.

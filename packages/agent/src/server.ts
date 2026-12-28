@@ -1071,6 +1071,14 @@ export class HttpAgentServer implements AgentServer {
         throw restrictedTls();
       if (observer !== (call.skill === "roam.observe")) throw restrictedTls();
       if (
+        observer &&
+        (!call.input ||
+          typeof call.input !== "object" ||
+          Array.isArray(call.input) ||
+          Object.keys(call.input).length !== 0)
+      )
+        throw new PiMeshError(-32602, "roam.observe requires an empty object");
+      if (
         remoteTls &&
         !observer &&
         call.skill !== "intercom.list" &&

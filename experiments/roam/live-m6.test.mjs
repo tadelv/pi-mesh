@@ -764,7 +764,7 @@ test(
       );
       if (process.env.CHROMIUM_BIN) await browserLink(source, remote);
       const observeB = async () =>
-        (await overseer(source, source.admin, "observe")).find(
+        (await overseer(source, source.admin, "observe")).status.find(
           (h) => h.peer === b.peer.id,
         );
       assert.deepEqual(

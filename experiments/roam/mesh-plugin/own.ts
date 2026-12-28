@@ -45,7 +45,7 @@ export const MeshPanel = meshPlugin.remote("panel", {
 
 // Separate owner-only read contract. Navigation never exposes these reports.
 export const MeshOverseer = meshPlugin.remote("overseer", {
-  version: 3,
+  version: 4,
   hostAddress: () => Server(),
   params: { session: SessionId },
   admission: obj({}),
@@ -53,28 +53,39 @@ export const MeshOverseer = meshPlugin.remote("overseer", {
     share: method(obj({}), bool()),
     observe: method(
       obj({}),
-      arr(
-        obj({
-          peer: str(),
-          available: bool(),
-          rows: arr(
-            obj({
-              session: str(),
-              worker: str(),
-              main: str(),
-              remaining: int(),
-              runs: arr(
-                obj({
-                  id: str(),
-                  activity: int(),
-                  started: int(),
-                  state: str(),
-                }),
-              ),
-            }),
-          ),
-        }),
-      ),
+      obj({
+        hosts: arr(
+          obj({
+            peer: str(),
+            available: bool(),
+            sessions: arr(
+              obj({ session: SessionId, title: str(), href: opt(str()) }),
+            ),
+          }),
+        ),
+        status: arr(
+          obj({
+            peer: str(),
+            available: bool(),
+            rows: arr(
+              obj({
+                session: str(),
+                worker: str(),
+                main: str(),
+                remaining: int(),
+                runs: arr(
+                  obj({
+                    id: str(),
+                    activity: int(),
+                    started: int(),
+                    state: str(),
+                  }),
+                ),
+              }),
+            ),
+          }),
+        ),
+      }),
     ),
     snapshot: method(
       obj({}),

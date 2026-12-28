@@ -199,6 +199,47 @@ async function handshakeVerifyPayload(port: number, remote: boolean) {
 }
 
 describe("Roam TLS binding", () => {
+  it("keeps observer handshakes and streaming separate even for identical approved certificates", async () => {
+    const chat = await tempLoopbackPort(),
+      watch = await tempLoopbackPort();
+    const server = createAgentServer({
+      ...baseOptions,
+      roamTls: await serverConfig(chat),
+      roamObserverTls: await serverConfig(watch),
+    });
+    try {
+      await server.start();
+      for (const [from, to] of [
+        [chat, watch],
+        [watch, chat],
+      ] as const) {
+        const proof = await handshakeVerifyPayload(from, true);
+        expect(
+          (await tlsJson(to, credentials(), "/handshake/verify", proof)).status,
+          "a proof cannot cross observer/chat bindings",
+        ).toBe(401);
+        expect(
+          (await tlsJson(from, credentials(), "/handshake/verify", proof))
+            .status,
+          "correct profile accepts the same proof",
+        ).toBe(200);
+      }
+      const stream = wire("roam.observe", "message/stream");
+      await expect(
+        tlsJson(watch, credentials(), "/", stream, headers(stream)),
+        "observer rejects streams before dispatch",
+      ).resolves.toMatchObject({ body: restricted });
+      const client = await outbound(watch);
+      await handshake(client.peer, client.opts);
+      for (const extra of [{ _observer: true }, { target: "other" }])
+        await expect(
+          sendSkill(client.peer, "roam.observe", extra, client.opts),
+          "only empty input accepted on observer",
+        ).rejects.toMatchObject({ code: -32602 });
+    } finally {
+      await server.stop();
+    }
+  });
   it("applies the same narrow allowlist before any A2A method or skill dispatch", async () => {
     const { port, tlsPort, server } = await startPair();
     try {

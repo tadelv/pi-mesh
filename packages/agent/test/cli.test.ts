@@ -775,6 +775,46 @@ describe("agent CLI", () => {
       vi.stubEnv("PI_MESH_RUNS_TMP", home);
       vi.stubEnv("PI_CODING_AGENT_DIR", home);
       vi.stubEnv("PI_MESH_INTERCOM_SECONDARY_SOCKET", undefined);
+      const trial = {
+        ...captured.io,
+        bonjour,
+        createMdns: () => new InertMdns(),
+        identity,
+        swarmKey,
+      };
+      const startup = ["start", "--roam-tls-config", serverPath];
+      const observer = "PI_MESH_ROAM_OBSERVER_TLS_CONFIG";
+      vi.stubEnv(observer, serverPath);
+      await expect(
+        run(["start"], trial),
+        "observer requires an explicit M6 profile",
+      ).resolves.toBe(1);
+      expect(captured.read().stderr).toContain("Observer requires Roam TLS");
+      vi.stubEnv(observer, join(home, "absent.json"));
+      await expect(
+        run(startup, trial),
+        "invalid observer config prevents advertising",
+      ).resolves.toBe(1);
+      expect(captured.read().stderr).toContain("absent.json");
+      vi.stubEnv(observer, serverPath);
+      await expect(
+        run(startup, trial),
+        "observer port conflict must fail startup",
+      ).resolves.toBe(1);
+      expect(
+        captured.read().stderr,
+        "second bind fails after M6 starts",
+      ).toMatch(/EADDRINUSE|address already in use/i);
+      expect(
+        bonjour.published,
+        "no advertisement after failed binding",
+      ).toHaveLength(0);
+      await expect(
+        tlsJson(tlsPort, { ca, cert: client.cert, key: client.key }, "/"),
+        "failed observer startup closes earlier M6 listener",
+      ).rejects.toMatchObject({ code: "ECONNREFUSED" });
+      vi.stubEnv(observer, undefined);
+      // Same HTTP and M6 ports succeeding now also proves cleanup.
       running = run(["start", "--roam-tls-config", serverPath], {
         ...captured.io,
         bonjour,

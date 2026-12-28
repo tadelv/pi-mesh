@@ -330,11 +330,9 @@ function remoteState(
 function OverseerView({ session }: { session: SessionId }) {
   const status = useHeld(MeshOverseer, { session }, []);
   const inbox = useHeld(RequestInbox, {}, []);
-  const navigation = useHeld(MeshNavigation, { session }, []);
+
   const api = status.kind === "ready" ? status.held.plain : undefined;
   const requests = inbox.kind === "ready" ? inbox.held.plain : undefined;
-  const roster =
-    navigation.kind === "ready" ? navigation.held.plain : undefined;
   const [snapshot, setSnapshot] = useState<{
     local: Report;
     pending?: number;
@@ -365,13 +363,15 @@ function OverseerView({ session }: { session: SessionId }) {
       );
       try {
         const started = performance.now();
-        const [local, pending, hosts, remote] = await Promise.all([
+        const [local, pending, observation] = await Promise.all([
           api.snapshot({}, ctx),
           requests?.count({}, ctx).catch(() => undefined),
-          roster?.list({}, ctx).catch(() => undefined),
+
           api.observe({}, ctx).catch(() => undefined),
         ]);
         if (controller.signal.aborted || disposed) return;
+        const hosts = observation?.hosts,
+          remote = observation?.status;
         const elapsed = performance.now() - started;
         let lifetime = 15000;
         const fresh = remote?.map((h) => ({
@@ -416,7 +416,7 @@ function OverseerView({ session }: { session: SessionId }) {
       clear();
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [api, requests, roster, refresh]);
+  }, [api, requests, refresh]);
   return (
     <section aria-label="Mesh Overseer" style={{ overflowWrap: "anywhere" }}>
       <h3>Mesh Overseer</h3>

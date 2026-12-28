@@ -481,12 +481,11 @@ export class Bridge {
 
   async observe(session: SessionId, current: () => void) {
     const active = this.guard(session, current);
-    const { agent, peers, options, configured } = await this.peers(true);
-    const hosts = await this.roster(active);
+    const setup = await this.peers(true).catch(() => undefined);
+    if (!setup) return { hosts: await this.navigate(active), status: [] };
+    const { agent, peers, options, configured } = setup;
     const results = await Promise.allSettled(
       peers.map(async (peer) => {
-        const host = hosts.find((h) => h.peer === peer.id && h.available);
-        if (!host) throw new Error("No current roster");
         active();
         await agent.handshake(peer, options);
         active();
@@ -509,17 +508,14 @@ export class Bridge {
           )
             throw new Error("Ambiguous status");
           seen.add(v.session);
-          if (
-            !host.rows.some(
-              (r) => r.session === v.session && r.id === v.endpoint,
-            )
-          )
-            return [];
+          if (typeof v.endpoint !== "string")
+            throw new Error("No observation endpoint");
           const report = agent.parseRunReport(v.report);
           const expires = start + 15000 - v.ageMs;
           return [
             {
               session: v.session,
+              endpoint: v.endpoint,
               expires,
               worker: report.worker,
               main: report.main,
@@ -531,21 +527,29 @@ export class Bridge {
       }),
     );
     active();
+    // One final roster supplies both links and generation checks. Never
+    // attach an observation to a separately refreshed navigation snapshot.
+    const hosts = await this.roster(active);
+    active();
     const now = performance.now();
-    return configured.map((peer) => {
+    const status = configured.map((peer) => {
+      const nav = hosts.find((h) => h.peer === peer && h.available);
       const host = results.flatMap((r) =>
         r.status === "fulfilled" && r.value.peer === peer ? [r.value] : [],
       )[0];
       return {
         peer,
-        available: !!host,
-        rows: (host?.rows ?? []).flatMap(({ expires, ...r }) =>
-          expires > now + 1
+        available: !!host && !!nav,
+        rows: (host?.rows ?? []).flatMap(({ expires, endpoint, ...r }) =>
+          nav?.rows.some(
+            (row) => row.session === r.session && row.id === endpoint,
+          ) && expires > now + 1
             ? [{ ...r, remaining: Math.floor(expires - now) }]
             : [],
         ),
       };
     });
+    return { hosts: this.navigationFrom(hosts), status };
   }
 
   private async peers(observer = false) {
@@ -661,7 +665,10 @@ export class Bridge {
   }
 
   async navigate(current: () => void): Promise<NavigationHost[]> {
-    return (await this.roster(current)).map(({ peer, available, rows }) => ({
+    return this.navigationFrom(await this.roster(current));
+  }
+  private navigationFrom(hosts: Listing[]): NavigationHost[] {
+    return hosts.map(({ peer, available, rows }) => ({
       peer,
       available,
       sessions: rows.flatMap(({ session, name, href }) =>

@@ -955,8 +955,8 @@ test(
         }
         assert.match(
           await submitted,
-          /^unknown/,
-          "broker delivery is not an authoritative input receipt",
+          label === "admitted idle overlap" ? /^accepted by Roam/ : /^unknown/,
+          "only a successful current placement can earn a Roam receipt",
         );
         return { retiring, before };
       };
@@ -965,7 +965,7 @@ test(
         async () =>
           assert.match(
             await send("Chat after completed retirement"),
-            /^unknown/,
+            /^accepted by Roam/,
           ),
         () => send(text),
       );
@@ -1165,7 +1165,7 @@ test(
           id: sourceRow.id,
           text: "Reverse mesh positive control",
         }),
-        /^unknown/,
+        /^accepted by Roam/,
       );
       const control = (side, use) =>
         side.roam.host.root(

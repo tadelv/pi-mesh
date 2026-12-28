@@ -375,6 +375,7 @@ export class Bridge {
           local,
           "intercom.claim",
           {
+            want_ack: true,
             notice_id: notice,
             instance_id: entry.instance,
             endpoint_id: entry.endpoint,
@@ -391,13 +392,31 @@ export class Bridge {
         typeof sender.id !== "string"
       )
         return false;
-      return await this.deliver(
+      const placed = await this.deliver(
         entry.session,
         notice,
         answer.text,
         { kind: sender.kind, id: sender.id },
         () => this.live(entry),
       );
+      if (placed && this.live(entry) && uuid(answer.ack_token)) {
+        // ADR 0043: only the local agent sees the one-use proof. A failed
+        // acknowledgement never changes placement or causes another send.
+        await agent
+          .sendSkill(
+            local,
+            "intercom.ack",
+            {
+              notice_id: notice,
+              endpoint_id: entry.endpoint,
+              instance_id: entry.instance,
+              ack_token: answer.ack_token,
+            },
+            options,
+          )
+          .catch(() => undefined);
+      }
+      return placed;
     } finally {
       entry.notices.delete(notice);
     }
@@ -563,6 +582,12 @@ export class Bridge {
           options,
         ),
       );
+      if (
+        result?.delivery === "accepted" &&
+        result.injected === false &&
+        id.startsWith("pi-mesh-roam:")
+      )
+        return "accepted by Roam — no model response confirmed";
       if (result?.delivery === "delivered" || result?.delivery === "failed")
         return result.delivery;
     } catch (error) {

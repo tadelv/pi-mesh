@@ -111,3 +111,27 @@ The packaged two-server test passed. Independent scratch mutations failed at
 cross-profile proof rejection, wrong broker epoch, reply single-use, reply
 host mismatch and the exclusive ticket deadline. CLI tests cover missing M6,
 invalid observer config, second-bind failure, cleanup and no advertisement.
+
+## M7.4/5 — outbox to a disposable origin
+
+Artemis job `38ac9f60-8121-48cd-8da1-7f82f5eae56b`, session
+`01a2bd64-bd57-7032-9298-8aed14ec4d3a`, ended with an assistant stop and
+commit `a586a33`. Phobos fetched the three owned paths, reviewed the store,
+merged `fd243bc` and reran all eight stock cases. Removing the host epoch
+or the single-recheck condition separately failed the named restart and
+one-pre-submit-recheck clauses. Both packaged cases passed with the pane:
+a decision at two revisions appeared once, survived restart, remained pending
+and stayed invisible to the other conversation. The private snapshot is v5;
+public navigation is still v1.
+
+For the updated start-fence test copy `experiments/roam/mesh-plugin/` beside
+`experiments/roam/fence-fixture/` in the scratch directory as well. A synthetic
+verified input request now drives the actual Chord outbox, controller and a
+fresh origin worker. Busy deferred outside the inbox; ready reserved and
+rechecked before acquiring the worker. Stock Durable confirmed one submission
+of a fixed notice. In a second run the test intentionally lost that receipt.
+Both got a scripted answer; only the former recorded acceptance. The latter
+stayed unknown. Neither could issue another placement after server restart.
+This fixture supplies trusted eligibility and destination evidence, not a
+live adapter. It does not prove a stop race during submit or autonomous remote
+reconciliation. Neither the fixture nor the controller ships in the plugin.

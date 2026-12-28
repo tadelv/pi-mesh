@@ -46,7 +46,7 @@ export default defineFacet((host) => {
             conversation,
             {
               requestId,
-              text: "Only test input",
+              text: "A delegated attempt needs input.",
               author: {
                 kind: "plugin",
                 plugin: fixture.name,

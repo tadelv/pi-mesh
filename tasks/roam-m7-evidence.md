@@ -233,3 +233,14 @@ completion. Each failed its named assertion. Agent tree `5d1aa12`: recursive
 build, typecheck, lint, formatting, 909 workspace tests passed (4 skipped),
 33 browser tests, plugin typecheck and both packaged cases passed. No live
 installation or production control route was enabled.
+
+## ADR 0056 — bounded controller watch
+
+33 stock cases passed. The controller now opens a fresh store scope on each
+pass. One overlapping signal was refused per trial. Each automatic outcome
+encountered an injected busy observation before admission, then a real idle
+origin and one verified follow-up without another controller invocation.
+The busy observation is synthetic, not a simultaneous user turn. Opt-out
+finished in one pass without wake. Withdrawal stopped at the first refusal.
+A separate cancellation test interrupted eligibility before reservation.
+Neither an ambiguous read nor a lost delivery receipt is a retry signal.

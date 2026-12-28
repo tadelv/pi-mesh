@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/* global process, URL */
+/* global process, URL, AbortController */
 import { setTimeout as wait } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { makeHost } from "./fence-fixture/host.mjs";
 import { makeDestination } from "./fence-fixture/destination.mjs";
 import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
-import { reconcile } from "./fence-fixture/reconcile.ts";
+import { watchContinuation } from "./fence-fixture/reconcile.ts";
 import { Fence, Placement } from "./fence-fixture/contract.ts";
 
 // Stock Roam test installation + built agent. No default discovery or credentials.
@@ -232,62 +232,92 @@ for (const [kind, passive] of [
         return "ready";
       };
       let calls = 0;
-      const dispatch = () =>
-        use((store) =>
-          reconcile(store, scope, read, eligibility, async (offer) => {
-            calls++;
-            const grants = new Map([
-              ["A delegated attempt completed.", "completed"],
-              ["A delegated attempt failed.", "failed"],
-              ["A delegated attempt needs input.", "continuation"],
-            ]);
-            assert.ok(
-              grants.has(offer.notice),
-              "only fixed local notices may be placed",
-            );
-            offerForWorker = {
-              requestId: offer.requestId,
-              grant: grants.get(offer.notice),
-            };
-            return origin.root(async (ctx) => {
-              const target = {
-                session: offer.originSessionId,
-                conversation: offer.conversationId,
-                peer: destinationId,
-                attempt: offer.requestId,
-              };
-              assert.equal(
-                await (await ctx.get(Fence, {})).reserve(target, ctx),
-                true,
-              );
-              const placement = await ctx.get(Placement, {
-                session: target.session,
-              });
-              const request = {
-                conversation: target.conversation,
-                attempt: target.attempt,
-              };
-              const ack = await placement.place(request, ctx);
-              assert.equal(
-                ack.requestId,
-                `mesh.fence-fixture:${offer.requestId}`,
-              );
-              const proof = await placement.audit(
-                { conversation: target.conversation },
-                ctx,
-              );
-              assert.equal(proof.text, offer.notice);
-              assert.equal(proof.submissionId, ack.submissionId);
-              assert.equal(
-                proof.outcome,
-                "unknown",
-                "a follow-up cannot recursively report a decision",
-              );
-              return { ...ack, requestId: offer.requestId };
-            });
-          }),
+      const place = async (offer) => {
+        calls++;
+        const grants = new Map([
+          ["A delegated attempt completed.", "completed"],
+          ["A delegated attempt failed.", "failed"],
+          ["A delegated attempt needs input.", "continuation"],
+        ]);
+        assert.ok(
+          grants.has(offer.notice),
+          "only fixed local notices may be placed",
         );
-      assert.equal(await dispatch(), passive ? "not-reserved" : "accepted");
+        offerForWorker = {
+          requestId: offer.requestId,
+          grant: grants.get(offer.notice),
+        };
+        return origin.root(async (ctx) => {
+          const target = {
+            session: offer.originSessionId,
+            conversation: offer.conversationId,
+            peer: destinationId,
+            attempt: offer.requestId,
+          };
+          assert.equal(
+            await (await ctx.get(Fence, {})).reserve(target, ctx),
+            true,
+          );
+          const placement = await ctx.get(Placement, {
+            session: target.session,
+          });
+          const request = {
+            conversation: target.conversation,
+            attempt: target.attempt,
+          };
+          const ack = await placement.place(request, ctx);
+          assert.equal(ack.requestId, `mesh.fence-fixture:${offer.requestId}`);
+          const proof = await placement.audit(
+            { conversation: target.conversation },
+            ctx,
+          );
+          assert.equal(proof.text, offer.notice);
+          assert.equal(proof.submissionId, ack.submissionId);
+          assert.equal(
+            proof.outcome,
+            "unknown",
+            "a follow-up cannot recursively report a decision",
+          );
+          return { ...ack, requestId: offer.requestId };
+        });
+      };
+      let passes = 0;
+      const dispatch = (signal = new AbortController().signal) =>
+        watchContinuation(
+          (fn) => {
+            passes++;
+            return use(fn);
+          },
+          scope,
+          read,
+          async () => {
+            const actual = await eligibility();
+            if (actual === "ready" && passes === 1) return "busy"; // Controlled contention before worker admission.
+            if (passes === 2 && !passive) {
+              assert.equal(calls, 0, "busy pass did not submit");
+              assert.deepEqual(
+                origin.starts,
+                [],
+                "busy pass did not start a worker",
+              );
+            }
+            return actual;
+          },
+          place,
+          signal,
+        );
+      const running = dispatch();
+      assert.equal(
+        await dispatch(),
+        "running",
+        "overlapping signal must not start another pass",
+      );
+      assert.equal(await running, passive ? "not-reserved" : "accepted");
+      assert.equal(
+        passes,
+        passive ? 1 : 2,
+        "only verified busy retries without a human poll",
+      );
       const notices = await use((store) => store.listNotifications());
       assert.equal(notices.rows.length, 1);
       assert.equal(
@@ -303,11 +333,17 @@ for (const [kind, passive] of [
         passive ? [] : [origin.session],
         "only automatic notices wake an origin worker",
       );
+      const beforeDenial = passes;
       destination.revokeRead();
       await assert.rejects(
         dispatch(),
         /outcome unavailable/,
         "withdrawn read cannot expose a retained projection",
+      );
+      assert.equal(
+        passes,
+        beforeDenial + 1,
+        "read refusal ends watch without retry",
       );
       assert.deepEqual(
         (await destination.host.runner()).pids(),
@@ -393,3 +429,54 @@ for (const [operation, state] of [
       assert.deepEqual(host.starts, [host.session]);
     },
   );
+
+test("ADR 0056 cancellation before reservation leaves a pending notice and no handoff", async () => {
+  const scope = { originSessionId: randomUUID(), conversationId: randomUUID() };
+  const row = {
+    ...scope,
+    delegationId: randomUUID(),
+    attemptId: randomUUID(),
+    peerId: randomUUID(),
+    dispatch: "bound",
+    binding: { sessionId: randomUUID(), submissionId: "8" },
+  };
+  const cancel = new AbortController();
+  let reads = 0,
+    eligibility = 0;
+  const store = {
+    list: async () => ({ rows: [row] }),
+    reviseOutcome: async () => "applied",
+    listNotifications: async () => ({
+      rows: [{ ...row, requestId: "notice", state: "pending" }],
+    }),
+    reserveContinuation: async () =>
+      assert.fail("cancelled watch reserved a notice"),
+  };
+  const result = await watchContinuation(
+    (fn) => fn(store),
+    scope,
+    async () => {
+      reads++;
+      return {
+        ...row,
+        ...row.binding,
+        revision: 1,
+        outcome: { kind: "completed" },
+      };
+    },
+    async () => {
+      eligibility++;
+      cancel.abort();
+      return "ready";
+    },
+    async () => assert.fail("cancelled watch started work"),
+    cancel.signal,
+  );
+  assert.equal(result, "unverified");
+  assert.equal(reads, 2);
+  assert.equal(
+    eligibility,
+    1,
+    "cancellation happened during a real eligibility check",
+  );
+});

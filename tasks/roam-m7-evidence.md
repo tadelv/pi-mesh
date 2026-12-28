@@ -158,3 +158,21 @@ The two IDs and peer must all match; concurrent calls cannot consume the
 same approval. Revoke at claim: real worker present but zero durable inputs.
 Withdraw before dispatch: zero workers. Positive control: one expected input.
 This deliberately calls the adapter directly, not the agent transport.
+
+## ADR 0051 — destination outcome, no remote read yet
+
+The scripted stock model calls the isolated main-only `report_attempt` tool.
+An initial test produced a real failed tool result because a code-mode-only
+tool was called directly. The projection correctly stayed unknown. The test
+now explicitly enables only direct model calls. The controller resolves the
+placement receipt first, retaining that same worker route long enough to check
+its settled input/answer IDs, the single successful report call and matching
+result. Only a fixed projection is retained in Chord. A passive read after
+server restart returned the same decision ID without starting a worker.
+
+Ten isolated stock cases passed: both continuation exit modes; allowed,
+revoked and withdrawn destination; decision-like words and completion-like
+words alone, two conflicting calls (all three withheld); a completion call;
+a failure call despite success-like answer text. A reported success remains
+a claim to verify against artifacts. No real model, second decision, remote
+read, approval or live rollout is inferred.

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import {
   allow,
+  contribute,
+  obj,
+  oneOf,
   constant,
   defineFacet,
   deny,
@@ -8,6 +11,7 @@ import {
   until,
 } from "@earendil-works/pi-roam/v1";
 import {
+  HarnessPlugins,
   SessionHarness,
   SessionSettings,
 } from "@earendil-works/pi-roam/v1/worker/harness";
@@ -15,11 +19,53 @@ import {
   inputAuthor,
   conversationId,
 } from "@earendil-works/pi-roam/v1/harness";
+import { defineExtension } from "@earendil-works/pi-roam/v1/worker";
 import { Claim, Placement, fixture } from "./contract.ts";
 
 // Disposable single-start worker only. Failed or uncertain placement consumes
 // the right to try; the stock harness is never called to recover the result.
 export default defineFacet((host) => {
+  let admitted: number | undefined;
+  const reports: { id: string; kind: string }[] = [];
+  contribute(host, fixture.id("reporter"), (part) => {
+    part.contribute(HarnessPlugins, [
+      defineExtension({
+        name: fixture.id("report"),
+        tools: [
+          {
+            ...{ direct: true, scope: "main" },
+            name: "report_attempt",
+            callers: ["model"],
+            description: "Declare the isolated work outcome.",
+            parameters: obj({
+              kind: oneOf("completed", "failed", "input-required"),
+            }),
+            execute: async (args, api) => {
+              if (
+                !args ||
+                typeof args !== "object" ||
+                !("kind" in args) ||
+                typeof args.kind !== "string" ||
+                !["completed", "failed", "input-required"].includes(args.kind)
+              )
+                throw forbidden("Invalid report");
+              const kind = args.kind;
+              if (
+                !admitted ||
+                api.conversationId !== admitted ||
+                api.caller !== "model"
+              )
+                throw forbidden("Not this task");
+              reports.push({ id: api.callId, kind });
+              return {
+                output: [{ type: "text", text: "Recorded declaration" }],
+              };
+            },
+          },
+        ],
+      }),
+    ]);
+  });
   let proof:
     | ((
         context: import("@earendil-works/pi-roam/v1").Context,
@@ -51,6 +97,39 @@ export default defineFacet((host) => {
             const answers = page.items.filter(
               (e) => e.model?.[0]?.role === "assistant",
             );
+            const call = answers[1]?.model?.[0];
+            const tool =
+              call?.role === "assistant"
+                ? call.content.filter((c) => c.type === "toolCall")
+                : [];
+            const result = page.items
+              .flatMap((e) => e.model ?? [])
+              .filter((m) => m.role === "toolResult");
+            const report = reports[0];
+            const outcome =
+              page.items
+                .filter((e) => e.kind !== "pi.system")
+                .flatMap((e) => e.model ?? [])
+                .map((m) => m.role)
+                .join(",") === "assistant,toolResult,assistant,user" &&
+              reports.length === 1 &&
+              report &&
+              answers.length === 2 &&
+              inputs.length === 1 &&
+              settled &&
+              inputs[0]?.id === settled.entry &&
+              answers[0]?.id === settled.answer &&
+              call?.role === "assistant" &&
+              call.stopReason === "toolUse" &&
+              tool.length === 1 &&
+              tool[0]?.id === report.id &&
+              tool[0].name === "report_attempt" &&
+              result.length === 1 &&
+              result[0]?.toolCallId === report.id &&
+              result[0].toolName === "report_attempt" &&
+              !result[0].isError
+                ? report.kind
+                : "unknown";
             const message = inputs[0]?.model?.[0];
             const author = inputAuthor(inputs[0]);
             const part =
@@ -60,6 +139,7 @@ export default defineFacet((host) => {
                 ? message.content[1]
                 : undefined;
             return {
+              outcome,
               inputs: String(inputs.length),
               answers: String(answers.length),
               submissionId:
@@ -88,6 +168,7 @@ export default defineFacet((host) => {
           const grant = await claim.consume({ conversation, attempt }, ctx);
           if (grant === "denied") throw forbidden("Attempt not permitted");
 
+          if (grant === "task") admitted = conversationId(conversation);
           const requestId = `mesh.fence-fixture:${attempt}`;
           const id = await opened.submit(
             conversation,
@@ -118,7 +199,7 @@ export default defineFacet((host) => {
           )
             throw forbidden("Unverified submission");
           proof = async (context) => {
-            const record = await submission!.status(context);
+            const record = await submission!.wait(context);
             if (record.type !== "input" || record.status !== "done")
               throw forbidden("Not answered");
             return {

@@ -35,7 +35,7 @@ import {
 } from "@earendil-works/pi-roam/v1/testing";
 
 import { fixture, Authority } from "./contract.ts";
-export async function makeHost(t, authority) {
+export async function makeHost(t, authority, script) {
   const dir = await mkdtemp(join(tmpdir(), "fence-"));
   let server;
   t.after(async () => {
@@ -122,7 +122,7 @@ export async function makeHost(t, authority) {
     {
       workspace: project,
       by: admin,
-      script: ["One verified answer", "Unexpected second answer"],
+      script: script ?? ["One verified answer", "Unexpected second answer"],
     },
     c,
   );

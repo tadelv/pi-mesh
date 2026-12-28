@@ -2,6 +2,8 @@
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   bool,
+  nullable,
+  opt,
   method,
   obj,
   oneOf,
@@ -19,12 +21,19 @@ export const reference = {
   attempt: str({ min: 1, max: 64 }),
   peer: str({ min: 1, max: 64 }),
 };
+const bound = { ...reference, delegation: str(), submission: str() };
+const kind = oneOf("input-required", "failed", "completed");
 export const Fence = fixture.local("control", {
   version: 1,
   params: {},
   members: {
     reserve: method(obj(reference), bool()),
     terminal: method(obj(reference), bool()),
+    publish: method(obj({ ...bound, kind }), bool()),
+    readReport: method(
+      obj(bound),
+      nullable(obj({ kind, requestId: opt(str()) })),
+    ),
     phase: method(obj({}), oneOf("empty", "reserved", "stopped")),
   },
 });
@@ -39,6 +48,7 @@ export const Placement = fixture.remote("placement", {
     audit: method(
       obj({ conversation: ConversationKey }),
       obj({
+        outcome: str(),
         inputs: str(),
         answers: str(),
         submissionId: str(),

@@ -9,6 +9,8 @@ import {
   forbidden,
   str,
   bool,
+  opt,
+  uuidv7,
   type SessionId,
 } from "@earendil-works/pi-roam/v1";
 import {
@@ -30,6 +32,17 @@ const Slot = fixture.table("slot", {
 const Target = fixture.table("target", {
   version: 1,
   columns: { slot: str(), conversation: str() },
+  key: ["slot"],
+});
+const Reports = fixture.table("reports", {
+  version: 1,
+  columns: {
+    slot: str(),
+    delegation: str(),
+    submission: str(),
+    kind: str<"completed" | "failed" | "input-required">(),
+    requestId: opt(str()),
+  },
   key: ["slot"],
 });
 const key = { slot: "only" };
@@ -111,6 +124,7 @@ export default defineFacet((host) => {
     }));
   });
   host.serve(Fence, (_params, self) => {
+    const reports = self.table(Reports);
     const rows = self.table(Slot),
       targets = self.table(Target);
     const runtime = self.registry(ServerRuntime);
@@ -165,6 +179,51 @@ export default defineFacet((host) => {
           runner.pids().length === 0 && (!state || state.status === "failed")
         );
       },
+      publish: async (ref, ctx) =>
+        self.tx(async (tx) => {
+          const slot = await tx.get(rows, key),
+            target = await tx.get(targets, key);
+          if (
+            !slot ||
+            slot.stopped ||
+            slot.peer !== ref.peer ||
+            slot.session !== ref.session ||
+            slot.attempt !== ref.attempt ||
+            target?.conversation !== ref.conversation ||
+            (await tx.get(reports, key))
+          )
+            return false;
+          tx.put(reports, {
+            ...key,
+            delegation: ref.delegation,
+            submission: ref.submission,
+            kind: ref.kind,
+            ...(ref.kind === "input-required" ? { requestId: uuidv7() } : {}),
+          });
+          return true;
+        }, ctx),
+      readReport: async (ref, ctx) =>
+        self.tx(async (tx) => {
+          const slot = await tx.get(rows, key),
+            target = await tx.get(targets, key),
+            record = await tx.get(reports, key);
+          if (
+            !slot ||
+            slot.stopped ||
+            slot.peer !== ref.peer ||
+            slot.session !== ref.session ||
+            slot.attempt !== ref.attempt ||
+            target?.conversation !== ref.conversation ||
+            !record ||
+            record.delegation !== ref.delegation ||
+            record.submission !== ref.submission
+          )
+            return null;
+          return {
+            kind: record.kind,
+            ...(record.requestId ? { requestId: record.requestId } : {}),
+          };
+        }, ctx),
       phase: async (_input, ctx) => {
         const row = await rows.get(key, ctx);
         return !row ? "empty" : row.stopped ? "stopped" : "reserved";

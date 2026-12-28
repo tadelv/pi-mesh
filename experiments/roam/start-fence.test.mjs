@@ -245,6 +245,7 @@ for (const terminal of [true, false])
             assert.deepEqual(
               audit,
               {
+                outcome: "unknown",
                 inputs: "1",
                 answers: "1",
                 text: "A delegated attempt needs input.",

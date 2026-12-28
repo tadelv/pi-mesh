@@ -5,7 +5,9 @@ are proposed gates, not shipped features. M5–M9 continue the [Pocket integrati
 track](pi-pocket-roadmap.md), not the older dashboard milestones. Keep the
 current deployment usable throughout evaluation.
 
-## M5 — Evaluate stock Roam first (next)
+## M5 — Evaluate stock Roam first
+
+[Trial evidence](roam-m5-verification.md): go for isolated M6, not cutover.
 
 Before writing a plugin, determine whether the operator can use Roam directly.
 
@@ -47,11 +49,16 @@ The [live test](../experiments/roam/README.md#live-relay-and-native-pane-about-1
 exercises two isolated stock Roam hosts and a manually launched terminal Pi
 on Artemis. The live test holds a real idle-retiring worker at the boundary
 and checks one input, one replacement worker, and refusal if consent is
-withdrawn while waiting. Physical cross-host confidential transport remains
-unverified here. No production cutover.
+withdrawn while waiting. [Phobos retested `1ab92b6`](roam-m6-phobos-verification.md)
+on two Macs via temporary SSH forwards. That is not deployment evidence.
+The [M6 completion plan](roam-m6-completion.md) separates confidential agent
+transport, read-only navigation for an optional future plugin, packaging and
+physical acceptance. No production cutover.
 
 ## M7 — Delegate work to the selected host
 
+See the [delegation and status plan](roam-status-m7.md) and
+[continuation policy](../docs/adr/0038-delegation-continuation.md).
 Repeat the [cross-host proof](m3-5-verification.md) with a Roam worker, without
 Pi RPC supervision. Prove one authorized start, correlated result, steer,
 abort, terminal stop and approval scope. Test dropped replies, closed-gate

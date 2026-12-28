@@ -38,10 +38,10 @@ import {
 import { fixture, Authority, Seal } from "./contract.ts";
 export async function makeHost(t, authority, script, seal) {
   const dir = await mkdtemp(join(tmpdir(), "fence-"));
-  let server;
+  let runtime;
   t.after(async () => {
     try {
-      await server?.close(c);
+      await runtime?.server.close(c);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -66,37 +66,6 @@ export async function makeHost(t, authority, script, seal) {
       peerDependencies: { "@earendil-works/pi-roam": "1.12.0" },
     }),
   );
-  let runner;
-  const starts = [];
-  let failStop = false;
-  const facet = defineFacet((host) => {
-    host.serve(Seal, {
-      compose: (items) => (items.length === 1 ? items[0].value : undefined),
-    });
-    host.serve(Authority, () => ({ check: async (ref) => authority(ref) }));
-    contribute(host, "test.fence-probe.runtime", (self) => {
-      const runtime = self.registry(ServerRuntime);
-      runner = () => runtime.value.runner(c);
-      if (seal) self.contribute(Seal, seal);
-      self.contribute(WorkerRunnerWraps, (inner) => ({
-        start: async (address, context) => {
-          const worker = await inner.start(address, context);
-          starts.push(address.params.session);
-          return worker;
-        },
-        stop: async (session) => {
-          if (failStop) throw Error("Simulated runner stop failure");
-          return inner.stop(session);
-        },
-        retry: inner.retry.bind(inner),
-        remove: inner.remove.bind(inner),
-        stored: inner.stored.bind(inner),
-        state: inner.state.bind(inner),
-        pids: inner.pids.bind(inner),
-        reload: inner.reload.bind(inner),
-      }));
-    });
-  });
   const storeDir = await mkdtemp(join(tmpdir(), "outbox-"));
   t.after(() => rm(storeDir, { recursive: true, force: true }));
   for (const name of [
@@ -113,16 +82,8 @@ export async function makeHost(t, authority, script, seal) {
     join(storeDir, "server.ts"),
     `import {defineFacet} from '@earendil-works/pi-roam/v1';import {serveAttemptStore} from './attempts.ts';export default defineFacet(serveAttemptStore);`,
   );
-  server = await testServer(
-    {
-      facets: [{ name: "test.fence-probe", facet }],
-      plugins: [TEST_MODEL_PROVIDER, dir, storeDir],
-      idleMs: 30000,
-    },
-    c,
-  );
-  const root = (fn) =>
-    server.host.root(fn, withAbortSignal(AbortSignal.timeout(6000), c));
+  runtime = await openRuntime({ dir, storeDir }, authority, seal);
+  const { root, server } = runtime;
   const admin = await owner(server, c);
   const folder = await realpath(server.home);
   const project = await root(async (ctx) => {
@@ -183,6 +144,46 @@ export async function makeHost(t, authority, script, seal) {
       ).workspace,
     );
   });
+  const inspect = inspectSession(session);
+  const { main: conversation } = await root(inspect);
+  return {
+    ...runtime,
+    get server() {
+      return runtime.server;
+    },
+    session,
+    conversation,
+    project,
+    machine,
+    folder,
+    provider,
+    inspect,
+    paths: { dir, storeDir, dataDir: server.dataDir },
+  };
+}
+
+// Only the parent-owned disposable tree. No workspace creation, model setup,
+// seal contribution or rearming a claim when reopening a stopped store.
+export async function reopenHost(
+  t,
+  { paths, session, conversation, project, machine, folder, provider },
+) {
+  const runtime = await openRuntime(paths, async () => "denied");
+  t.after(() => runtime.server.stop(c));
+  return {
+    root: runtime.root,
+    starts: runtime.starts,
+    runner: runtime.runner,
+    session,
+    conversation,
+    project,
+    machine,
+    folder,
+    provider,
+    inspect: inspectSession(session),
+  };
+}
+function inspectSession(session) {
   const inspect = async (ctx) => {
     const things = await ctx.get(ThingsList, {
       workspace: session,
@@ -211,7 +212,52 @@ export async function makeHost(t, authority, script, seal) {
       .kind;
     return { main, location, model, turn };
   };
-  const { main: conversation } = await root(inspect);
+  return inspect;
+}
+async function openRuntime({ dir, storeDir, dataDir }, authority, seal) {
+  let server;
+  let runner;
+  const starts = [];
+  let failStop = false;
+  const facet = defineFacet((host) => {
+    host.serve(Seal, {
+      compose: (items) => (items.length === 1 ? items[0].value : undefined),
+    });
+    host.serve(Authority, () => ({ check: async (ref) => authority(ref) }));
+    contribute(host, "test.fence-probe.runtime", (self) => {
+      const runtime = self.registry(ServerRuntime);
+      runner = () => runtime.value.runner(c);
+      if (seal) self.contribute(Seal, seal);
+      self.contribute(WorkerRunnerWraps, (inner) => ({
+        start: async (address, context) => {
+          const worker = await inner.start(address, context);
+          starts.push(address.params.session);
+          return worker;
+        },
+        stop: async (session) => {
+          if (failStop) throw Error("Simulated runner stop failure");
+          return inner.stop(session);
+        },
+        retry: inner.retry.bind(inner),
+        remove: inner.remove.bind(inner),
+        stored: inner.stored.bind(inner),
+        state: inner.state.bind(inner),
+        pids: inner.pids.bind(inner),
+        reload: inner.reload.bind(inner),
+      }));
+    });
+  });
+  server = await testServer(
+    {
+      ...(dataDir ? { dataDir } : {}),
+      facets: [{ name: "test.fence-probe", facet }],
+      plugins: [TEST_MODEL_PROVIDER, dir, storeDir],
+      idleMs: 30000,
+    },
+    c,
+  );
+  const root = (fn) =>
+    server.host.root(fn, withAbortSignal(AbortSignal.timeout(6000), c));
   return {
     get server() {
       return server;
@@ -222,13 +268,6 @@ export async function makeHost(t, authority, script, seal) {
     },
     starts,
     runner: () => runner(),
-    session,
-    conversation,
-    project,
-    machine,
-    folder,
-    provider,
-    inspect,
     restart: async () => {
       server = await server.restart(c);
     },

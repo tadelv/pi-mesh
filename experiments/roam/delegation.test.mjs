@@ -1,111 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/* global process, URL, AbortController */
+/* global AbortController */
 import { setTimeout as wait } from "node:timers/promises";
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
 import { makeHost } from "./fence-fixture/host.mjs";
 import { makeDestination } from "./fence-fixture/destination.mjs";
 import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
 import { watchContinuation } from "./fence-fixture/reconcile.ts";
 import { Fence, Placement } from "./fence-fixture/contract.ts";
 
-// Stock Roam test installation + built agent. No default discovery or credentials.
-const repo = process.env.M7_ROOT;
-if (!repo) throw Error("M7_ROOT must name a built pi-mesh checkout");
-const entry = pathToFileURL(join(repo, "packages/agent/dist/index.js"));
-const agent = await import(entry);
-const { verifiedOutcome } = await import(
-  new URL("./roam-delegation.js", entry)
-);
-const { loadRoamTlsConfig, resolveRoamTlsPeer } = await import(
-  new URL("./roam-client.js", entry)
-);
-const { makeRoamPki, writeRoamConfig, reserveLoopbackPort, loopback } =
-  await import(new URL("../test/roam-tls-fixture.ts", entry));
-
-async function connect(
-  t,
-  caller,
-  destinationId,
-  destination,
-  tuple,
-  controls,
-  confirm,
-) {
-  const dir = await mkdtemp(join(tmpdir(), "delegation-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const pki = await makeRoamPki(dir);
-  const held = await reserveLoopbackPort();
-  const listen = { host: loopback, port: held.port };
-  const tls = await loadRoamTlsConfig(
-    await writeRoamConfig(dir, "agent", {
-      listen,
-      peers: [
-        { ...listen, id: caller, fingerprint256: pki.client.fingerprint256 },
-      ],
-    }),
-  );
-  const roamTls = await loadRoamTlsConfig(
-    await writeRoamConfig(dir, "client", {
-      peers: [
-        {
-          ...listen,
-          id: destinationId,
-          fingerprint256: pki.agent.fingerprint256,
-        },
-      ],
-    }),
-  );
-  const swarmKey = randomBytes(32);
-  const server = agent.createAgentServer({
-    host: loopback,
-    port: 0,
-    identity: { name: "Destination", peerId: destinationId },
-    swarmKey,
-    spawnPolicy: agent.parseSpawnPolicy(caller, ""),
-    roamDelegation: {
-      tls,
-      ...(controls ? { controls } : {}),
-      ...(confirm ? { confirm } : {}),
-      place: destination.place,
-      readOutcome: destination.readOutcome,
-    },
-  });
-  await held.close();
-  await server.start();
-  t.after(() => server.stop());
-  const options = {
-    swarmKey,
-    identity: { name: "Origin", peerId: caller },
-    roamTls,
-    timeoutMs: 8000,
-  };
-  const peer = resolveRoamTlsPeer(
-    [
-      {
-        id: destinationId,
-        serviceType: "mesh",
-        expiresAt: Date.now() + 30000,
-      },
-    ],
-    destinationId,
-    roamTls,
-  );
-  assert.equal(await agent.handshake(peer, options), destinationId);
-  const receipt = await agent.sendSkill(peer, "roam.delegate", tuple, options);
-  assert.deepEqual(receipt, {
-    ...tuple,
-    session_id: destination.host.session,
-    submission_id: receipt.submission_id,
-  });
-  assert.match(receipt.submission_id, /^[1-9][0-9]*$/);
-  return { receipt, peer, options };
-}
+import { agent, connect, verifiedOutcome } from "./fence-fixture/transport.mjs";
 for (const [kind, passive] of [
   ["input-required", false],
   ["completed", false],

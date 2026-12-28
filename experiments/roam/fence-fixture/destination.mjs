@@ -7,7 +7,7 @@ import {
   SessionControl,
 } from "@earendil-works/pi-roam/v1/sessions";
 import { Fence, Placement, fixture } from "./contract.ts";
-import { makeHost } from "./host.mjs";
+import { makeHost, reopenHost } from "./host.mjs";
 
 // ADR 0050. One immutable approval in one disposable installation, never a
 // caller-selected session or prompt. No browser, env var or plugin entrypoint.
@@ -15,6 +15,7 @@ export async function makeDestination(
   t,
   { peer, destinationId, delegation_id, attempt_id },
   script,
+  recovery,
 ) {
   if (!destinationId || !peer || peer === destinationId)
     throw Error("Distinct pinned peers required");
@@ -24,51 +25,53 @@ export async function makeDestination(
   const checks = new Map();
   let stopGeneration, turnApproval, route, action;
   let consumedControl = false;
-  const host = await makeHost(
-    t,
-    async (target) => {
-      const recheck = check;
-      if (
-        !recheck ||
-        withdrawn ||
-        target.session !== session ||
-        target.conversation !== conversation ||
-        target.attempt !== attempt_id ||
-        target.peer !== peer
-      )
-        return "denied";
-      check = undefined;
-      await verifyTarget();
-      if (withdrawn) return "denied";
-      recheck();
-      return "task";
-    },
-    script ?? [
-      '\u0001call report_attempt {"kind":"input-required"}',
-      "Isolated report finished",
-    ],
-    (target) => {
-      const recheck = checks.get(target.generation);
-      if (!recheck) return false;
-      recheck();
-      if (
-        !stopGeneration ||
-        target.generation !== stopGeneration ||
-        target.peer !== peer ||
-        target.session !== session ||
-        target.conversation !== conversation ||
-        target.delegation !== delegation_id ||
-        target.attempt !== attempt_id ||
-        target.submission !== accepted?.submission_id
-      )
-        return false;
-      stopGeneration = undefined;
-      withdrawn = true;
-      check = undefined;
-      grant = undefined;
-      return true;
-    },
-  );
+  const host = recovery
+    ? await reopenHost(t, recovery.target)
+    : await makeHost(
+        t,
+        async (target) => {
+          const recheck = check;
+          if (
+            !recheck ||
+            withdrawn ||
+            target.session !== session ||
+            target.conversation !== conversation ||
+            target.attempt !== attempt_id ||
+            target.peer !== peer
+          )
+            return "denied";
+          check = undefined;
+          await verifyTarget();
+          if (withdrawn) return "denied";
+          recheck();
+          return "task";
+        },
+        script ?? [
+          '\u0001call report_attempt {"kind":"input-required"}',
+          "Isolated report finished",
+        ],
+        (target) => {
+          const recheck = checks.get(target.generation);
+          if (!recheck) return false;
+          recheck();
+          if (
+            !stopGeneration ||
+            target.generation !== stopGeneration ||
+            target.peer !== peer ||
+            target.session !== session ||
+            target.conversation !== conversation ||
+            target.delegation !== delegation_id ||
+            target.attempt !== attempt_id ||
+            target.submission !== accepted?.submission_id
+          )
+            return false;
+          stopGeneration = undefined;
+          withdrawn = true;
+          check = undefined;
+          grant = undefined;
+          return true;
+        },
+      );
   const { root, session, conversation, project, machine, folder, provider } =
     host;
   const ref = { peer, session, conversation, attempt: attempt_id };
@@ -490,5 +493,28 @@ export async function makeDestination(
       return promise;
     },
   };
+  if (recovery) {
+    const receipt = recovery.receipt;
+    if (
+      !matches(receipt, {
+        delegation_id,
+        attempt_id,
+        session_id: session,
+        submission_id: receipt.submission_id,
+      }) ||
+      typeof receipt.submission_id !== "string" ||
+      !Number.isSafeInteger(Number(receipt.submission_id)) ||
+      !/^[1-9][0-9]*$/.test(receipt.submission_id)
+    )
+      return refuse();
+    accepted = {
+      delegation_id,
+      attempt_id,
+      session_id: session,
+      submission_id: receipt.submission_id,
+    };
+    const { allowRead, revokeRead, readOutcome } = destination;
+    return { host, allowRead, revokeRead, readOutcome };
+  }
   return destination;
 }

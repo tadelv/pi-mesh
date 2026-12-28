@@ -290,7 +290,14 @@ export default defineFacet((host) => {
             target?.conversation !== ref.conversation ||
             !record ||
             record.delegation !== ref.delegation ||
-            record.submission !== ref.submission
+            record.submission !== ref.submission ||
+            (record.kind === "input-required"
+              ? typeof record.requestId !== "string" ||
+                !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+                  record.requestId,
+                )
+              : !["completed", "failed"].includes(record.kind) ||
+                record.requestId !== undefined)
           )
             return null;
           return {

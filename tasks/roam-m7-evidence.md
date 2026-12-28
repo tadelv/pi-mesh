@@ -261,3 +261,26 @@ checks. Scratch mutations bypassing the grant epoch, changing the original
 input, reversing the boolean marker or breaking the expected transcript
 sequence all failed their named assertions. Review also distinguishes
 reservation from application: withdrawal cannot recall a dispatched answer.
+
+## ADR 0059 — clean cold destination process replacement
+
+The test parent waits for a successful controller exit before starting each
+new Node process. The writer admitted one real scripted worker and committed
+an explicit decision. Each reader reopened the same data and plugin paths,
+not the new server's empty home, without provisioning another workspace. It
+had no placement callback, a closed execution gate and no inherited grants.
+New loopback agents used fresh trial credentials and the same pinned IDs.
+The parent compared the exact original decision ID, revision and tuple with
+the recovered result; the reader did not receive the expected projection.
+
+Read denied before fresh authorization, after withdrawal, with a mismatched
+submission, with a changed provider, and in a separate stopped-store case.
+Two authorized reads agreed. Replacing a grant invalidated pending release.
+Zero successful worker starts in each reader through shutdown. Scratch
+mutations restoring permission and ignoring the terminal fence each failed
+their named refusal assertions. All 44 isolated cases passed.
+
+This was orderly shutdown, not power loss, live credential recovery or a
+cold origin dispatcher. The first test harness left its mesh listener open;
+its timeout was not counted. Closing the listener before preserving the
+Roam store allowed a clean exit and independent reopen.

@@ -65,3 +65,26 @@ not prove completion. No second steer or replacement job was issued.
   asleep. 57 focused agent tests passed including M6/observer isolation. The
   pane has no run controls. Snapshots are manual; they are not an unattended
   delegation feed. Budget and failure history are not inferred from run state.
+
+## ADR 0049: one-start proof, not remote execution
+
+With Node 26 and stock Roam 1.12.0, copy `experiments/roam/start-fence.test.mjs`
+and the sibling `fence-fixture/` into a temporary directory with stock
+`node_modules` and run `node --test start-fence.test.mjs`. The harness loads the
+fixture as a required test plugin, **not** from an optional user root. No
+operator device policy was installed. Never install this fixture on a real Pi.
+
+Two cases passed. Server-authored private workspace under a test project,
+explicit ThisDevice/folder and scripted provider, resolved main, one real
+worker with a scripted answer. Wrong principal denied before stop. Ordinary
+runner stop and durable terminal stop independently denied a subsequent
+start through the composed runner after retry and restart. Repeated terminal
+stop succeeded. Scratch mutations removing permit consumption, peer match and
+tombstone write failed respectively at `stock retry does not rearm the start
+fence`, `different origin cannot stop`, and `slot survived restart`.
+
+This tests post-answer exit, not a crash during an active tool or model call.
+The local test controller supplies the grant. It proves neither remote
+authorization nor exclusive input admission on a running worker; the stable
+request ID is not a verified submission receipt. No evidence yet for live
+plugin changes or mixed-host recovery.

@@ -414,3 +414,16 @@ and the injected cause. The same independent fork probe saw zero worker
 forks through startup rejection and the pending row was unchanged. Removing
 the throw failed the named startup rejection. This covers that specific
 load failure only: a valid inert facet still permits automatic recovery.
+
+## Retained route after worker loss
+
+The interrupted-store suite also holds a real `Placement` reference across
+loss of the exact scripted worker. The child captured from Node's spawn
+channel must match the runner PID and stock worker entry before termination.
+The original turn is active with a durable busy/pending main and an exact
+accepted delegation/submission. No call to retry or demand a replacement.
+Both resolutions (link loss and recovery after the one-second backoff) fail
+for that session with `No fresh attempt permit`. Only the original worker
+forked. The pending main and binding remain unchanged; loss is not a report.
+Substituting an unrelated failure tripped the spent-permit assertion. This
+is not proof of OS-level enforcement or safe replay of interrupted tools.

@@ -311,6 +311,7 @@ function requiredString(input: SkillInput, key: string): string {
 }
 
 function peerSummaries(registry: PeerRegistry): PeerSummary[] {
+  registry.prune();
   return registry.peers.map((peer) => {
     const skills = joinTxtValue(peer.txt, TXT_KEY_CAPABILITIES)
       .split(",")
@@ -320,6 +321,8 @@ function peerSummaries(registry: PeerRegistry): PeerSummary[] {
       name: peer.name,
       host: peer.host,
       port: peer.port,
+      serviceType: peer.serviceType,
+      expiresAt: peer.lastSeen + registry.ttlMs,
       skills,
     };
   });

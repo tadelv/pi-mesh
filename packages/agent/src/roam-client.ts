@@ -3,6 +3,13 @@
 // Node-side API for the isolated Roam facet; no listener or process control.
 export { handshake, sendSkill, type A2AClientOptions } from "./client.js";
 export {
+  loadRoamTlsConfig,
+  resolveRoamTlsPeer,
+  type RoamDiscoveryRow,
+  type RoamTlsConfig,
+  type RoamTlsPeer,
+} from "./roam-tls.js";
+export {
   IntercomClient,
   createIntercomFrameReader,
   encodeIntercomFrame,

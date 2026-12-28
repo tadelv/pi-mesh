@@ -41,6 +41,19 @@ import {
   type IntercomSendResult,
   type Principal,
 } from "../src/index.js";
+import {
+  handshake,
+  loadRoamTlsConfig,
+  resolveRoamTlsPeer,
+  sendSkill,
+} from "../src/roam-client.js";
+import {
+  loopback,
+  makeRoamPki,
+  tempLoopbackPort,
+  tlsJson,
+  writeRoamConfig,
+} from "./roam-tls-fixture.js";
 
 const testIdentity = {
   peerId: "22222222-2222-4222-8222-222222222222",
@@ -1230,6 +1243,232 @@ describe("ADR 0023 intercom as a local channel", () => {
       }
     },
   );
+
+  it("uses the existing Roam gate, relay and local claim over the restricted mTLS binding", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "m6-tls-intercom-"));
+    const target = {
+      ...liveSession(`${ROAM_ENDPOINT_PREFIX}${randomUUID()}`),
+      endpointEpoch: randomUUID(),
+    };
+    const terminal = {
+      ...liveSession(randomUUID()),
+      endpointEpoch: randomUUID(),
+    };
+    const broker = await startFixtureBroker(dir, {
+      sessions: [target, terminal],
+      exactFeature: true,
+    });
+    const captures = () =>
+      broker.received.filter(({ type }) => type === "send");
+    let server: ReturnType<typeof createAgentServer> | undefined;
+    try {
+      const port = await tempLoopbackPort();
+      const { agent, client, ca } = await makeRoamPki(dir);
+      const listen = { host: loopback, port };
+      const roamTls = await loadRoamTlsConfig(
+        await writeRoamConfig(dir, "client", {
+          peers: [
+            {
+              id: testIdentity.peerId,
+              ...listen,
+              fingerprint256: agent.fingerprint256,
+            },
+          ],
+        }),
+      );
+      const peer = resolveRoamTlsPeer(
+        [
+          {
+            id: testIdentity.peerId,
+            serviceType: "mesh",
+            expiresAt: Date.now() + 30_000,
+          },
+        ],
+        testIdentity.peerId,
+        roamTls,
+      )!;
+      const opts = { identity: callerIdentity, swarmKey: testKey, roamTls };
+      let allowed = false;
+      server = createAgentServer({
+        host: loopback,
+        port: 0,
+        swarmKey: testKey,
+        identity: testIdentity,
+        controlCredentials: [],
+        intercom: { secondarySocketPath: broker.socketPath, receiptWaitMs: 1 },
+        spawnPolicy: { enabled: true, source: "cli", allows: () => allowed },
+        roamTls: await loadRoamTlsConfig(
+          await writeRoamConfig(dir, "agent", {
+            listen,
+            peers: [
+              {
+                id: callerIdentity.peerId,
+                ...listen,
+                fingerprint256: client.fingerprint256,
+              },
+            ],
+          }),
+        ),
+      });
+      const httpPort = (await server.start()).port;
+      await expect(handshake(peer, opts)).resolves.toBe(testIdentity.peerId);
+      const local = (skill: string, input: Record<string, unknown>) =>
+        postRpc(httpPort, sendMessage(skill, input), testKey, testIdentity);
+      const remote = (skill: string, input: unknown) =>
+        sendSkill(peer, skill, input, opts);
+      const remoteWithLocalIdentity = (
+        skill: string,
+        input: Record<string, unknown>,
+      ) => {
+        const request = sendMessage(skill, input);
+        return tlsJson(
+          port,
+          { ca, cert: client.cert, key: client.key },
+          "/",
+          request,
+          {
+            ...signedHeaders(testKey, testIdentity, {
+              method: "POST",
+              path: "/",
+              body: JSON.stringify(request),
+              recipientPeerId: testIdentity.peerId,
+            }),
+            "A2A-Version": "1.0",
+            "X-Forwarded-For": loopback,
+            "X-Forwarded-Proto": "https",
+          },
+        );
+      };
+      const instanceId = randomUUID();
+      const sessionId = randomUUID();
+      const registration = {
+        action: "register",
+        session_id: target.id,
+        instance_id: instanceId,
+        broker: "secondary",
+        roam: { session_id: sessionId, endpoint_epoch: target.endpointEpoch },
+      };
+      await expect(
+        remoteWithLocalIdentity("session.presence", registration),
+        "the local swarm ID cannot register from a different certificate even on loopback",
+      ).resolves.toMatchObject({ body: { id: null, error: { code: -32100 } } });
+      await expect(
+        remote("session.presence", registration),
+        "an approved remote identity cannot register",
+      ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      expect(await remote("intercom.list", {})).toEqual({ sessions: [] });
+      expect(
+        (await local("session.presence", registration)).parsed,
+        "the ordinary signed local path registers the same export",
+      ).toMatchObject({
+        result: {
+          message: { parts: [{ data: { result: { active: true } } }] },
+        },
+      });
+      await expect(
+        remote("intercom.list", {}),
+        "confidential list sees the registered Roam session",
+      ).resolves.toMatchObject({
+        sessions: [{ id: target.id, roam_session_id: sessionId }],
+      });
+      const input = {
+        target_id: target.id,
+        message: "only in the local claim",
+      };
+      await expect(
+        remote("intercom.send", input),
+        "TLS does not open the execution gate",
+      ).rejects.toMatchObject({ code: -32102 });
+      expect(
+        (
+          await local("session.presence", {
+            action: "register",
+            session_id: terminal.id,
+            instance_id: randomUUID(),
+            broker: "secondary",
+          })
+        ).parsed.error,
+        "terminal destination is registered independently of Roam",
+      ).toBeUndefined();
+      const terminalInput = {
+        target_id: terminal.id,
+        message: "terminal text",
+      };
+      await expect(
+        remote("intercom.send", terminalInput),
+        "the shared execution gate denies an exact terminal send without a Roam admission check",
+      ).rejects.toMatchObject({ code: -32102 });
+      allowed = true;
+      await expect(
+        remote("intercom.send", {
+          to: terminal.id,
+          message: terminalInput.message,
+        }),
+        "the remote binding denies a working terminal-style selector before dispatch",
+      ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      await expect(
+        remote("intercom.send", { ...input, to: target.id }),
+        "the remote binding rejects mixed selectors",
+      ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      expect(captures(), "denied attempts submit nothing").toHaveLength(0);
+      await expect(remote("intercom.send", input)).resolves.toMatchObject({
+        delivery: "unknown",
+        injected: false,
+      });
+      expect(
+        captures(),
+        "one allowed exact send reaches the broker",
+      ).toHaveLength(1);
+      const notice = (
+        captures()[0]?.raw as { message: { content: { text: string } } }
+      ).message.content.text;
+      expect(notice, "TLS uses the same opaque broker notice").toMatch(
+        /^pi-mesh-roam-notice:[\da-f-]{36}$/,
+      );
+      const claim = {
+        notice_id: notice.slice(ROAM_NOTICE_PREFIX.length),
+        endpoint_id: target.id,
+        instance_id: instanceId,
+      };
+      await expect(
+        remoteWithLocalIdentity("intercom.claim", claim),
+        "the same signed local claim cannot cross the remote loopback binding",
+      ).resolves.toMatchObject({ body: { id: null, error: { code: -32100 } } });
+      await expect(
+        remote("intercom.claim", claim),
+        "an approved remote identity cannot claim",
+      ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      expect(
+        (await local("intercom.claim", claim)).parsed,
+        "the ordinary signed local claim consumes that still-live admission",
+      ).toMatchObject({
+        result: {
+          message: {
+            parts: [
+              {
+                data: {
+                  result: {
+                    session_id: sessionId,
+                    text: input.message,
+                    sender: { kind: "peer", id: callerIdentity.peerId },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+      await remote("intercom.send", terminalInput);
+      expect(
+        captures(),
+        "the same exact terminal send succeeds when its grant opens",
+      ).toHaveLength(2);
+    } finally {
+      await server?.stop();
+      await broker.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it("admits a Roam notice only through the live original grant and consumes it atomically", async () => {
     const dir = await mkdtemp(join(tmpdir(), "m6-claims-"));

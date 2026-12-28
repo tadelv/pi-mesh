@@ -717,6 +717,38 @@ and `ClientProtocolError` for malformed or unsupported peer responses.
 `ClientProtocolError.status` carries an HTTP status when one was received;
 HTTP 503 handshake failures are therefore distinguishable and retryable.
 
+### Remote-only Roam mTLS binding (ADR 0039)
+
+When enabled, the same agent serves a second binding using HTTPS (HTTP/1.1,
+TLS 1.2 or newer) with a required, CA-validated client certificate. It is not
+advertised. The operator map binds one exact mesh ID to an HTTPS endpoint and a
+SHA-256 leaf certificate fingerprint. The client checks the server chain,
+validity, host SAN and leaf fingerprint. The listener checks the client chain,
+validity and leaf fingerprint. Both check that the A2A peer ID agrees with the
+mapping. These checks do not replace the ordinary swarm proofs.
+
+- Only `POST /handshake`, `POST /handshake/verify` and `POST /` are routed. No
+  agent card, paired control credentials, streaming, task methods, batch calls
+  or other routes. A hello and its proof must use the same binding and peer ID.
+- `POST /` requires an ordinary per-request swarm proof. After authentication,
+  only `message/send` for `intercom.list` or exact `intercom.send` with
+  `target_id` and no `to` is accepted. `intercom.send` uses the ordinary
+  execution grant and exact endpoint/lease/relay checks. TLS is confidential but
+  always classified as remote, even on loopback; no presence or claim.
+- A TLS negotiation failure has no HTTP response. A verified chain with an
+  unapproved client leaf, or a handshake claim inconsistent with its binding
+  (including a paired ID), gets HTTP 403. Unknown routes return 404 for an
+  approved leaf. A bad RPC proof or identity, or a disallowed method or skill,
+  gets JSON-RPC `-32100`; existing version, input and grant errors still apply.
+- `mesh.peers` on the **ordinary** local binding prunes expired records and
+  adds `serviceType` (`mesh` or `control`) and `expiresAt` (Unix milliseconds).
+  These additive summary fields may be absent from older producers; neither
+  field is identity evidence. The Roam client requires a unique, unexpired
+  `mesh` summary and a separate operator mapping for the exact ID. It ignores
+  discovery's endpoint, requires a verified TLS/A2A handshake before sending
+  skills and refuses expired resolutions. No error triggers HTTP fallback or
+  retry of an uncertain send.
+
 ## Peer authentication
 
 There are no sessions, tokens or cookies. Every request is independently
@@ -762,8 +794,8 @@ transcript, so an unproven identity would let a response addressed to one
 agent authenticate at another (see ADR 0007).
 
 The handshake sits outside the JSON-RPC endpoint, so its failures are HTTP
-status codes (`401`, or `503` when the pending-handshake table is full), never
-a JSON-RPC error code.
+status codes (`401`, `403` for an mTLS identity refusal, or `503` when the
+pending-handshake table is full), never a JSON-RPC error code.
 
 ### Request proof
 

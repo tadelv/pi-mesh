@@ -195,6 +195,61 @@ Each finding notifies once, then stays suppressed until it clears and fires
 again. Suppression lives only in the agent process: a restart is a new epoch
 and may notify again, which is expected rather than a bug.
 
+### Optional remote Roam binding (M6)
+
+Enable only on operator-approved hosts after verifying the secondary Intercom
+slot is free or belongs to the intended Roam setup. This does not start a
+broker, move Pocket's broker, change any execution grants or alter mDNS.
+Restrict access to the intended peers, bind one specific private interface,
+and do not publish via public DNS, Traefik or WAN forwarding. Do not tunnel
+remote callers to the agent's ordinary loopback interface.
+
+1. Issue a separate leaf and private key per host from an operator-managed mesh
+   CA. Include the endpoint's DNS name or IP in the SAN, and both `serverAuth`
+   and `clientAuth` if the host listens and calls. Do not reuse browser or
+   reverse-proxy keys. Keep the CA signing key offline and protect each host's
+   key and config with owner-only permissions (for example `0600`). Exchange
+   exact mesh IDs and verify each peer's fingerprint independently: `openssl
+   x509 -in peer.pem -noout -fingerprint -sha256`.
+2. Write an operator JSON file (relative PEM paths resolve beside the JSON;
+   replace the example ID, addresses and fingerprint):
+
+   ```json
+   {
+     "caFile": "mesh-ca.pem",
+     "certFile": "this-host-chain.pem",
+     "keyFile": "this-host-key.pem",
+     "listen": { "host": "10.42.0.2", "port": 8444 },
+     "peers": [
+       {
+         "id": "00000000-0000-4000-8000-000000000003",
+         "host": "10.42.0.3",
+         "port": 8444,
+         "fingerprint256": "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA"
+       }
+     ]
+   }
+   ```
+
+   Use each peer's exact mesh ID and a unique fingerprint and endpoint. Omit
+   `listen` in a client-only file. Keep this file separate from Roam's browser
+   HTTPS-origin mapping. Do not commit credentials or configs.
+3. Append `--roam-tls-config /path/to/mesh-tls.json` to the existing agent
+   `start` command. The swarm key is required; don't change `--allow-execution`
+   to enable TLS. A bad config or second bind failure fails startup before
+   advertisement. The original HTTP port and advertisement do not change.
+   Verify the exact remote peer with `pi-mesh-agent call <peer-id> intercom.list
+   --roam-tls-config /path/to/mesh-tls.json`. The CLI requires current discovery;
+   the flag cannot be combined with `--peer-host`. An unavailable peer never
+   falls back to HTTP.
+4. To rotate, schedule downtime, issue the new leaf, update its exact pin on
+   affected callers/listeners, and restart them with the updated files. Check
+   active jobs before any restart. No live reload or dual leaf pins; a mixed
+   generation is unavailable. To roll back, withdraw Roam exports, stop the
+   optional consumer, remove the flag and restart without changing existing
+   swarm credentials, job policy or session data. Verify ordinary terminal and
+   Pocket access separately.
+
 ## The workspace root is an accident guard, not isolation
 
 `PI_MESH_WORKSPACE` (default `$HOME`) bounds where a peer may ask a session to

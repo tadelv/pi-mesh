@@ -7,7 +7,6 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 
 import { randomUUID } from "node:crypto";
-import Bonjour from "bonjour-service";
 import { configuredMeshPort, isDirectInvocation, sleep } from "@pi-mesh/shared";
 import {
   browsePeers,
@@ -21,6 +20,7 @@ import { generateSwarmKey, loadSwarmKey } from "./swarm-key.js";
 import { loadOrCreateIdentity, type PeerIdentity } from "./identity.js";
 import {
   ClientProtocolError,
+  handshake,
   PeerIdentityMismatchError,
   PeerUnreachableError,
   resolvePeerByAddress,
@@ -28,6 +28,11 @@ import {
   streamSkill,
 } from "./client.js";
 import { createAgentServer } from "./server.js";
+import {
+  loadRoamTlsConfig,
+  resolveRoamTlsPeer,
+  type RoamTlsConfig,
+} from "./roam-tls.js";
 import { hasIntercom, probeIntercomBrokers } from "./intercom.js";
 import { servedSkills } from "./skills.js";
 import { defaultSessionsRoot, hasRecognisedSessionLayout } from "./sessions.js";
@@ -70,10 +75,10 @@ const usage =
   "Usage: pi-mesh-agent keygen\n" +
   "Usage: pi-mesh-agent pair <token> [--control-host host:port] [--timeout seconds]\n" +
   "Usage: pi-mesh-agent peers [--profile lan|public] [--watch] [--timeout seconds]\n" +
-  "Usage: pi-mesh-agent start [--profile lan|public] [--allow-execution[=peer-id,peer-id]]\n" +
+  "Usage: pi-mesh-agent start [--profile lan|public] [--allow-execution[=peer-id,peer-id]] [--roam-tls-config path]\n" +
   "Usage: pi-mesh-agent sessions [--project path] [--peer id | --peer-host host[:port]] [--timeout seconds]\n" +
   "Usage: pi-mesh-agent stream <session> [--follow] [--peer id | --peer-host host[:port]] [--timeout seconds]\n" +
-  "Usage: pi-mesh-agent call <peer> <skill> [json] [--timeout seconds]\n" +
+  "Usage: pi-mesh-agent call <peer> <skill> [json] [--timeout seconds] [--roam-tls-config path]\n" +
   "       pi-mesh-agent call <skill> [json] --peer-host host[:port]\n" +
   "Usage: pi-mesh-agent doctor\n";
 
@@ -87,6 +92,17 @@ export async function run(
     return 2;
   }
 
+  if (
+    parsed.roamTlsPath !== undefined &&
+    (parsed.profile !== "lan" ||
+      !["start", "call"].includes(parsed.command ?? "") ||
+      parsed.peerHost !== undefined)
+  ) {
+    io.stderr.write(
+      "--roam-tls-config requires LAN start or call with an exact discovered peer ID\n",
+    );
+    return 2;
+  }
   if (parsed.command === "keygen") {
     if (parsed.args.length > 0) {
       io.stderr.write("keygen takes no arguments\n");
@@ -149,6 +165,9 @@ export async function run(
         parsed.profile,
         io,
         parseSpawnPolicy(parsed.allowExecution),
+        parsed.roamTlsPath === undefined
+          ? undefined
+          : await loadRoamTlsConfig(parsed.roamTlsPath),
       );
     }
     if (parsed.command === "sessions") {
@@ -183,6 +202,9 @@ export async function run(
         target.args[1],
         parsed.timeoutMs,
         io,
+        parsed.roamTlsPath === undefined
+          ? undefined
+          : await loadRoamTlsConfig(parsed.roamTlsPath),
       );
     }
     if (parsed.command === "doctor") {
@@ -245,6 +267,7 @@ async function start(
   profile: NetworkProfile,
   io: CliIO,
   spawnPolicy: SpawnPolicy,
+  roamTls: RoamTlsConfig | undefined,
 ): Promise<number> {
   let swarmKey: Uint8Array | undefined;
   if (profile === "lan") {
@@ -259,14 +282,11 @@ async function start(
     }
   }
 
+  if (roamTls !== undefined && swarmKey === undefined) {
+    io.stderr.write("Roam TLS requires a swarm key\n");
+    return 1;
+  }
   const registry = io.registry ?? new PeerRegistry();
-  // ONE Bonjour, one socket, for both jobs. Two sockets on the same UDP port is a
-  // way to end up mute: on macOS a packet is hashed to a single SO_REUSEPORT
-  // socket, so a query can land on the browser and the publisher never sees it to
-  // answer. Measured 2026-11-07 - a probe publishing the agent's exact record from
-  // a fresh process answered instantly while the agent answered nothing.
-  const publishBonjour =
-    profile === "public" ? undefined : (io.bonjour ?? new Bonjour());
   let server: Awaited<ReturnType<typeof createAgentServer>> | undefined;
   let advertisement: Awaited<ReturnType<typeof publishAgent>> | undefined;
   let browser: ReturnType<typeof browsePeers> | undefined;
@@ -306,6 +326,7 @@ async function start(
         ...(spawnPolicy.enabled ? {} : { workspaceRoot: "" }),
         spawnPolicy,
         intercom,
+        ...(roamTls === undefined ? {} : { roamTls }),
       });
       const listening = await server.start();
       advertisement = await publishAgent(
@@ -320,7 +341,7 @@ async function start(
         {
           profile,
           swarmKey,
-          ...(publishBonjour === undefined ? {} : { bonjour: publishBonjour }),
+          ...(io.bonjour === undefined ? {} : { bonjour: io.bonjour }),
           log: (line) => io.stderr.write(`${line}\n`),
         },
       );
@@ -353,6 +374,8 @@ async function start(
       const onSignal = (): void => {
         if (cleaned) return;
         cleaned = true;
+        process.removeListener("SIGINT", onSignal);
+        process.removeListener("SIGTERM", onSignal);
         void cleanup().then(
           () => resolveExit(0),
           () => resolveExit(1),
@@ -368,6 +391,7 @@ async function start(
       browser?.stop(),
       advertisement?.stop(),
       server?.stop(),
+      jobs?.shutdown(),
     ]);
     return 1;
   }
@@ -449,6 +473,7 @@ async function callSkill(
   encodedInput: string | undefined,
   timeoutMs: number,
   io: CliIO,
+  roamTls: RoamTlsConfig | undefined,
 ): Promise<number> {
   let input: unknown = {};
   if (encodedInput !== undefined) {
@@ -461,15 +486,44 @@ async function callSkill(
       );
     }
   }
-  const peer = await resolveRemote(peerId, peerHost, timeoutMs, io);
-  if (peer === undefined) return 1;
-  const result = await sendSkill(
-    peer,
-    skill,
-    input,
-    await clientOptions(io, timeoutMs),
-  );
-  io.stdout.write(`${JSON.stringify(result)}\n`);
+  if (roamTls !== undefined) {
+    if (peerId === undefined || !roamTls.peerIds.includes(peerId)) {
+      throw new ClientProtocolError(
+        "Roam TLS peer unavailable: missing exact operator binding",
+      );
+    }
+    const registry = io.registry ?? new PeerRegistry();
+    if (!(await discover(peerId, timeoutMs, { ...io, registry }))) return 1;
+    registry.prune();
+    const peer = resolveRoamTlsPeer(
+      registry.peers.map((row) => ({
+        id: row.id,
+        serviceType: row.serviceType,
+        expiresAt: row.lastSeen + registry.ttlMs,
+      })),
+      peerId,
+      roamTls,
+    );
+    if (!peer)
+      throw new ClientProtocolError(
+        "Roam TLS peer unavailable: current discovery required",
+      );
+    const options = { ...(await clientOptions(io, timeoutMs)), roamTls };
+    await handshake(peer, options);
+    io.stdout.write(
+      `${JSON.stringify(await sendSkill(peer, skill, input, options))}\n`,
+    );
+  } else {
+    const peer = await resolveRemote(peerId, peerHost, timeoutMs, io);
+    if (peer === undefined) return 1;
+    const result = await sendSkill(
+      peer,
+      skill,
+      input,
+      await clientOptions(io, timeoutMs),
+    );
+    io.stdout.write(`${JSON.stringify(result)}\n`);
+  }
   return 0;
 }
 
@@ -930,6 +984,7 @@ function parseArguments(argv: string[]):
       watch: boolean;
       timeoutMs: number;
       controlHost: string | undefined;
+      roamTlsPath: string | undefined;
     }
   | undefined {
   let profile: NetworkProfile = "lan";
@@ -939,6 +994,7 @@ function parseArguments(argv: string[]):
   let peerHost: string | undefined;
   let project: string | undefined;
   let controlHost: string | undefined;
+  let roamTlsPath: string | undefined;
   let allowExecution: string | undefined;
   let allowExecutionFlag = false;
   let follow = false;
@@ -959,6 +1015,12 @@ function parseArguments(argv: string[]):
       const seconds = Number(argv[index + 1]);
       if (!Number.isFinite(seconds) || seconds < 0) return undefined;
       timeoutMs = seconds * 1_000;
+      index += 1;
+    } else if (argument === "--roam-tls-config") {
+      const value = argv[index + 1];
+      if (roamTlsPath !== undefined || !value || value.startsWith("--"))
+        return undefined;
+      roamTlsPath = value;
       index += 1;
     } else if (argument === "--allow-execution") {
       if (allowExecutionFlag) return undefined;
@@ -1013,6 +1075,7 @@ function parseArguments(argv: string[]):
         watch,
         timeoutMs,
         controlHost,
+        roamTlsPath,
       }
     : undefined;
 }

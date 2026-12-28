@@ -5,6 +5,7 @@ import {
   type IncomingHttpHeaders,
   type IncomingMessage,
 } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { randomUUID } from "node:crypto";
 import {
   A2A_PROTOCOL_VERSION,
@@ -22,6 +23,14 @@ import { ErrorCode, PiMeshError } from "@pi-mesh/shared";
 import { signedHeaders } from "./auth.js";
 import type { PeerIdentity } from "./identity.js";
 import type { PeerRecord } from "./registry.js";
+import {
+  markRoamTlsVerified,
+  roamTlsRequest,
+  type RoamTlsConfig,
+  type RoamTlsPeer,
+} from "./roam-tls.js";
+
+type ClientPeer = PeerRecord | RoamTlsPeer;
 
 /** The default deadline for each individual HTTP request, including handshakes. */
 export const DEFAULT_CLIENT_TIMEOUT_MS = 10_000;
@@ -32,6 +41,7 @@ export interface A2AClientOptions {
   swarmKey?: Uint8Array;
   identity: PeerIdentity;
   timeoutMs?: number;
+  roamTls?: RoamTlsConfig;
 }
 
 export class PeerUnreachableError extends Error {
@@ -148,9 +158,15 @@ function handshakeFailure(result: HttpResult, context: string): never {
 
 /** Perform and mutually verify the two-POST handshake, returning the verified peer ID. */
 export async function handshake(
-  peer: PeerRecord,
+  peer: ClientPeer,
   options: A2AClientOptions,
 ): Promise<string> {
+  if ("transport" in peer && options.roamTls !== undefined) {
+    markRoamTlsVerified(peer, options.roamTls, false);
+    const id = await authenticate(peer, options, peer.id);
+    markRoamTlsVerified(peer, options.roamTls, true);
+    return id;
+  }
   return authenticate(peer, options, peer.id);
 }
 
@@ -174,6 +190,11 @@ export async function resolvePeerByAddress(
   port: number,
   options: A2AClientOptions,
 ): Promise<PeerRecord> {
+  if (options.roamTls !== undefined) {
+    throw new ClientProtocolError(
+      "Roam TLS requires an exact discovered peer ID",
+    );
+  }
   // The provisional id is a label for error messages only; it is overwritten
   // by the id the handshake proves before this function returns.
   const provisional: PeerRecord = {
@@ -190,7 +211,7 @@ export async function resolvePeerByAddress(
 }
 
 async function authenticate(
-  peer: PeerRecord,
+  peer: ClientPeer,
   options: A2AClientOptions,
   expectedPeerId: string | undefined,
 ): Promise<string> {
@@ -206,6 +227,7 @@ async function authenticate(
     }),
     {},
     timeout,
+    options.roamTls,
   );
   if (hello.status < 200 || hello.status >= 300) {
     handshakeFailure(hello, "Handshake hello");
@@ -251,6 +273,7 @@ async function authenticate(
     }),
     {},
     timeout,
+    options.roamTls,
   );
   if (proof.status < 200 || proof.status >= 300) {
     handshakeFailure(proof, "Handshake verification");
@@ -320,7 +343,7 @@ function rpcResponse(
 
 /** Send one signed JSON-RPC request and resolve its result. */
 export async function call(
-  peer: PeerRecord,
+  peer: ClientPeer,
   request: JsonRpcRequest,
   options: A2AClientOptions,
 ): Promise<unknown> {
@@ -338,7 +361,14 @@ export async function call(
     body,
     recipientPeerId: peer.id,
   });
-  const response = await postJson(peer, "/", body, headers, timeout);
+  const response = await postJson(
+    peer,
+    "/",
+    body,
+    headers,
+    timeout,
+    options.roamTls,
+  );
   if (response.status === 401 || response.status === 403) {
     throw new PiMeshError(
       ErrorCode.Unauthorized,
@@ -356,31 +386,44 @@ export async function call(
  * them ends up missing a later fix to timeouts or abort handling.
  */
 async function postJson(
-  peer: PeerRecord,
+  peer: ClientPeer,
   path: string,
   bodyText: string,
   headers: Record<string, string>,
   timeout: number,
+  roamTls: RoamTlsConfig | undefined,
 ): Promise<HttpResult> {
   const body = Buffer.from(bodyText, "utf8");
   let url: string;
-  try {
-    if (
-      typeof peer.host !== "string" ||
-      peer.host.length === 0 ||
-      !Number.isInteger(peer.port) ||
-      peer.port < 1 ||
-      peer.port > 65535
-    ) {
-      throw new TypeError("Peer record has an invalid host or port");
+  let connect;
+  if ("transport" in peer) {
+    if (roamTls === undefined)
+      throw new ClientProtocolError("Roam TLS options are required");
+    connect = roamTlsRequest(peer, roamTls, path === "/");
+    const host = String(connect.hostname);
+    url = `https://${host.includes(":") ? `[${host}]` : host}:${connect.port}${path}`;
+  } else {
+    if (roamTls !== undefined)
+      throw new ClientProtocolError("Roam TLS requires a resolved peer");
+    try {
+      if (
+        typeof peer.host !== "string" ||
+        peer.host.length === 0 ||
+        !Number.isInteger(peer.port) ||
+        peer.port < 1 ||
+        peer.port > 65535
+      ) {
+        throw new TypeError("Peer record has an invalid host or port");
+      }
+      url = `${baseUrl(peer)}${path}`;
+    } catch (error) {
+      throw new PeerUnreachableError(
+        String(peer.id),
+        `http://${String(peer.host)}:${String(peer.port)}${path}`,
+        error,
+      );
     }
-    url = `${baseUrl(peer)}${path}`;
-  } catch (error) {
-    throw new PeerUnreachableError(
-      String(peer.id),
-      `http://${String(peer.host)}:${String(peer.port)}${path}`,
-      error,
-    );
+    connect = { hostname: peer.host, port: peer.port };
   }
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -395,10 +438,10 @@ async function postJson(
       callback();
     };
     try {
-      client = httpRequest(
+      const request = roamTls === undefined ? httpRequest : httpsRequest;
+      client = request(
         {
-          hostname: peer.host,
-          port: peer.port,
+          ...connect,
           method: "POST",
           path,
           headers: {
@@ -484,6 +527,8 @@ export async function* streamSkill(
   options: A2AClientOptions,
   signal?: AbortSignal,
 ): AsyncGenerator<unknown> {
+  if (options.roamTls !== undefined)
+    throw new ClientProtocolError("Roam TLS does not support streaming");
   if (signal?.aborted) return;
   await handshake(peer, options);
   if (signal?.aborted) return;
@@ -699,7 +744,7 @@ export async function* streamSkill(
 
 /** Invoke the documented A2A message/send skill convention. */
 export async function sendSkill(
-  peer: PeerRecord,
+  peer: ClientPeer,
   skill: string,
   input: unknown,
   options: A2AClientOptions,

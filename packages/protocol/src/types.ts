@@ -96,6 +96,10 @@ export interface PeerSummary {
   host: string;
   port: number;
   skills: Skill[];
+  /** Absent on older agents; not evidence of authenticated identity. */
+  serviceType?: "mesh" | "control";
+  /** Unix milliseconds: registry expiry according to the listing agent's clock. */
+  expiresAt?: number;
   /**
    * Removed from v1 discovery: M0 advertised a constant "unpaired", which
    * looks like data and verifies nothing. Returns when it has verification

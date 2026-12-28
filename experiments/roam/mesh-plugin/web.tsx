@@ -15,14 +15,18 @@ import {
   SessionParts,
   sidePart,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { meshPlugin, MeshPanel } from "./contract.ts";
+import { MeshPanel } from "./own.ts";
+import { meshPlugin } from "./plugin.ts";
+import { MeshNavigation, type NavigationHost } from "./contract.ts";
 
 type Row = { peer: string; id: string; name: string; href?: string };
 const Pane = plugin(meshPlugin.name).sidePart<undefined>("panel");
 const messages = meshPlugin.messages({ en: { title: "Mesh federation" } });
 
-function Mesh({ session }: { session: SessionId }) {
+function MeshView({ session }: { session: SessionId }) {
   const hold = useHeld(MeshPanel, { session }, []);
+  const navigation = useHeld(MeshNavigation, { session }, []);
+  const [hosts, setHosts] = useState<NavigationHost[]>([]);
   const [active, setActive] = useState<boolean>();
   const [rows, setRows] = useState<Row[]>([]);
   const [target, setTarget] = useState<Row>();
@@ -45,6 +49,18 @@ function Mesh({ session }: { session: SessionId }) {
       mounted = false;
     };
   }, [api]);
+  // This is a snapshot, not an endless cache. Drop links when leaving the
+  // page or at the next refresh; don't display the previous request on error.
+  useEffect(() => {
+    if (!hosts.length) return;
+    const clear = () => setHosts([]);
+    const timeout = setTimeout(clear, 15000);
+    document.addEventListener("visibilitychange", clear);
+    return () => {
+      clearTimeout(timeout);
+      document.removeEventListener("visibilitychange", clear);
+    };
+  }, [hosts]);
   if (!api)
     return (
       <p>
@@ -75,6 +91,7 @@ function Mesh({ session }: { session: SessionId }) {
         disabled={busy || active === undefined}
         onClick={() =>
           void run(async () => {
+            setHosts([]);
             setRows([]);
             setTarget(undefined);
             setActive(
@@ -92,11 +109,53 @@ function Mesh({ session }: { session: SessionId }) {
             onClick={() =>
               void run(async () => {
                 setTarget(undefined);
-                setRows(await api.list({}, BACKGROUND_CONTEXT));
+                setRows([]);
+                setHosts([]);
+                if (navigation.kind !== "ready")
+                  throw new Error("Navigation unavailable");
+                setHosts(
+                  await navigation.held.plain.list({}, BACKGROUND_CONTEXT),
+                );
               })
             }
           >
             List mesh sessions
+          </button>
+          {hosts.map(({ peer, available, sessions }) => (
+            <section key={peer}>
+              <h4>{peer}</h4>
+              {!available ? (
+                <p>Host unavailable</p>
+              ) : sessions.length === 0 ? (
+                <p>No exported Roam sessions</p>
+              ) : (
+                <ul>
+                  {sessions.map(({ session: id, title, href }) => (
+                    <li key={`${peer}/${id}`}>
+                      {title}{" "}
+                      {href && (
+                        <a href={href} target="_blank" rel="noreferrer">
+                          Open on owner host
+                        </a>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          ))}
+          <button
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                setTarget(undefined);
+                setRows([]);
+                setHosts([]);
+                setRows(await api.list({}, BACKGROUND_CONTEXT));
+              })
+            }
+          >
+            List chat recipients
           </button>
           <ul>
             {rows.map((row) => (
@@ -104,11 +163,6 @@ function Mesh({ session }: { session: SessionId }) {
                 <button disabled={busy} onClick={() => setTarget(row)}>
                   {row.name} · {row.peer}
                 </button>
-                {row.href && (
-                  <a href={row.href} target="_blank" rel="noreferrer">
-                    Open on owner host
-                  </a>
-                )}
               </li>
             ))}
           </ul>
@@ -144,6 +198,10 @@ function Mesh({ session }: { session: SessionId }) {
       <output>{status}</output>
     </section>
   );
+}
+
+function Mesh({ session }: { session: SessionId }) {
+  return <MeshView key={session} session={session} />;
 }
 
 export default defineFacet((_host, self) => {

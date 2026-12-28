@@ -13,3 +13,18 @@ agents and brokers. Export consent is volatile: restart, reload or loss of the
 agent lease requires explicit re-export. This plugin exposes no worker, agent
 or control tools. A broker notification is not a delivery receipt; never
 retry an unknown result automatically.
+
+## Navigation v1
+
+Import `MeshNavigation` from `@pi-mesh/roam-trial/contract.ts`. Acquire it
+with `{session}` for the active local conversation, then call `list({}, ctx)`.
+Bound the acquisition as well as the read: an absent provider or unsupported
+version can remain pending. Clear previous links and show unavailable on failure;
+never fall back to a broker, a chat operation or another peer. Each peer returns
+`available` and `sessions` (stable `session`, exported `title`, optional `href`).
+Use `(peer, session)` as the key. An available peer may have no exported sessions.
+This is a snapshot, not an authorization grant. Refresh before reuse. The pane
+clears snapshots on refresh, visibility change and after 15 seconds.
+
+Only the server reads `roam-mesh.json` in the Roam data directory. There is
+no configuration environment override. The live test uses temporary directories.

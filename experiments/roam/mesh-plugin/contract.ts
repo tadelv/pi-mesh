@@ -5,31 +5,24 @@ import {
   method,
   obj,
   opt,
-  plugin,
   Server,
   SessionId,
   str,
+  type Static,
 } from "@earendil-works/pi-roam/v1";
+import { meshPlugin } from "./plugin.ts";
 
-export const meshPlugin = plugin("mesh.federation");
-const endpoint = obj({ peer: str(), id: str(), name: str(), href: opt(str()) });
-
-export const MeshPanel = meshPlugin.remote("panel", {
+// The only public import. A session id is a workspace, never an Intercom target.
+const host = obj({
+  peer: str(),
+  available: bool(),
+  sessions: arr(obj({ session: SessionId, title: str(), href: opt(str()) })),
+});
+export type NavigationHost = Static<typeof host>;
+export const MeshNavigation = meshPlugin.remote("navigation", {
   version: 1,
   hostAddress: () => Server(),
   params: { session: SessionId },
   admission: obj({}),
-  methods: {
-    status: method(obj({}), bool()),
-    participate: method(obj({ enabled: bool() }), bool()),
-    list: method(obj({}), arr(endpoint)),
-    send: method(
-      obj({
-        peer: str({ min: 1, max: 256 }),
-        id: str({ min: 1, max: 256 }),
-        text: str({ min: 1, max: 4096 }),
-      }),
-      str(),
-    ),
-  },
+  methods: { list: method(obj({}), arr(host)) },
 });

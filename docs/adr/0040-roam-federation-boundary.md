@@ -1,12 +1,12 @@
 # ADR 0040 — Share navigation, not mesh authority
 
-**Proposed for M6.** Keep the separate `pi-roam-federation` product out of the mesh dependency graph. A future human-facing navigator should not need a broker connection, credentials, execution grant or copy of the M6 chat panel to show permitted destinations.
+**Accepted for M6 implementation.** Keep the separate `pi-roam-federation` product out of the mesh dependency graph. A future human-facing navigator should not need a broker connection, credentials, execution grant or copy of the M6 chat panel to show permitted destinations.
 
 ## What exists
 
 The trial's `mesh.federation` is a plugin identifier, not the proposed human-facing product. `experiments/roam/mesh-plugin/contract.ts` combines participation, status, list and send. Its `contract.server.ts` exposes a `Bridge` implementation. `bridge.ts` uses a transient endpoint ID for chat, a separate `roam_session_id` for navigation and a locally pinned HTTPS origin. It currently folds failed host queries into an empty list. **Do not publish that interface as the federation API.**
 
-## Proposed seam
+## Decision
 
 1. Keep the existing owner controls, opt-in and chat in the mesh plugin. Put its privileged bridge behind a private implementation boundary. Publish a small versioned, read-only Roam contract in a separate import path, backed by the same server checks. No new A2A method is needed for this projection. Roam binds named contracts across plugin copies; use its contract mechanism, not an imported singleton or shared mutable object.
 2. The caller supplies the **local session context**, not an arbitrary network target. Enforce current installation ownership, session access and active export, as today. Deny when withdrawn, including during an outstanding request. No automatic export. If an installation-wide list independent of session participation is wanted later, decide its consent model separately. Do not silently relax ADR 0036 to populate a sidebar.

@@ -10,6 +10,16 @@ import type {
   PeerRecord,
   PresencePrincipal,
 } from "@pi-mesh/agent/roam";
+import type { NavigationHost } from "./contract.ts";
+
+type Destination = {
+  id: string;
+  name: string;
+  session?: SessionId;
+  href?: string;
+};
+type Listing = { peer: string; available: boolean; rows: Destination[] };
+
 type Export = {
   readonly session: SessionId;
   readonly endpoint: string;
@@ -89,16 +99,18 @@ export class Bridge {
   private closed = false;
   private readonly deliver: Delivery;
 
-  constructor(deliver: Delivery) {
+  private readonly configPath: () => string;
+  constructor(deliver: Delivery, configPath: () => string) {
+    this.configPath = configPath;
     this.deliver = deliver;
   }
 
   private async load() {
     const config = record(
-      JSON.parse(await readFile(path(process.env.PI_MESH_ROAM_CONFIG), "utf8")),
+      JSON.parse(await readFile(path(this.configPath()), "utf8")),
     );
     if (!config || !port(config.agentPort))
-      throw new Error("Configure the isolated local mesh agent first");
+      throw new Error("Configure the local mesh agent first");
     const broker = path(config.secondarySocket);
     const origins = pinnedOrigins(
       config.origins,
@@ -425,44 +437,97 @@ export class Bridge {
     };
   }
 
-  async list(session: SessionId, current: () => void) {
-    if (!this.active(session)) return [];
+  // Pin a request to one participation generation. Withdrawal followed by a
+  // quick re-export must not resurrect the previous request.
+  guard(session: SessionId, current: () => void) {
+    const entry = this.exports.get(session);
+    const check = () => {
+      current();
+      if (!entry || !this.live(entry))
+        throw new Error("Mesh export is not active");
+    };
+    check();
+    return check;
+  }
+
+  private async roster(current: () => void): Promise<Listing[]> {
     current();
     const { agent, peers, options, origins } = await this.peers();
-    const rows = await Promise.allSettled(
+    const results = await Promise.allSettled(
       peers.map(async (peer) => {
         current();
-        if (!this.active(session)) return [];
         await agent.handshake(peer, options);
         current();
-        if (!this.active(session)) return [];
         const visible = record(
           await agent.sendSkill(peer, "intercom.list", {}, options),
         )?.sessions;
-        if (!Array.isArray(visible)) return [];
-        return visible.flatMap((value) => {
+        if (!Array.isArray(visible)) throw new Error("Invalid roster");
+        const origin = origins.get(peer.id);
+        const seen = new Set<string>();
+        return visible.map((value): Destination => {
           const p = record(value);
-          if (!p || typeof p.id !== "string") return [];
-          const origin = origins.get(peer.id);
-          const href =
-            origin && uuid(p.roam_session_id)
-              ? `${origin}/at/w/${encodeURIComponent(p.roam_session_id)}`
-              : undefined;
-          return [
-            {
-              peer: peer.id,
-              id: p.id,
-              name: typeof p.name === "string" ? p.name : p.id,
-              ...(href ? { href } : {}),
-            },
-          ];
+          if (!p || typeof p.id !== "string")
+            throw new Error("Invalid endpoint");
+          const name = typeof p.name === "string" ? p.name : "Untitled";
+          if (p.roam_session_id === undefined) return { id: p.id, name };
+          if (
+            !uuid(p.roam_session_id) ||
+            !p.id.startsWith(agent.ROAM_ENDPOINT_PREFIX) ||
+            seen.has(p.roam_session_id)
+          )
+            throw new Error("Ambiguous Roam endpoint");
+          seen.add(p.roam_session_id);
+          const session = p.roam_session_id as SessionId;
+          return {
+            id: p.id,
+            name,
+            session,
+            ...(origin
+              ? { href: `${origin}/at/w/${encodeURIComponent(session)}` }
+              : {}),
+          };
         });
       }),
     );
     current();
-    return this.active(session)
-      ? rows.flatMap((row) => (row.status === "fulfilled" ? row.value : []))
-      : [];
+    const hosts = new Map<string, Listing>();
+    for (const id of origins.keys())
+      hosts.set(id, { peer: id, available: false, rows: [] });
+    results.forEach((result, index) => {
+      const peer = peers[index]!.id;
+      hosts.set(
+        peer,
+        result.status === "fulfilled"
+          ? { peer, available: true, rows: result.value }
+          : { peer, available: false, rows: [] },
+      );
+    });
+    return [...hosts.values()];
+  }
+
+  async navigate(current: () => void): Promise<NavigationHost[]> {
+    return (await this.roster(current)).map(({ peer, available, rows }) => ({
+      peer,
+      available,
+      sessions: rows.flatMap(({ session, name, href }) =>
+        session ? [{ session, title: name, ...(href ? { href } : {}) }] : [],
+      ),
+    }));
+  }
+
+  async list(session: SessionId, current: () => void) {
+    if (!this.active(session)) return [];
+    const active = this.guard(session, current);
+    const listings = await this.roster(active);
+    active();
+    return listings.flatMap(({ peer, rows }) =>
+      rows.map(({ id, name, href }) => ({
+        peer,
+        id,
+        name,
+        ...(href ? { href } : {}),
+      })),
+    );
   }
 
   async send(
@@ -474,15 +539,13 @@ export class Bridge {
   ) {
     if (!this.active(session) || !text.trim() || Buffer.byteLength(text) > 4096)
       throw new Error("Mesh chat is unavailable");
-    current();
+    const active = this.guard(session, current);
     const { agent, peers, options } = await this.peers();
     const peer = peers.find((item) => item.id === peerId);
     if (!peer) throw new Error("Exact mesh host is unavailable");
-    current();
-    if (!this.active(session)) throw new Error("Mesh export is not active");
+    active();
     await agent.handshake(peer, options);
-    current();
-    if (!this.active(session)) throw new Error("Mesh export is not active");
+    active();
     try {
       const result = record(
         await agent.sendSkill(

@@ -26,8 +26,14 @@ import {
   SessionWorkspace,
 } from "@earendil-works/pi-roam/v1/sessions";
 import { Bridge } from "./bridge.ts";
-import { meshPlugin, MeshPanel } from "./contract.ts";
-import { Engine } from "./contract.server.ts";
+import { MeshPanel } from "./own.ts";
+import { meshPlugin } from "./plugin.ts";
+import { MeshNavigation } from "./contract.ts";
+import { join } from "node:path";
+
+const Engine = meshPlugin.registry<Bridge, Bridge | undefined>("engine", {
+  version: 1,
+});
 
 async function existing(ctx: Ctx<PiRoamPrincipal>, session: SessionId) {
   const place = await ctx.get(Workspace, { workspace: session });
@@ -41,6 +47,37 @@ async function existing(ctx: Ctx<PiRoamPrincipal>, session: SessionId) {
   }
 }
 
+async function authorize(
+  ctx: Ctx<PiRoamPrincipal>,
+  principal: PiRoamPrincipal,
+  session: SessionId,
+  bridge: Bridge | undefined,
+  runtime: ServerRuntime,
+) {
+  if (!bridge || principal.kind !== "person")
+    throw forbidden("Mesh is available to the Roam owner only");
+  const key = callerKey(principal);
+  const name = await runtime.host.root(async (root) => {
+    const owner = await root.get(OwnerAccess, { callerKey: key });
+    const access = await root.get(SessionAccess, {
+      session,
+      callerKey: key,
+    });
+    if (
+      !(await until(owner.owner, () => true, root)) ||
+      !(await until(access.answer, () => true, root))
+    ) {
+      throw forbidden("Mesh requires current Roam owner and session access");
+    }
+    return existing(root, session);
+  }, ctx);
+  ctx.abortSignal?.throwIfAborted();
+  return {
+    bridge,
+    name,
+    current: () => ctx.abortSignal?.throwIfAborted(),
+  };
+}
 export default defineFacet((host) => {
   host.serve(Engine, { compose: (table) => table[0]?.value });
   contribute(host, meshPlugin.id("relay"), (self) => {
@@ -85,6 +122,7 @@ export default defineFacet((host) => {
           withAbortSignal(AbortSignal.timeout(12_000), BACKGROUND_CONTEXT),
         );
       },
+      () => join(runtime.value.dataDir, "roam-mesh.json"),
     );
     self.open(
       async () => bridge,
@@ -117,38 +155,34 @@ export default defineFacet((host) => {
   });
 
   host.serve(
+    MeshNavigation,
+    ({ session }, principal, _admitted, self) => {
+      const engine = self.registry(Engine);
+      const runtime = self.registry(ServerRuntime);
+      return {
+        list: async (_input, ctx) => {
+          const check = () =>
+            authorize(ctx, principal, session, engine.value, runtime.value);
+          const { bridge, current } = await check();
+          const active = bridge.guard(session, current);
+          const rows = await bridge.navigate(active);
+          if ((await check()).bridge !== bridge)
+            throw forbidden("Mesh provider changed");
+          active();
+          return rows;
+        },
+      };
+    },
+    { admit: admitOwner },
+  );
+
+  host.serve(
     MeshPanel,
     ({ session }, principal, _admitted, self) => {
       const engine = self.registry(Engine);
       const runtime = self.registry(ServerRuntime);
-      const check = async (ctx: Ctx<PiRoamPrincipal>) => {
-        const bridge = engine.value;
-        if (!bridge || principal.kind !== "person")
-          throw forbidden("Mesh is available to the Roam owner only");
-        const key = callerKey(principal);
-        const name = await runtime.value.host.root(async (root) => {
-          const owner = await root.get(OwnerAccess, { callerKey: key });
-          const access = await root.get(SessionAccess, {
-            session,
-            callerKey: key,
-          });
-          if (
-            !(await until(owner.owner, () => true, root)) ||
-            !(await until(access.answer, () => true, root))
-          ) {
-            throw forbidden(
-              "Mesh requires current Roam owner and session access",
-            );
-          }
-          return existing(root, session);
-        }, ctx);
-        ctx.abortSignal?.throwIfAborted();
-        return {
-          bridge,
-          name,
-          current: () => ctx.abortSignal?.throwIfAborted(),
-        };
-      };
+      const check = (ctx: Ctx<PiRoamPrincipal>) =>
+        authorize(ctx, principal, session, engine.value, runtime.value);
       return {
         status: async (_input, ctx) =>
           (await check(ctx)).bridge.active(session),

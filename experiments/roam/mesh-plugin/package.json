@@ -11,5 +11,16 @@
   "peerDependencies": {
     "@earendil-works/pi-roam": "1.12.0",
     "@pi-mesh/agent": "0.0.0"
-  }
+  },
+  "exports": {
+    "./contract.ts": "./contract.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  },
+  "license": "GPL-3.0-or-later",
+  "keywords": [
+    "pi-roam-plugin"
+  ],
+  "description": "Owner-only discovery, chat and links for existing sessions."
 }

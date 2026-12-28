@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  copyFile,
+  writeFile,
+  rm,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,6 +26,7 @@ import {
   Workspace,
   idOf,
   withTicks,
+  withAbortSignal,
   SIGN_IN_STORAGE,
 } from "@earendil-works/pi-roam/v1";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
@@ -312,10 +320,9 @@ async function fixture(closers) {
   };
 }
 
-async function setConfig(host, other) {
-  process.env.PI_MESH_ROAM_CONFIG = join(host.dir, "roam.json");
+async function setConfig(host, other, side) {
   await writeFile(
-    process.env.PI_MESH_ROAM_CONFIG,
+    join(side.roam.dataDir, "roam-mesh.json"),
     JSON.stringify({
       agentPort: host.peer.port,
       secondarySocket: host.socket,
@@ -394,7 +401,7 @@ test(
     );
     const agent = await import(pathToFileURL(M6_AGENT_MODULE));
     const { MeshPanel } = await import(
-      pathToFileURL(join(M6_PLUGIN_ROOT, "contract.ts"))
+      pathToFileURL(join(M6_PLUGIN_ROOT, "own.ts"))
     );
     const base = await mkdtemp(join(tmpdir(), "m6l."));
     const closers = [];
@@ -432,6 +439,35 @@ test(
             c,
           );
       };
+      // Independent consumer: only the public contract and its namespace.
+      await copyFile(
+        join(M6_PLUGIN_ROOT, "plugin.ts"),
+        join(base, "plugin.ts"),
+      );
+      const schema = await readFile(
+        join(M6_PLUGIN_ROOT, "contract.ts"),
+        "utf8",
+      );
+      async function consumer(name, text) {
+        const path = join(base, `${name}.ts`);
+        await writeFile(path, text);
+        return (await import(pathToFileURL(path))).MeshNavigation;
+      }
+      const MeshNavigation = await consumer("navigation", schema);
+      const navigation = async (
+        side,
+        who = side.admin,
+        contract = MeshNavigation,
+      ) => {
+        const client = await side.roam.client(who, c);
+        return client.root(
+          async (ctx) => {
+            const route = await ctx.get(contract, { session: side.session });
+            return route.list({}, ctx);
+          },
+          withAbortSignal(AbortSignal.timeout(3000), c),
+        );
+      };
       const src = await as(source);
       const dest = await as(destination);
       const viewer = await person(
@@ -454,7 +490,12 @@ test(
         false,
         "consent defaults off",
       );
-      await setConfig(a, { peer: b.peer, port: destination.port });
+      await assert.rejects(
+        navigation(source),
+        /not active|forbidden/i,
+        "navigation cannot opt an unexported source in",
+      );
+      await setConfig(a, { peer: b.peer, port: destination.port }, source);
       assert.equal(
         await src((panel, ctx) => panel.participate({ enabled: true }, ctx)),
         true,
@@ -465,7 +506,12 @@ test(
         [],
         "remote session is not listed before its owner opts in",
       );
-      await setConfig(b, { peer: a.peer, port: source.port });
+      assert.deepEqual(
+        await navigation(source),
+        [{ peer: b.peer.id, available: true, sessions: [] }],
+        "a reachable host with no exports is not offline",
+      );
+      await setConfig(b, { peer: a.peer, port: source.port }, destination);
       assert.equal(
         await dest((panel, ctx) => panel.participate({ enabled: true }, ctx)),
         true,
@@ -487,7 +533,112 @@ test(
         {},
         "registration and discovery never wake the worker",
       );
+      await assert.rejects(
+        navigation(destination, viewer),
+        /owner|forbidden/i,
+        "read projection still requires the installation owner",
+      );
+      const expectedNav = [
+        {
+          peer: b.peer.id,
+          available: true,
+          sessions: [
+            {
+              session: destination.session,
+              title: remote.name,
+              href: remote.href,
+            },
+          ],
+        },
+      ];
+      assert.deepEqual(
+        await navigation(source),
+        expectedNav,
+        "only public navigation fields and the stable workspace id cross the contract",
+      );
+      assert.deepEqual(
+        await destination.roam.workers(c),
+        {},
+        "navigation does not wake the destination",
+      );
       if (process.env.CHROMIUM_BIN) await browserLink(source, remote);
+      for (const [label, code] of [
+        ["wrong-version", schema.replace("version: 1", "version: 2")],
+        ["absent-provider", schema.replace('"navigation"', '"absent"')],
+      ]) {
+        const unsupported = await consumer(label, code);
+        await assert.rejects(
+          navigation(source, source.admin, unsupported),
+          /not found|unknown|unavailable|version|not served|abort|timeout|mismatch/i,
+          `${label} cannot silently resolve to a working route`,
+        );
+      }
+      const twin = await machine(agent, key, "twin", base, closers);
+      const other = await fixture(closers);
+      await setConfig(twin, { peer: a.peer, port: source.port }, other);
+      twin.allowed.add(a.peer.id);
+      a.registry.add(twin.peer);
+      const third = await as(other);
+      await third((panel, ctx) => panel.participate({ enabled: true }, ctx));
+      assert.deepEqual(
+        (await navigation(source)).sort((x, y) => x.peer.localeCompare(y.peer)),
+        [
+          ...expectedNav,
+          {
+            peer: twin.peer.id,
+            available: true,
+            sessions: [{ session: other.session, title: remote.name }],
+          },
+        ].sort((x, y) => x.peer.localeCompare(y.peer)),
+        "same-title hosts keep separate stable identities without borrowing a pinned origin",
+      );
+      assert.deepEqual(other.starts, [], "listing a namesake starts no worker");
+      await third((panel, ctx) => panel.participate({ enabled: false }, ctx));
+      a.registry.remove("mesh", twin.peer.id);
+
+      // Hold a real, non-empty response so re-export cannot hide the withdrawal.
+      const client = agent.IntercomClient.prototype;
+      const originalList = client.listSessions;
+      const releaseRead = Promise.withResolvers();
+      let held = false;
+      client.listSessions = async function (...args) {
+        const rows = await originalList.apply(this, args);
+        if (
+          this.socketPath === b.socket &&
+          !held &&
+          rows.some((row) => row.id === remote.id)
+        ) {
+          held = true;
+          await releaseRead.promise;
+        }
+        return rows;
+      };
+      try {
+        const stale = assert.rejects(
+          navigation(source),
+          /not active|forbidden/i,
+          "withdrawal during a read discards even a successful old response",
+        );
+        await untilClause(
+          "read captured an actual exported session",
+          () => held,
+        );
+        for (const enabled of [false, true])
+          assert.equal(
+            await src((panel, ctx) => panel.participate({ enabled }, ctx)),
+            enabled,
+          );
+        releaseRead.resolve();
+        await stale;
+        assert.deepEqual(
+          await navigation(source),
+          expectedNav,
+          "fresh generation can list immediately",
+        );
+      } finally {
+        client.listSessions = originalList;
+        releaseRead.resolve();
+      }
       assert.deepEqual(
         [a.jobActions, b.jobActions],
         [[], []],
@@ -790,6 +941,11 @@ test(
           undefined,
           "a manually launched terminal never gets a Roam link",
         );
+        assert.equal(
+          (await navigation(source)).flatMap((host) => host.sessions).length,
+          1,
+          "terminal recipients stay out of navigation",
+        );
         const addressTerminal = (text) =>
           src((panel, ctx) =>
             panel.send({ peer: terminal.peer.id, id: manual.id, text }, ctx),
@@ -901,6 +1057,11 @@ test(
         /mesh chat is unavailable/i,
         "withdrawal disables outbound chat while the destination is live",
       );
+      await assert.rejects(
+        navigation(source),
+        /not active|forbidden/i,
+        "withdrawal disables navigation",
+      );
       const local = `M6-local-${randomUUID()}`;
       await ownerFeed(source, (feed, ctx) =>
         withTicks(feed, "send").submit(
@@ -947,6 +1108,11 @@ test(
         "source re-exports for the destination stop and offline checks",
       );
 
+      assert.deepEqual(
+        (await navigation(source)).filter((h) => h.peer === b.peer.id),
+        expectedNav,
+        "re-export preserves stable destination identity",
+      );
       await (await destination.runner()).stop(destination.session);
       assert.match(
         await send("Should not restart a stopped worker"),
@@ -1025,8 +1191,18 @@ test(
       );
       assert.deepEqual(b.jobActions, [...jobCheckpoint, "stop"]);
       assert.deepEqual(destination.roam.errors, []);
+      assert.deepEqual(
+        (await navigation(source)).find((h) => h.peer === b.peer.id),
+        { peer: b.peer.id, available: true, sessions: [] },
+        "withdrawal drops links on a live peer",
+      );
       await destination.roam.close(c);
       await b.stop();
+      assert.deepEqual(
+        (await navigation(source)).find((h) => h.peer === b.peer.id),
+        { peer: b.peer.id, available: false, sessions: [] },
+        "offline peer has no cached link or error details",
+      );
       assert.deepEqual(
         await src((panel, ctx) => panel.list({}, ctx)),
         [],
@@ -1044,7 +1220,6 @@ test(
       );
       assert.deepEqual(source.roam.errors, []);
     } finally {
-      delete process.env.PI_MESH_ROAM_CONFIG;
       for (const close of closers.reverse()) await close();
       await rm(base, { recursive: true, force: true, maxRetries: 3 });
     }

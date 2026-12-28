@@ -121,11 +121,9 @@ checks. The test reads the destination's history as its owner, not through the
 source plugin, and checks credential-free links and offline refusal.
 
 The agent tests separately cover registration proof, revocation between send
-and claim, concurrent claims, rebind, TTL and capacity. The current agent
-client is HTTP: the facet dials only loopback endpoints from the local mesh
-registry and does not add LAN encryption or direct static peers. A physical
-two-host trial needs independently configured confidential transport and has
-not been verified here. No production cutover or M7 work is implied.
+and claim, concurrent claims, rebind, TTL and capacity. The live harness also requires OpenSSL 3 and uses temporary
+certificates for independent remote-only mTLS listeners on loopback. A physical
+two-host trial with actual discovery remains a separate release gate.
 
 ## Disposable package lifecycle
 
@@ -142,7 +140,8 @@ For this isolated build start a private secondary Intercom broker first, then
 the disposable swarmed mesh agent with that secondary socket, then Roam. Never
 reuse an occupied secondary slot. Put `roam-mesh.json` in the private Roam
 data directory, mode 0600. It names `agentPort` (local loopback), absolute
-`identityFile`, `swarmKeyFile`, `secondarySocket`, and `origins` (peer ID to
+`identityFile`, `swarmKeyFile`, `secondarySocket`, `roamTlsConfig` (path to the
+operator TLS file from [deployment](../../docs/DEPLOYMENT.md)), and `origins` (peer ID to
 pinned browser HTTPS origin). Only the disposable harness permits loopback
 HTTP navigation. Withdraw before removal; remove only the plugin directory
 and restart the disposable host. Do not remove its sessions or credentials.

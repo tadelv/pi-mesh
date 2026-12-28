@@ -66,7 +66,53 @@ async function untilClause(name, probe) {
   assert.fail(name);
 }
 
-async function machine(agent, key, label, base, closers, terminal = false) {
+// Disposable operator bindings. HTTP remains the local agent API, not a
+// substitute for the distinct remote-only listener, even on this one host.
+async function transport(base) {
+  const dist = pathToFileURL(process.env.M6_AGENT_MODULE);
+  const { loadRoamTlsConfig } = await import(new URL("./roam-client.js", dist));
+  const { makeRoamPki, writeRoamConfig, reserveLoopbackPort } = await import(
+    new URL("../test/roam-tls-fixture.ts", dist)
+  );
+  const pki = await makeRoamPki(base);
+  const labels = { a: "agent", b: "client", twin: "unmapped", t: "terminal" };
+  const ports = [];
+  const bindings = new Map();
+  try {
+    for (const [label, leaf] of Object.entries(labels)) {
+      const held = await reserveLoopbackPort();
+      ports.push(held);
+      bindings.set(label, {
+        id: randomUUID(),
+        host: "127.0.0.1",
+        port: held.port,
+        fingerprint256: pki[leaf].fingerprint256,
+      });
+    }
+  } finally {
+    await Promise.all(ports.map((p) => p.close()));
+  }
+  return async (label) => {
+    const role = label === "p" ? "a" : label;
+    const { id, host, port } = bindings.get(role);
+    const peers = [...bindings.values()].filter((peer) => peer.id !== id);
+    const file = await writeRoamConfig(base, labels[role], {
+      listen: { host, port },
+      peers,
+    });
+    return { file, id, roamTls: await loadRoamTlsConfig(file) };
+  };
+}
+
+async function machine(
+  agent,
+  key,
+  label,
+  base,
+  closers,
+  tls,
+  terminal = false,
+) {
   const dir = join(base, label);
   await mkdir(dir);
   const socket = join(dir, "intercom/broker.sock");
@@ -92,7 +138,7 @@ async function machine(agent, key, label, base, closers, terminal = false) {
   await untilClause(`${label}: stock broker is healthy`, () =>
     agent.probeIntercomBroker(socket, 100),
   );
-  const identity = { peerId: randomUUID(), name: label };
+  const identity = { peerId: tls.id, name: label };
   const registry = new agent.PeerRegistry();
   const allowed = new Set();
   const jobSession = randomUUID();
@@ -120,6 +166,7 @@ async function machine(agent, key, label, base, closers, terminal = false) {
   const a2a = agent.createAgentServer({
     host: "127.0.0.1",
     port: 0,
+    roamTls: tls.roamTls,
     swarmKey: key,
     identity,
     registry,
@@ -159,6 +206,7 @@ async function machine(agent, key, label, base, closers, terminal = false) {
   return {
     dir,
     socket,
+    tlsFile: tls.file,
     registry,
     allowed,
     peer,
@@ -330,6 +378,7 @@ async function setConfig(host, other, side) {
     join(side.roam.dataDir, "roam-mesh.json"),
     JSON.stringify({
       agentPort: host.peer.port,
+      roamTlsConfig: host.tlsFile,
       secondarySocket: host.socket,
       identityFile: join(host.dir, "identity"),
       swarmKeyFile: join(host.dir, "key"),
@@ -412,8 +461,9 @@ test(
     const closers = [];
     const key = randomBytes(32);
     try {
-      const a = await machine(agent, key, "a", base, closers);
-      const b = await machine(agent, key, "b", base, closers);
+      const tls = await transport(base);
+      const a = await machine(agent, key, "a", base, closers, await tls("a"));
+      const b = await machine(agent, key, "b", base, closers, await tls("b"));
       a.registry.add(b.peer);
       b.registry.add(a.peer);
       b.allowed.add(a.peer.id);
@@ -473,6 +523,8 @@ test(
           withAbortSignal(AbortSignal.timeout(3000), c),
         );
       };
+      const reachable = async () =>
+        (await navigation(source)).filter((h) => h.available);
       const src = await as(source);
       const dest = await as(destination);
       const viewer = await person(
@@ -512,7 +564,7 @@ test(
         "remote session is not listed before its owner opts in",
       );
       assert.deepEqual(
-        await navigation(source),
+        await reachable(),
         [{ peer: b.peer.id, available: true, sessions: [] }],
         "a reachable host with no exports is not offline",
       );
@@ -557,7 +609,7 @@ test(
         },
       ];
       assert.deepEqual(
-        await navigation(source),
+        await reachable(),
         expectedNav,
         "only public navigation fields and the stable workspace id cross the contract",
       );
@@ -565,6 +617,48 @@ test(
         await destination.roam.workers(c),
         {},
         "navigation does not wake the destination",
+      );
+      const trust = await readFile(a.tlsFile, "utf8");
+      const changed = JSON.parse(trust);
+      const binding = changed.peers.find((p) => p.id === b.peer.id);
+      binding.fingerprint256 = Array(32).fill("00").join(":");
+      await writeFile(a.tlsFile, JSON.stringify(changed));
+      const unavailable = async (reason) =>
+        assert.deepEqual(
+          (await navigation(source)).find((h) => h.peer === b.peer.id),
+          { peer: b.peer.id, available: false, sessions: [] },
+          reason,
+        );
+      await unavailable(
+        "a changed pin blocks a reachable host despite working HTTP discovery",
+      );
+      changed.peers = changed.peers.filter((p) => p.id !== b.peer.id);
+      await writeFile(a.tlsFile, JSON.stringify(changed));
+      await unavailable(
+        "removed TLS binding cannot fall back to the advertised HTTP address",
+      );
+      await assert.rejects(
+        src((panel, ctx) =>
+          panel.send({ peer: b.peer.id, id: remote.id, text: "Unmapped" }, ctx),
+        ),
+        /host is unavailable/i,
+        "send resolves current bindings rather than reusing a previous listing",
+      );
+      await writeFile(a.tlsFile, trust);
+      assert.deepEqual(
+        await reachable(),
+        expectedNav,
+        "restored pin resumes discovery without a plugin restart",
+      );
+      a.registry.add({ ...b.peer, lastSeen: Date.now() - 60000 });
+      await unavailable(
+        "stale discovery cannot retain a pinned navigation row",
+      );
+      a.registry.add(b.peer);
+      assert.deepEqual(
+        await reachable(),
+        expectedNav,
+        "fresh discovery restores the exact peer",
       );
       if (process.env.CHROMIUM_BIN) await browserLink(source, remote);
       for (const [label, code] of [
@@ -578,15 +672,31 @@ test(
           `${label} cannot silently resolve to a working route`,
         );
       }
-      const twin = await machine(agent, key, "twin", base, closers);
+      const twin = await machine(
+        agent,
+        key,
+        "twin",
+        base,
+        closers,
+        await tls("twin"),
+      );
       const other = await fixture(closers);
       await setConfig(twin, { peer: a.peer, port: source.port }, other);
       twin.allowed.add(a.peer.id);
-      a.registry.add(twin.peer);
+      assert.deepEqual(
+        (await navigation(source)).find((h) => h.peer === twin.peer.id),
+        { peer: twin.peer.id, available: false, sessions: [] },
+        "configured but undiscovered host is unavailable even without a browser origin",
+      );
+      a.registry.add({
+        ...twin.peer,
+        host: "does-not-resolve.invalid",
+        port: 1,
+      });
       const third = await as(other);
       await third((panel, ctx) => panel.participate({ enabled: true }, ctx));
       assert.deepEqual(
-        (await navigation(source)).sort((x, y) => x.peer.localeCompare(y.peer)),
+        (await reachable()).sort((x, y) => x.peer.localeCompare(y.peer)),
         [
           ...expectedNav,
           {
@@ -636,7 +746,7 @@ test(
         releaseRead.resolve();
         await stale;
         assert.deepEqual(
-          await navigation(source),
+          await reachable(),
           expectedNav,
           "fresh generation can list immediately",
         );
@@ -925,7 +1035,15 @@ test(
 
       let terminal;
       if (process.env.M6_PI_CLI) {
-        terminal = await machine(agent, key, "t", base, closers, true);
+        terminal = await machine(
+          agent,
+          key,
+          "t",
+          base,
+          closers,
+          await tls("t"),
+          true,
+        );
         terminal.allowed.add(a.peer.id);
         b.allowed.add(terminal.peer.id);
         a.registry.add(terminal.peer);
@@ -1239,7 +1357,15 @@ test(
     const closers = [];
     try {
       const agent = await import(pathToFileURL(process.env.M6_AGENT_MODULE));
-      const me = await machine(agent, randomBytes(32), "p", base, closers);
+      const tls = await transport(base);
+      const me = await machine(
+        agent,
+        randomBytes(32),
+        "p",
+        base,
+        closers,
+        await tls("p"),
+      );
       const data = join(base, "data");
       const installed = join(data, "plugins", "mesh.federation");
       await cp(process.env.M6_PLUGIN_ROOT, installed, { recursive: true });

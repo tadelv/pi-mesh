@@ -112,6 +112,8 @@ export class Bridge {
     if (!config || !port(config.agentPort))
       throw new Error("Configure the local mesh agent first");
     const broker = path(config.secondarySocket);
+    const tlsFile = path(config.roamTlsConfig);
+    await agent.loadRoamTlsConfig(tlsFile);
     const origins = pinnedOrigins(
       config.origins,
       config.allowLoopbackNavigation === true,
@@ -129,7 +131,7 @@ export class Bridge {
       timeoutMs: 5500,
     };
     await agent.handshake(local, options);
-    return { agent, broker, origins, local, options };
+    return { agent, broker, origins, local, options, tlsFile };
   }
 
   private ready() {
@@ -412,28 +414,34 @@ export class Bridge {
       ),
     )?.peers;
     if (!Array.isArray(raw)) throw new Error("Mesh inventory unavailable");
-    const peers = raw.flatMap((value) => {
+    // Never dial an advertised host. Refresh operator bindings for every read
+    // or send, including after certificate rotation. Local calls above and
+    // presence/claims always retain the original loopback-only options.
+    const roamTls = await agent.loadRoamTlsConfig(config.tlsFile);
+    const rows = raw.map((value) => {
       const p = record(value);
-      // The current mesh client speaks HTTP. Do not send it over LAN; isolated
-      // tests use loopback agent endpoints (or operator-provided tunnels).
-      if (
-        !p ||
-        !uuid(p.id) ||
-        typeof p.host !== "string" ||
-        !config.agent.isLoopbackRemoteAddress(p.host) ||
-        !port(p.port) ||
-        p.id === config.local.id ||
-        !Array.isArray(p.skills) ||
-        !p.skills.includes("intercom.list")
-      )
-        return [];
-      return [this.peer(p.id, p.host, p.port)];
+      if (!p || typeof p.id !== "string")
+        throw new Error("Invalid mesh inventory");
+      return {
+        id: p.id,
+        serviceType:
+          p.serviceType === "mesh" ? ("mesh" as const) : ("control" as const),
+        expiresAt: typeof p.expiresAt === "number" ? p.expiresAt : 0,
+      };
+    });
+    const configured = roamTls.peerIds.filter((id) => id !== config.local.id);
+    if (configured.length > 32)
+      throw new Error("Too many configured mesh peers");
+    const peers = configured.flatMap((id) => {
+      const peer = agent.resolveRoamTlsPeer(rows, id, roamTls);
+      return peer ? [peer] : [];
     });
     return {
-      ...config,
-      peers: peers
-        .filter((peer) => peers.filter((p) => p.id === peer.id).length === 1)
-        .slice(0, 32),
+      agent,
+      peers,
+      configured,
+      origins: config.origins,
+      options: { ...config.options, roamTls },
     };
   }
 
@@ -452,7 +460,7 @@ export class Bridge {
 
   private async roster(current: () => void): Promise<Listing[]> {
     current();
-    const { agent, peers, options, origins } = await this.peers();
+    const { agent, peers, options, origins, configured } = await this.peers();
     const results = await Promise.allSettled(
       peers.map(async (peer) => {
         current();
@@ -491,7 +499,7 @@ export class Bridge {
     );
     current();
     const hosts = new Map<string, Listing>();
-    for (const id of origins.keys())
+    for (const id of new Set([...configured, ...origins.keys()]))
       hosts.set(id, { peer: id, available: false, rows: [] });
     results.forEach((result, index) => {
       const peer = peers[index]!.id;

@@ -42,7 +42,7 @@ refusals must not wake workers. Never replace missing targets or retry a send
 whose outcome is unknown.
 
 **Partial implementation:** authenticated `intercom.send` now has an exact,
-live-only target selector. Roam delivery is blocked on
+live-only target selector. Roam delivery must follow
 [ADR 0037](../docs/adr/0037-roam-m6-relay-admission.md): the stock broker frame
 does not prove an original mesh sender or grant. Stock compatibility is not
 end-to-end federation evidence.

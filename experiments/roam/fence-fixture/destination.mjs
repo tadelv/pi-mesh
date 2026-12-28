@@ -72,40 +72,14 @@ export async function makeDestination(
           return true;
         },
       );
-  const { root, session, conversation, project, machine, folder, provider } =
-    host;
+  const { root, session, conversation } = host;
   const ref = { peer, session, conversation, attempt: attempt_id };
   const refuse = () => {
     throw Error("Destination approval unavailable");
   };
   async function verifyTarget() {
-    if (withdrawn || (await realpath(folder)) !== folder) return refuse();
-    await root(async (ctx) => {
-      const projectRef = await ctx.get(Workspace, { workspace: project });
-      const entries = await until(projectRef.children, () => true, ctx);
-      const matches = entries.rows.filter(
-        (r) => r.workspace === session && r.kind === SessionWorkspace.name,
-      );
-      const presence = matches[0]?.presence;
-      if (
-        matches.length !== 1 ||
-        presence?.kind !== "present" ||
-        presence.access.private !== true ||
-        presence.access.count !== 0 ||
-        presence.access.elevated !== 0
-      )
-        return refuse();
-      const current = await host.inspect(ctx);
-      if (
-        current.main !== conversation ||
-        current.model?.provider !== provider ||
-        current.model?.model !== "faux-1" ||
-        current.model?.thinking !== "off" ||
-        current.location?.machine !== machine ||
-        current.location?.folder !== folder
-      )
-        return refuse();
-    });
+    if (withdrawn) return refuse();
+    await verifyPrivateTarget(host);
   }
   let decisionEpoch = 0;
   let observation,
@@ -517,4 +491,38 @@ export async function makeDestination(
     return { host, allowRead, revokeRead, readOutcome };
   }
   return destination;
+}
+export async function verifyPrivateTarget(host) {
+  const { root, project, session, conversation, folder, machine, provider } =
+    host;
+  const refuse = () => {
+    throw Error("Destination approval unavailable");
+  };
+  if ((await realpath(folder)) !== folder) return refuse();
+  await root(async (ctx) => {
+    const projectRef = await ctx.get(Workspace, { workspace: project });
+    const entries = await until(projectRef.children, () => true, ctx);
+    const matches = entries.rows.filter(
+      (r) => r.workspace === session && r.kind === SessionWorkspace.name,
+    );
+    const presence = matches[0]?.presence;
+    if (
+      matches.length !== 1 ||
+      presence?.kind !== "present" ||
+      presence.access.private !== true ||
+      presence.access.count !== 0 ||
+      presence.access.elevated !== 0
+    )
+      return refuse();
+    const current = await host.inspect(ctx);
+    if (
+      current.main !== conversation ||
+      current.model?.provider !== provider ||
+      current.model?.model !== "faux-1" ||
+      current.model?.thinking !== "off" ||
+      current.location?.machine !== machine ||
+      current.location?.folder !== folder
+    )
+      return refuse();
+  });
 }

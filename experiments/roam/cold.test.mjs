@@ -69,3 +69,72 @@ for (const stop of [false, true])
         );
     },
   );
+
+for (const lose of [false, true])
+  test(
+    `ADR 0060 both controllers cold: ${lose ? "lost receipt" : "accepted receipt"}`,
+    { timeout: 60000 },
+    async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), "pair-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const caller = randomUUID(),
+        destinationId = randomUUID();
+      async function generation(paths) {
+        const child = fork(
+          new URL("./fence-fixture/cold-pair.mjs", import.meta.url),
+          [],
+          { env: { ...process.env, TMPDIR: dir }, timeout: 18000 },
+        );
+        let result;
+        child.once("message", (message) => {
+          result = message;
+        });
+        const exit = once(child, "exit");
+        child.send({ caller, destinationId, paths, lose });
+        assert.deepEqual(
+          await exit,
+          [0, null],
+          "paired controller exited cleanly",
+        );
+        assert.ok(result);
+        return result;
+      }
+      const { paths, expected, pid } = await generation();
+      const first = await generation(paths);
+      assert.equal(first.calls, 1, "one handoff attempted");
+      assert.deepEqual(first.originStarts, [paths.origin.session]);
+      assert.deepEqual(first.destinationStarts, []);
+      assert.ok(
+        first.audit,
+        "handoff reached durable settlement before receipt loss",
+      );
+      const { ack, proof } = first.audit;
+      assert.equal(
+        ack.requestId,
+        `mesh.fence-fixture:${first.notice.requestId}`,
+      );
+      assert.equal(ack.conversation, paths.origin.conversation);
+      assert.equal(ack.session, paths.origin.session);
+      assert.equal(proof.submissionId, ack.submissionId);
+      assert.equal(proof.inputs, "1");
+      assert.equal(proof.answers, "1");
+      assert.equal(proof.text, "A delegated attempt needs input.");
+      assert.equal(proof.plugin, "mesh.fence-fixture");
+      assert.equal(first.notice.delegationId, expected.delegation_id);
+      assert.equal(first.notice.attemptId, expected.attempt_id);
+      assert.equal(first.notice.outcome.requestId, expected.outcome.request_id);
+      assert.equal(first.disposition, lose ? "unknown" : "accepted");
+      assert.equal(first.notice.state, first.disposition);
+      const second = await generation(paths);
+      assert.equal(new Set([pid, first.pid, second.pid]).size, 3);
+      assert.equal(second.disposition, "not-reserved");
+      assert.equal(
+        second.calls,
+        0,
+        "cold restart cannot resubmit a consumed notice",
+      );
+      assert.deepEqual(second.notice, first.notice);
+      assert.deepEqual(second.originStarts, []);
+      assert.deepEqual(second.destinationStarts, []);
+    },
+  );

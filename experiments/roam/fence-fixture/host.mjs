@@ -167,8 +167,9 @@ export async function makeHost(t, authority, script, seal) {
 export async function reopenHost(
   t,
   { paths, session, conversation, project, machine, folder, provider },
+  authority = async () => "denied",
 ) {
-  const runtime = await openRuntime(paths, async () => "denied");
+  const runtime = await openRuntime(paths, authority);
   t.after(() => runtime.server.stop(c));
   return {
     root: runtime.root,

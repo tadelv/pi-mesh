@@ -284,3 +284,22 @@ This was orderly shutdown, not power loss, live credential recovery or a
 cold origin dispatcher. The first test harness left its mesh listener open;
 its timeout was not counted. Closing the listener before preserving the
 Roam store allowed a clean exit and independent reopen.
+
+## ADR 0060 — both controllers cold, accepted and lost receipts
+
+46 isolated cases passed. In each paired case three separate sequential
+processes hosted both controllers on loopback. The seed placed the task once,
+recorded its binding and stopped both servers. The parent passed neither the
+acceptance nor expected outcome into the next generation. A fresh reader
+reconstructed the tuple from Chord, refused an ungranted read, then used new
+explicit authority and mTLS to retrieve the exact decision. Changed origin
+conversation, provider and folder were rejected.
+
+One origin worker placed the fixed notice. Its committed author, text,
+submission, request, single input and answer were verified outside the
+dispatcher's error handler. Dropping the receipt after settlement produced
+`unknown`; the positive control produced `accepted`. Each survived the third
+process intact with the same notice ID, no handoff calls and zero admissions
+on either host. Mutations bypassing origin matching and skipping settlement
+audit failed the respective clauses. This was clean shutdown, not a crash
+or a nine-hour disconnect.

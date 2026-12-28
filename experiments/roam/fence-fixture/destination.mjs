@@ -108,12 +108,15 @@ export async function makeDestination(
       if (!report || withdrawn || grant !== current) return refuse();
       const { kind, requestId } = report.outcome;
       return {
-        ...current,
-        revision: report.revision,
-        outcome:
-          kind === "input-required"
-            ? { kind, request_id: requestId }
-            : { kind },
+        authorizeRelease: () => !withdrawn && current === grant,
+        projection: {
+          ...current,
+          revision: report.revision,
+          outcome:
+            kind === "input-required"
+              ? { kind, request_id: requestId }
+              : { kind },
+        },
       };
     },
     observed: () => observation,

@@ -186,6 +186,11 @@ test(
             : { kind },
       };
     };
+    assert.deepEqual(
+      destination.host.starts,
+      [destination.host.session],
+      "counter sees positive worker start",
+    );
     await destination.host.restart();
     await origin.restart();
     const eligibility = async () => {
@@ -254,6 +259,11 @@ test(
     await origin.restart();
     assert.equal(await dispatch(), "not-reserved");
     assert.equal(calls, 1, "no repeat after restart");
+    assert.deepEqual(
+      origin.starts,
+      [origin.session],
+      "one actual origin worker",
+    );
     destination.revokeRead();
     await assert.rejects(
       dispatch(),
@@ -264,6 +274,11 @@ test(
       (await destination.host.runner()).pids(),
       [],
       "no wake during passive recovery",
+    );
+    assert.deepEqual(
+      destination.host.starts,
+      [destination.host.session],
+      "no transient worker during restart or passive reads",
     );
   },
 );

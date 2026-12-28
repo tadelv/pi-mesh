@@ -19,6 +19,7 @@ import {
   makeWorkspace,
   Things,
   ServerRuntime,
+  WorkerRunnerWraps,
 } from "@earendil-works/pi-roam/v1/server";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
@@ -66,11 +67,26 @@ export async function makeHost(t, authority, script) {
     }),
   );
   let runner;
+  const starts = [];
   const facet = defineFacet((host) => {
     host.serve(Authority, () => ({ check: async (ref) => authority(ref) }));
     contribute(host, "test.fence-probe.runtime", (self) => {
       const runtime = self.registry(ServerRuntime);
       runner = () => runtime.value.runner(c);
+      self.contribute(WorkerRunnerWraps, (inner) => ({
+        start: async (address, context) => {
+          const worker = await inner.start(address, context);
+          starts.push(address.params.session);
+          return worker;
+        },
+        stop: inner.stop.bind(inner),
+        retry: inner.retry.bind(inner),
+        remove: inner.remove.bind(inner),
+        stored: inner.stored.bind(inner),
+        state: inner.state.bind(inner),
+        pids: inner.pids.bind(inner),
+        reload: inner.reload.bind(inner),
+      }));
     });
   });
   const storeDir = await mkdtemp(join(tmpdir(), "outbox-"));
@@ -193,6 +209,7 @@ export async function makeHost(t, authority, script) {
       return server;
     },
     root,
+    starts,
     runner: () => runner(),
     session,
     conversation,

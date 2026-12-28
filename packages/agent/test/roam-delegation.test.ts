@@ -732,7 +732,7 @@ it("ADR 0052 outcome: independent grant and exact profile, no placement or repla
     NonNullable<
       NonNullable<AgentServerOptions["roamDelegation"]>["readOutcome"]
     >
-  >(async () => projection);
+  >(async () => ({ projection, authorizeRelease: () => true }));
   const ports = await start(
     place,
     { spawnPolicy: parseSpawnPolicy("", "") },
@@ -800,7 +800,10 @@ it("ADR 0052 outcome: independent grant and exact profile, no placement or repla
     { ...projection, outcome: { kind: "input-required" } },
     { ...projection, outcome: { kind: "failed", error: "secret" } },
   ]) {
-    observe.mockResolvedValueOnce(invalid);
+    observe.mockResolvedValueOnce({
+      projection: invalid,
+      authorizeRelease: () => true,
+    });
     expect(
       (await rpc(ports.delegation, body)).body,
       "malformed or mismatched projection withheld",
@@ -808,6 +811,11 @@ it("ADR 0052 outcome: independent grant and exact profile, no placement or repla
       error: { code: -32004, message: "Roam outcome unavailable" },
     });
   }
+  observe.mockResolvedValueOnce({ projection, authorizeRelease: () => false });
+  expect(
+    (await rpc(ports.delegation, body)).body,
+    "revocation before release withholds a valid projection",
+  ).toMatchObject({ error: { code: -32004 } });
   observe.mockRejectedValueOnce(Error("secret"));
   const denied = (await rpc(ports.delegation, body)).body;
   expect(denied).toMatchObject({ error: { code: -32004 } });

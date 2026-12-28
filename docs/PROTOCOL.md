@@ -1352,7 +1352,10 @@ read method on M6, observer, ordinary loopback, dashboard or discovery.
 The adapter must independently check a current, revocable read grant for
 the authenticated original principal and the entire tuple, the terminal fence
 and the exact durable projection before release. It must not acquire worker
-demand. The agent rechecks the original binding and principal, not the
+demand. Return `{projection, authorizeRelease}` locally; the synchronous
+release callback must still confirm the same active grant generation and no
+terminal withdrawal after validation. It is never serialized. The agent
+rechecks the original binding and principal, not the
 execution grant. Fresh signed reads are idempotent and do not consume or
 renew permission. Wrong profile or no adapter: `-32100`; invalid arguments:
 `-32602`; missing, denied or inconsistent projection: `-32004` unavailable.

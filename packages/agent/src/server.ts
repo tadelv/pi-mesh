@@ -144,7 +144,7 @@ export interface AgentServerOptions extends SkillRegistryOptions {
       peerId: string,
       request: RoamDelegationAcceptance,
       recheck: () => void,
-    ) => Promise<unknown>;
+    ) => Promise<{ projection: unknown; authorizeRelease: () => boolean }>;
     tls: RoamTlsConfig;
     /** Recheck at the actual worker claim; the adapter owns the one-use fence. */
     place: (
@@ -489,11 +489,12 @@ export class HttpAgentServer implements AgentServer {
           };
           try {
             recheck();
-            const report = verifiedOutcome(
-              await read(peerId, { ...request }, recheck),
-              request,
-            );
+            const pending = await read(peerId, { ...request }, recheck);
+            const report = verifiedOutcome(pending.projection, request);
+            // Linearize release after validation, without yielding between
+            // the binding and the adapter's independent grant check.
             recheck();
+            if (pending.authorizeRelease() !== true) throw restrictedTls();
             return report;
           } catch {
             throw new PiMeshError(-32004, "Roam outcome unavailable");

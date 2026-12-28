@@ -729,3 +729,175 @@ test("ADR 0066 exact selection precedes any outcome write, including for a valid
   );
   assert.deepEqual(host.starts, []);
 });
+
+test(
+  "ADR 0056 real busy origin defers the exact notice, then explicit terminal stop suppresses it",
+  { timeout: 20000 },
+  async (t) => {
+    const peer = randomUUID(),
+      destinationId = randomUUID();
+    const tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
+    const origin = await makeDestination(t, { peer, destinationId, ...tuple }, [
+      "\u0001call hold_test {}",
+      "Do not resume",
+    ]);
+    const { host } = origin;
+    const scope = {
+      originSessionId: host.session,
+      conversationId: host.conversation,
+    };
+    const use = (fn) =>
+      host.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+    // Trusted fixture projection for a distinct delegation. Only the busy
+    // originating turn is executing in this test, never a second task.
+    const { ref, projection } = await use(async (store) => {
+      const { attempt } = await store.create({
+        peerId: randomUUID(),
+        requestId: randomUUID(),
+        assignment: "Recorded remote completion",
+      });
+      const ref = {
+        delegationId: attempt.delegationId,
+        attemptId: attempt.attemptId,
+      };
+      const binding = {
+        ...ref,
+        peerId: attempt.peerId,
+        sessionId: randomUUID(),
+        submissionId: "3",
+      };
+      await store.bind(binding);
+      return {
+        ref,
+        projection: { ...binding, revision: 1, outcome: { kind: "completed" } },
+      };
+    });
+    const receipt = await origin.place(peer, tuple, () => {});
+    const turn = {
+      attempt: tuple.attempt_id,
+      submission: receipt.submission_id,
+      conversation: host.conversation,
+    };
+    const active = () =>
+      host.root(async (ctx) =>
+        (await ctx.get(Placement, { session: host.session })).active(turn, ctx),
+      );
+    for (
+      let i = 0;
+      i < 60 &&
+      (!(await active()) || (await host.root(host.inspect)).turn !== "busy");
+      i++
+    )
+      await wait(25);
+    const worker = host.currentWorker(host.session);
+    assert.ok(
+      worker && (await active()),
+      "positive control: original held turn before watch",
+    );
+    const states = [];
+    let pending,
+      placements = 0;
+    const notice = () => use((store) => store.currentNotification(ref));
+    const phase = () =>
+      host.root(async (ctx) => (await ctx.get(Fence, {})).phase({}, ctx));
+    const result = await watchContinuation(
+      async (pass) => {
+        const value = await use(pass);
+        if (states.length === 1) {
+          assert.equal(
+            value,
+            "busy",
+            "genuine busy is retryable before reservation",
+          );
+          pending = await notice();
+          assert.ok(
+            pending?.requestId && pending.state === "pending",
+            "busy retains the exact actionable notice",
+          );
+          assert.equal(pending.delegationId, ref.delegationId);
+          assert.equal(pending.attemptId, ref.attemptId);
+          assert.equal(
+            placements,
+            0,
+            "no handoff even if a second permit would be denied",
+          );
+          // Abort checks the original input and an empty Durable inbox. This is
+          // not the terminal stop: require its separate grant and tombstone.
+          origin.allowTurn(peer, receipt, "abort");
+          assert.deepEqual(await origin.act(peer, receipt, "abort"), {
+            reason: "aborted",
+          });
+          assert.equal(
+            await phase(),
+            "reserved",
+            "abort alone is not a terminal stop",
+          );
+          origin.allowStop(peer, receipt);
+          assert.equal(
+            await origin.stopAccepted(peer, receipt),
+            "exit-confirmed",
+          );
+          assert.equal(await origin.observed(), false);
+        }
+        return value;
+      },
+      scope,
+      async (target) => {
+        assert.deepEqual(target, {
+          peerId: projection.peerId,
+          delegation_id: ref.delegationId,
+          attempt_id: ref.attemptId,
+          session_id: projection.sessionId,
+          submission_id: "3",
+        });
+        return projection;
+      },
+      async () => {
+        const status = await host.root(host.inspect);
+        assert.equal(status.main, scope.conversationId);
+        if ((await phase()) === "stopped") {
+          states.push("stopped");
+          return "stopped";
+        }
+        assert.equal(status.turn, "busy", "actual stock main reports busy");
+        assert.equal(host.currentWorker(host.session), worker);
+        assert.equal(
+          await active(),
+          true,
+          "original submission still held at eligibility",
+        );
+        states.push("busy");
+        return "busy";
+      },
+      async () => {
+        placements++;
+        return undefined;
+      },
+      new AbortController().signal,
+      ref,
+    );
+    assert.deepEqual(
+      states,
+      ["busy", "stopped"],
+      "second pass observes the durable stop instead of stale busy",
+    );
+    assert.equal(result, "not-reserved");
+    assert.equal(placements, 0, "no placement callback on a stopped origin");
+    assert.deepEqual(
+      await notice(),
+      { ...pending, state: "suppressed" },
+      "stop suppresses the same request without dropping or replacing it",
+    );
+    await host.restart();
+    assert.deepEqual(
+      await notice(),
+      { ...pending, state: "suppressed" },
+      "terminal suppression survives restart",
+    );
+    assert.deepEqual(
+      host.starts,
+      [host.session],
+      "worker never replaced to resume the notice",
+    );
+  },
+);

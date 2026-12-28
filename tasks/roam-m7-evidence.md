@@ -357,3 +357,16 @@ selecting the first visible notification failed `current transition must be
 selected independently of the first notification page`. This proves scoped
 selection against sibling history, not simultaneous execution of multiple
 real submissions in a single destination worker or a general scheduler.
+
+## ADR 0056 — real busy to stopped
+
+One stock scripted `hold_test` origin with the exact active submission and a
+busy main deferred a separate synthetic completion. At the first completed
+watch pass the exact notification was still pending outside the worker, with
+no placement callback. Independently authorized abort verified the original
+unanswered input and empty inbox; its durable slot remained reserved. Only
+then did a separate terminal grant seal the slot and confirm exit. The same
+watch observed `busy → stopped`, suppressed the same request and did not
+reopen it or start another worker after restart. Removing the stopped check
+failed `stop suppresses the same request without dropping or replacing it`.
+This does not turn the controlled busy-to-ready test into a real one.

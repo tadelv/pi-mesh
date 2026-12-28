@@ -49,3 +49,30 @@ origin receipt and tuple before recovery. No background production scheduler,
 real model, nine-hour outage, arbitrary prompt, live deployment, mixed-host
 plugin removal, phone control, approval answer, steer, abort or remote stop
 was tested. This proves one isolated transition, not completion of M7.
+
+## Reverse direction and held controls — `c7767b7`
+
+Four independent Artemis → Phobos runs used the same disposable topology
+with fresh identities per run. Each accepted submission was `8` in its own
+workspace. Both processes exited 0 in all four. Logs: `/tmp/m6x.lzrIUS/h56/`
+(`recover.log`, `steer.log`, `abort.log`, `stop.log`).
+
+| Trial | Attempt | Destination session |
+| --- | --- | --- |
+| Recovery | `01a2bd9b-c0dc-7726-81d4-6c38b22455f3` | `01a2bd9b-c333-7696-b212-23128e565947` |
+| Steer | `01a2bd9b-ef2c-74ea-be97-23cfcdda2c58` | `01a2bd9b-f17e-76d2-89df-a7db20ccd890` |
+| Abort | `01a2bd9c-05ce-727f-95d2-caf0aff73dda` | `01a2bd9c-0823-7110-8196-f598f3c1a449` |
+| Stop | `01a2bd9c-1cc0-7787-a53f-6c43af2800e6` | `01a2bd9c-1f18-70c7-aa2e-ee6c822a5c8c` |
+
+Recovery used the bounded watch on Artemis Roam restart. Read denied before
+grant and after withdrawal. Phobos slept across reads. Two origin restarts
+produced one follow-up total. The controller and grants survived as before.
+
+Each action trial first confirmed a blocked tool, sent an unapproved mismatched
+submission and verified the tool still held before granting one exact action.
+The origin checked the whole receipt and action state. Steer and abort retained
+the original Phobos worker PID; stop confirmed exit. No action became an
+outcome. Restart admitted no replacement. The negative probe combined two
+reasons for refusal; independent clauses are tested separately on loopback.
+These are scripted held turns, not free-running sessions, approval dialogs,
+or production access. No live installation was changed.

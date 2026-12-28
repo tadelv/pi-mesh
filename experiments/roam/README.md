@@ -1,7 +1,8 @@
 # M6 stock Roam compatibility check
 
-This is evidence for [ADR 0036](../../docs/adr/0036-roam-m6-admission.md),
-not a federation implementation or a deployment guide.
+These are compatibility checks for [ADR 0036](../../docs/adr/0036-roam-m6-admission.md)
+and [proposed ADR 0037](../../docs/adr/0037-roam-m6-relay-admission.md), not a
+federation or deployment guide.
 
 ## Run (about 9 seconds on Artemis)
 
@@ -45,6 +46,26 @@ Mutation controls on scratch copies: sign in as the admitted Viewer where the
 test expects denial (the denial clause fails); omit the actual stock `send`
 (the worker-start clause fails). Neither mutation changes an installed package.
 
-This does not prove cross-machine routing, offline-host behavior in a mesh UI,
-Roam lease participation or opt-out, or chat with a real manual terminal Pi.
-Those require M6 runtime implementation.
+## Stock Intercom check
+
+After `pnpm -r build`, use the installed pi-intercom **0.19.0** broker and its
+installed TSX loader. Run from repo root in Bash; edit the two installation
+paths if needed. The test starts its own stock broker on a temporary Unix
+socket and uses only disposable endpoints (no terminal sessions or LAN).
+
+```bash
+M6_BROKER_ENTRY="$HOME/.pi/agent/npm/node_modules/pi-intercom/broker/broker.ts" \
+M6_TSX_LOADER="$HOME/.pi/agent/npm/node_modules/tsx/dist/loader.mjs" \
+  node --test experiments/roam/stock-broker-m6.test.mjs
+```
+
+A live exact pin works. Disconnecting its target leaves a mailbox: stock 0.19
+ignores the supplied pin when `to` names that disconnected ID and can deliver
+instead to a live same-title session in the same directory. With a blank `to`
+that cannot be a registered ID, the negotiated exact path refuses the departed
+endpoint. Separate connections can also register the same sender label: broker
+metadata does not prove who passed a mesh grant.
+
+These checks do not prove cross-machine routing, offline-host behavior in a
+mesh UI, Roam lease participation or opt-out, or chat with a real manual
+terminal Pi. Those still require the Roam integration.

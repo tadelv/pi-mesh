@@ -41,6 +41,12 @@ wake the exact opted-in Roam session after idle retirement. Verify this with
 refusals must not wake workers. Never replace missing targets or retry a send
 whose outcome is unknown.
 
+**Partial implementation:** authenticated `intercom.send` now has an exact,
+live-only target selector. Roam delivery is blocked on
+[ADR 0037](../docs/adr/0037-roam-m6-relay-admission.md): the stock broker frame
+does not prove an original mesh sender or grant. Stock compatibility is not
+end-to-end federation evidence.
+
 ## M7 — Delegate work to the selected host
 
 Repeat the [cross-host proof](m3-5-verification.md) with a Roam worker, without

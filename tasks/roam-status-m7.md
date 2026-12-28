@@ -2,6 +2,22 @@
 
 Agreed M7 scope, not a wire change. In the first M6 delegation Artemis's Pi process was alive for nine hours after the turn ended with an architectural blocker. `process.list` was correct but it could not answer the operator's question.
 
+## Acceptance status — isolated trials, not a cutover
+
+| Area | Demonstrated | Still open |
+| --- | --- | --- |
+| M7.1 relationships | Origin-scoped records and exact bindings across restarts, including independent process replacement | End-to-end model change and compaction with an outstanding delegation |
+| M7.2 control | Single-use authorization, held-turn actions and scoped boolean confirmations on two Macs | General session control, real approval workflow and continuous start enforcement |
+| M7.3 status | Owner reports, independently expiring remote snapshots and source-time advisories | Continuous remote status, trustworthy budget and failure history |
+| M7.4–5 outcomes | Exact pending confirmation read, three declared outcomes, opt-out, targeted reconciliation, real busy → ready or stopped, no retry after receipt loss | Repeated real decisions, spontaneous change detection and production recovery |
+| M7.6 panel | Private paging, separate authorized navigation and observations, packaged owner snapshot matches physical cold delivery history | Native delegation and control require an enforceable admission boundary |
+| M7.7 acceptance | Short cold recovery on two Macs and separate local interruption tests | Nine-hour result pending; unattended end-to-end operation without fixture controllers not shown |
+
+The [physical record](roam-m7-physical.md) covers the LAN trials; the
+[isolated evidence](roam-m7-evidence.md) distinguishes a failed required
+facet from an inert one. Stock startup can launch a worker with an inert
+same-name facet. **Do not enable execution on a shared installation.**
+
 ## Delivery plan
 
 The originating Roam conversation owns its delegation records, not the current model, browser or worker. The destination remains authoritative for execution. A conversation reopening after a week must be able to show its own work without reconstructing relationships from chat history or matching project names.
@@ -58,7 +74,7 @@ See [the exact Phobos → Artemis trial](roam-m7-physical.md) and
 [the evidence and limits](roam-m7-evidence.md). Persistent origin records,
 preapproved placement, explicit decision projection and one restart-triggered
 follow-up now work together in the disposable fixture. M7 remains open:
-scoped control, real unattended scheduling and recovery, further decision
+general control, real unattended scheduling and recovery, further decision
 transitions, native actions and the full multi-host matrix are not established.
 
 ## Held-turn checkpoint
@@ -74,7 +90,9 @@ control, decision answers and unattended operation remain separate work.
 [Physical trials](roam-m7-physical.md) now include held controls and both
 preauthorized boolean choices over the isolated binding. ADRs 0056–0058
 add bounded busy deferral and a custom held confirmation. No standing grant,
-remote pending discovery, general session control or production activation.
+general pending discovery, general session control or production activation.
+ADRs 0064–0065 allow only an exact, separately granted positive snapshot
+while the original confirmation route remains live.
 
 ## Native delegation evidence — M7.6 read-only slice
 
@@ -96,7 +114,7 @@ plugin typecheck passed. The transport tree also passed build, typecheck,
 lint, formatting, 910 workspace tests (4 skipped) and 33 browser tests.
 
 This is not a live action panel. Further work includes authority-preserving
-remote status, scope-aware paging and trusted controls under ADR 0046.
+remote status and trusted controls under ADR 0046.
 
 ## M7.6 private history paging — ADR 0063
 

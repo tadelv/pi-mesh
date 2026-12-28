@@ -72,7 +72,9 @@ not proof it belongs to a particular delegation.
 [Physical checkpoints](roam-m7-physical.md): decision recovery in both
 directions and three scoped held controls from Artemis to Phobos.
 [Isolated tests](roam-m7-evidence.md) cover all three outcomes, opt-out and
-bounded busy deferral. Both preauthorized confirmation choices passed on the LAN.
+both busy-to-ready delivery and busy-to-stop suppression. The packaged owner
+snapshot agreed with the durable dispatcher after physical cold restarts for
+both accepted and unknown deliveries. Both preauthorized confirmation choices passed on the LAN.
 Exact held-confirmation evidence now has an isolated independent read grant
 (ADRs 0064–0065). No general scheduler, decision discovery or human approval
 acceptance yet.

@@ -124,12 +124,15 @@ commonName = supplied
     "ec",
     "-pkeyopt",
     "ec_paramgen_curve:prime256v1",
+    "-pkeyopt",
+    "ec_param_enc:named_curve",
     "-nodes",
   ];
   for (const root of ["ca", "other"]) {
     run(
       "req",
       "-x509",
+      "-sha256",
       ...keyArgs,
       "-config",
       "openssl.cnf",
@@ -182,6 +185,7 @@ commonName = supplied
     } else {
       run(
         "x509",
+        "-sha256",
         "-req",
         "-in",
         `${name}.csr`,

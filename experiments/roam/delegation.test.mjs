@@ -97,198 +97,230 @@ async function connect(t, caller, destinationId, destination, tuple, controls) {
   assert.match(receipt.submission_id, /^[1-9][0-9]*$/);
   return { receipt, peer, options };
 }
-test(
-  "ADR 0050 mTLS placement → ADR 0052 authenticated projection → ADR 0048 real follow-up",
-  { timeout: 45000 },
-  async (t) => {
-    const caller = randomUUID(),
-      destinationId = randomUUID();
-    const origin = await makeHost(t, async (target) =>
-      target.session === origin.session &&
-      target.peer === destinationId &&
-      target.conversation === origin.conversation
-        ? "continuation"
-        : "denied",
-    );
-    const scope = {
-      originSessionId: origin.session,
-      conversationId: origin.conversation,
-    };
-    const use = (fn) =>
-      origin.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
-    const { attempt } = await use((store) =>
-      store.create({
-        requestId: randomUUID(),
-        peerId: destinationId,
-        assignment: "Report the isolated test decision.",
-      }),
-    );
-    const tuple = {
-      delegation_id: attempt.delegationId,
-      attempt_id: attempt.attemptId,
-    };
-    const destination = await makeDestination(t, {
-      peer: caller,
-      destinationId,
-      ...tuple,
-    });
-    const { receipt, peer, options } = await connect(
-      t,
-      caller,
-      destinationId,
-      destination,
-      tuple,
-    );
-    await use((store) =>
-      store.bind({
-        peerId: destinationId,
-        delegationId: receipt.delegation_id,
-        attemptId: receipt.attempt_id,
-        sessionId: receipt.session_id,
-        submissionId: receipt.submission_id,
-      }),
-    );
-    assert.equal(
-      await destination.observed(),
-      true,
-      "real tool declaration published independently of placement",
-    );
-    assert.equal(
-      (await destination.host.runner()).pids().length,
-      1,
-      "a decision is actionable even with a living worker",
-    );
-    const fetchOutcome = (input) =>
-      agent.sendSkill(peer, "roam.outcome", input, options);
-    await assert.rejects(
-      fetchOutcome(receipt),
-      /outcome unavailable/,
-      "execution approval does not grant observation",
-    );
-    await assert.rejects(
-      fetchOutcome(tuple),
-      { code: -32602 },
-      "lost placement receipt cannot be recovered by partial tuple",
-    );
-    destination.allowRead(caller, receipt);
-    await assert.rejects(
-      fetchOutcome({ ...receipt, submission_id: "999999" }),
-      /outcome unavailable/,
-      "read authority is scoped to the exact submission",
-    );
-    const read = async ({ peerId, ...bound }) => {
-      assert.equal(peerId, destinationId);
-      const report = verifiedOutcome(await fetchOutcome(bound), bound);
-      const { kind, request_id } = report.outcome;
-      return {
-        delegationId: report.delegation_id,
-        attemptId: report.attempt_id,
-        peerId: destinationId,
-        sessionId: report.session_id,
-        submissionId: report.submission_id,
-        revision: report.revision,
-        outcome:
-          kind === "input-required"
-            ? { kind, requestId: request_id }
-            : { kind },
-      };
-    };
-    assert.deepEqual(
-      destination.host.starts,
-      [destination.host.session],
-      "counter sees positive worker start",
-    );
-    await destination.host.restart();
-    await origin.restart();
-    const eligibility = async () => {
-      const observed = await origin.root(origin.inspect);
-      if (observed.main !== scope.conversationId) return "revoked";
-      const phase = await origin.root(async (ctx) =>
-        (await ctx.get(Fence, {})).phase({}, ctx),
+for (const [kind, passive] of [
+  ["input-required", false],
+  ["completed", false],
+  ["failed", false],
+  ["completed", true],
+])
+  test(
+    `ADR 0050 mTLS placement → ADR 0052 ${kind} → ADR 0048 ${passive ? "notification only" : "real follow-up"}`,
+    { timeout: 45000 },
+    async (t) => {
+      const caller = randomUUID(),
+        destinationId = randomUUID();
+      let offerForWorker;
+      const origin = await makeHost(t, async (target) =>
+        target.session === origin.session &&
+        target.peer === destinationId &&
+        target.conversation === origin.conversation &&
+        target.attempt === offerForWorker?.requestId
+          ? offerForWorker.grant
+          : "denied",
       );
-      if (phase === "stopped") return "stopped";
-      // In this required-fence fixture an empty slot proves no worker has
-      // ever been admitted. A process count cannot establish turn state.
-      if (phase !== "empty") return "revoked";
-      if (observed.turn === "busy") return "busy";
-      if (observed.turn !== undefined && observed.turn !== "idle")
-        return "revoked";
-      return "ready";
-    };
-    let calls = 0;
-    const dispatch = () =>
-      use((store) =>
-        reconcile(store, scope, read, eligibility, async (offer) => {
-          calls++;
-          return origin.root(async (ctx) => {
-            const target = {
-              session: offer.originSessionId,
-              conversation: offer.conversationId,
-              peer: destinationId,
-              attempt: offer.requestId,
-            };
-            assert.equal(
-              await (await ctx.get(Fence, {})).reserve(target, ctx),
-              true,
-            );
-            const placement = await ctx.get(Placement, {
-              session: target.session,
-            });
-            const request = {
-              conversation: target.conversation,
-              attempt: target.attempt,
-            };
-            const ack = await placement.place(request, ctx);
-            assert.equal(
-              ack.requestId,
-              `mesh.fence-fixture:${offer.requestId}`,
-            );
-            const proof = await placement.audit(
-              { conversation: target.conversation },
-              ctx,
-            );
-            assert.equal(proof.text, offer.notice);
-            assert.equal(proof.submissionId, ack.submissionId);
-            assert.equal(
-              proof.outcome,
-              "unknown",
-              "a follow-up cannot recursively report a decision",
-            );
-            return { ...ack, requestId: offer.requestId };
-          });
+      const scope = {
+        originSessionId: origin.session,
+        conversationId: origin.conversation,
+      };
+      const use = (fn) =>
+        origin.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+      const { attempt } = await use((store) =>
+        store.create({
+          requestId: randomUUID(),
+          peerId: destinationId,
+          assignment: "Report the isolated test decision.",
+          ...(passive ? { continuation: "notification-only" } : {}),
         }),
       );
-    assert.equal(await dispatch(), "accepted");
-    const notices = await use((store) => store.listNotifications());
-    assert.equal(notices.rows.length, 1);
-    assert.equal(notices.rows[0].state, "accepted");
-    assert.equal(notices.rows[0].outcome.kind, "input-required");
-    await origin.restart();
-    assert.equal(await dispatch(), "not-reserved");
-    assert.equal(calls, 1, "no repeat after restart");
-    assert.deepEqual(
-      origin.starts,
-      [origin.session],
-      "one actual origin worker",
-    );
-    destination.revokeRead();
-    await assert.rejects(
-      dispatch(),
-      /outcome unavailable/,
-      "withdrawn read cannot expose a retained projection",
-    );
-    assert.deepEqual(
-      (await destination.host.runner()).pids(),
-      [],
-      "no wake during passive recovery",
-    );
-    assert.deepEqual(
-      destination.host.starts,
-      [destination.host.session],
-      "no transient worker during restart or passive reads",
-    );
-  },
-);
+      const tuple = {
+        delegation_id: attempt.delegationId,
+        attempt_id: attempt.attemptId,
+      };
+      const destination = await makeDestination(
+        t,
+        {
+          peer: caller,
+          destinationId,
+          ...tuple,
+        },
+        [
+          `\u0001call report_attempt ${JSON.stringify({ kind })}`,
+          "Untrusted peer prose must not reach origin",
+        ],
+      );
+      const { receipt, peer, options } = await connect(
+        t,
+        caller,
+        destinationId,
+        destination,
+        tuple,
+      );
+      await use((store) =>
+        store.bind({
+          peerId: destinationId,
+          delegationId: receipt.delegation_id,
+          attemptId: receipt.attempt_id,
+          sessionId: receipt.session_id,
+          submissionId: receipt.submission_id,
+        }),
+      );
+      assert.equal(
+        await destination.observed(),
+        true,
+        "real tool declaration published independently of placement",
+      );
+      assert.equal(
+        (await destination.host.runner()).pids().length,
+        1,
+        "a decision is actionable even with a living worker",
+      );
+      const fetchOutcome = (input) =>
+        agent.sendSkill(peer, "roam.outcome", input, options);
+      await assert.rejects(
+        fetchOutcome(receipt),
+        /outcome unavailable/,
+        "execution approval does not grant observation",
+      );
+      await assert.rejects(
+        fetchOutcome(tuple),
+        { code: -32602 },
+        "lost placement receipt cannot be recovered by partial tuple",
+      );
+      destination.allowRead(caller, receipt);
+      await assert.rejects(
+        fetchOutcome({ ...receipt, submission_id: "999999" }),
+        /outcome unavailable/,
+        "read authority is scoped to the exact submission",
+      );
+      const read = async ({ peerId, ...bound }) => {
+        assert.equal(peerId, destinationId);
+        const report = verifiedOutcome(await fetchOutcome(bound), bound);
+        const { kind, request_id } = report.outcome;
+        return {
+          delegationId: report.delegation_id,
+          attemptId: report.attempt_id,
+          peerId: destinationId,
+          sessionId: report.session_id,
+          submissionId: report.submission_id,
+          revision: report.revision,
+          outcome:
+            kind === "input-required"
+              ? { kind, requestId: request_id }
+              : { kind },
+        };
+      };
+      assert.deepEqual(
+        destination.host.starts,
+        [destination.host.session],
+        "counter sees positive worker start",
+      );
+      await destination.host.restart();
+      await origin.restart();
+      const eligibility = async () => {
+        const observed = await origin.root(origin.inspect);
+        if (observed.main !== scope.conversationId) return "revoked";
+        const phase = await origin.root(async (ctx) =>
+          (await ctx.get(Fence, {})).phase({}, ctx),
+        );
+        if (phase === "stopped") return "stopped";
+        // In this required-fence fixture an empty slot proves no worker has
+        // ever been admitted. A process count cannot establish turn state.
+        if (phase !== "empty") return "revoked";
+        if (observed.turn === "busy") return "busy";
+        if (observed.turn !== undefined && observed.turn !== "idle")
+          return "revoked";
+        return "ready";
+      };
+      let calls = 0;
+      const dispatch = () =>
+        use((store) =>
+          reconcile(store, scope, read, eligibility, async (offer) => {
+            calls++;
+            const grants = new Map([
+              ["A delegated attempt completed.", "completed"],
+              ["A delegated attempt failed.", "failed"],
+              ["A delegated attempt needs input.", "continuation"],
+            ]);
+            assert.ok(
+              grants.has(offer.notice),
+              "only fixed local notices may be placed",
+            );
+            offerForWorker = {
+              requestId: offer.requestId,
+              grant: grants.get(offer.notice),
+            };
+            return origin.root(async (ctx) => {
+              const target = {
+                session: offer.originSessionId,
+                conversation: offer.conversationId,
+                peer: destinationId,
+                attempt: offer.requestId,
+              };
+              assert.equal(
+                await (await ctx.get(Fence, {})).reserve(target, ctx),
+                true,
+              );
+              const placement = await ctx.get(Placement, {
+                session: target.session,
+              });
+              const request = {
+                conversation: target.conversation,
+                attempt: target.attempt,
+              };
+              const ack = await placement.place(request, ctx);
+              assert.equal(
+                ack.requestId,
+                `mesh.fence-fixture:${offer.requestId}`,
+              );
+              const proof = await placement.audit(
+                { conversation: target.conversation },
+                ctx,
+              );
+              assert.equal(proof.text, offer.notice);
+              assert.equal(proof.submissionId, ack.submissionId);
+              assert.equal(
+                proof.outcome,
+                "unknown",
+                "a follow-up cannot recursively report a decision",
+              );
+              return { ...ack, requestId: offer.requestId };
+            });
+          }),
+        );
+      assert.equal(await dispatch(), passive ? "not-reserved" : "accepted");
+      const notices = await use((store) => store.listNotifications());
+      assert.equal(notices.rows.length, 1);
+      assert.equal(
+        notices.rows[0].state,
+        passive ? "notification-only" : "accepted",
+      );
+      assert.equal(notices.rows[0].outcome.kind, kind);
+      await origin.restart();
+      assert.equal(await dispatch(), "not-reserved");
+      assert.equal(calls, passive ? 0 : 1, "no repeat after restart");
+      assert.deepEqual(
+        origin.starts,
+        passive ? [] : [origin.session],
+        "only automatic notices wake an origin worker",
+      );
+      destination.revokeRead();
+      await assert.rejects(
+        dispatch(),
+        /outcome unavailable/,
+        "withdrawn read cannot expose a retained projection",
+      );
+      assert.deepEqual(
+        (await destination.host.runner()).pids(),
+        [],
+        "no wake during passive recovery",
+      );
+      assert.deepEqual(
+        destination.host.starts,
+        [destination.host.session],
+        "no transient worker during restart or passive reads",
+      );
+    },
+  );
 
 for (const [operation, state] of [
   ["abort", "aborted"],

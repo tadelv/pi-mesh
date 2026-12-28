@@ -90,7 +90,13 @@ export const Placement = fixture.remote("placement", {
   },
 });
 
-const Assignment = oneOf("denied", "continuation", "task");
+const Assignment = oneOf(
+  "denied",
+  "continuation",
+  "completed",
+  "failed",
+  "task",
+);
 export const Claim = fixture.remote("claim", {
   version: 1,
   params: { session: SessionId },

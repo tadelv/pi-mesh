@@ -224,10 +224,12 @@ export default defineFacet((host) => {
             conversation,
             {
               requestId,
-              text:
-                grant === "continuation"
-                  ? "A delegated attempt needs input."
-                  : "Report the isolated test decision.",
+              text: {
+                continuation: "A delegated attempt needs input.",
+                completed: "A delegated attempt completed.",
+                failed: "A delegated attempt failed.",
+                task: "Report the isolated test decision.",
+              }[grant],
               author: {
                 kind: "plugin",
                 plugin: fixture.name,

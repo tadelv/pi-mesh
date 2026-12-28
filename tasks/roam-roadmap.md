@@ -69,6 +69,11 @@ abort, terminal stop and approval scope. Test dropped replies, closed-gate
 restart, unattended requests and duplicate answers. A recent answer alone is
 not proof it belongs to a particular delegation.
 
+[Physical checkpoint](roam-m7-physical.md): one decision and follow-up
+across two Macs. [Later isolated tests](roam-m7-evidence.md) cover three
+outcomes, opt-out and scoped actions on loopback. Do not count those as
+physical controls, unattended scheduling or human approval acceptance.
+
 ### Alongside M7 — Roam Overseer pane
 
 [Observation boundary](../docs/adr/0046-roam-overseer-observation.md); not an M6 blocker. Reuse `packages/pi-overseer` and existing Mesh

@@ -60,3 +60,11 @@ preapproved placement, explicit decision projection and one restart-triggered
 follow-up now work together in the disposable fixture. M7 remains open:
 scoped control, real unattended scheduling and recovery, further decision
 transitions, native actions and the full multi-host matrix are not established.
+
+## Held-turn checkpoint
+
+ADRs 0053–0055 now exercise independently approved terminal stop, steer
+and abort over an injected loopback mTLS profile, not installed services.
+The restart matrix includes completed, failed, input-required and opted-out
+completion. See [the scope and gates](roam-m7-evidence.md). General turn
+control, decision answers and unattended operation remain separate work.

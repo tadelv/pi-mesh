@@ -210,3 +210,26 @@ server restart **during** the held tool lost its active route, reported no
 outcome, and admitted no replacement worker. Independent review also changed
 terminal stop to consume one grant; an authorized duplicate needs a new one.
 This is a held-turn test only, not a way to control an arbitrary session.
+
+## ADR 0055 — injected actions and outcome matrix
+
+`5d1aa12` and the expanded `experiments/roam/delegation.test.mjs` use real
+loopback mTLS and disposable stock workers. All three control adapters refused
+read-only authority and a changed submission while the tool remained held.
+Each independently approved command returned its exact tuple and verified
+state. Only terminal stop removed the worker. Separate transport tests check
+cross-profile refusals, opt-in, execution gate, replay and malformed results.
+Unknown action results must not cause another dispatch.
+
+After both Roam servers restarted, each explicit `completed`, `failed` and
+`input-required` transition produced one fixed local notice and one verified
+origin submission. A second origin restart did not repeat delivery. An
+opted-out completion remained notification-only, with zero origin starts.
+This still uses an explicit controller invocation, not a background scheduler.
+
+32 isolated cases passed. Additional scratch mutations removed final
+revocation checking, allowed release after terminal stop and treated text as
+completion. Each failed its named assertion. Agent tree `5d1aa12`: recursive
+build, typecheck, lint, formatting, 909 workspace tests passed (4 skipped),
+33 browser tests, plugin typecheck and both packaged cases passed. No live
+installation or production control route was enabled.

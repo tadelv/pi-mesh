@@ -68,3 +68,10 @@ and abort over an injected loopback mTLS profile, not installed services.
 The restart matrix includes completed, failed, input-required and opted-out
 completion. See [the scope and gates](roam-m7-evidence.md). General turn
 control, decision answers and unattended operation remain separate work.
+
+## Scoped approval checkpoint
+
+[Physical trials](roam-m7-physical.md) now include held controls and both
+preauthorized boolean choices over the isolated binding. ADRs 0056–0058
+add bounded busy deferral and a custom held confirmation. No standing grant,
+remote pending discovery, general session control or production activation.

@@ -76,3 +76,22 @@ outcome. Restart admitted no replacement. The negative probe combined two
 reasons for refusal; independent clauses are tested separately on loopback.
 These are scripted held turns, not free-running sessions, approval dialogs,
 or production access. No live installation was changed.
+
+## Held confirmations — `133484c`
+
+Artemis answered two separately authorized `confirm_test` calls on Phobos
+through native mTLS. Each used a fresh disposable pair and the original
+submission `8`. Operator setup conveyed only the pending handle privately
+outside the skill. The two branches used attempts
+`01a2bda3-0405-7702-b5b6-ec52927e45b6` and
+`01a2bda3-1baa-7027-b4fb-e2e8d22dbb46`. In both, the origin received exactly
+the acceptance tuple plus `confirmed`. Destination verified the corresponding
+committed marker, attribution and single start; the request retired without
+producing a task report. Restart admitted no replacement. Both processes
+exited 0 in each trial. Logs: `/tmp/m6x.lzrIUS/h58/` on Phobos.
+
+This proves scoped answer delivery, not remote request discovery, human
+interaction or production Pi permissions. The 42-case stock suite also raced
+two signed answers for each choice and dropped an adapter response after
+settlement. Only one answer was confirmed locally; lost evidence returned
+unknown and did not trigger a retry.

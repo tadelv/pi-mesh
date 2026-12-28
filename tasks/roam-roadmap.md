@@ -72,7 +72,8 @@ not proof it belongs to a particular delegation.
 [Physical checkpoints](roam-m7-physical.md): decision recovery in both
 directions and three scoped held controls from Artemis to Phobos.
 [Isolated tests](roam-m7-evidence.md) cover all three outcomes, opt-out and
-bounded busy deferral. No general scheduler or human approval acceptance yet.
+bounded busy deferral. Both preauthorized confirmation choices passed on the LAN.
+No general scheduler, pending discovery or human approval acceptance yet.
 
 ### Alongside M7 — Roam Overseer pane
 

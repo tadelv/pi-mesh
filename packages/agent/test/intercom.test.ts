@@ -50,6 +50,7 @@ import {
 import {
   loopback,
   makeRoamPki,
+  refusal,
   tempLoopbackPort,
   tlsJson,
   writeRoamConfig,
@@ -1394,18 +1395,24 @@ describe("ADR 0023 intercom as a local channel", () => {
         target_id: terminal.id,
         message: "terminal text",
       };
-      await expect(
-        remote("intercom.send", terminalInput),
+      expect(
+        await refusal(remote("intercom.send", terminalInput)),
         "the shared execution gate denies an exact terminal send without a Roam admission check",
-      ).rejects.toMatchObject({ code: -32102 });
+      ).toMatchObject({ code: -32102 });
       allowed = true;
-      await expect(
-        remote("intercom.send", {
-          to: terminal.id,
-          message: terminalInput.message,
-        }),
+      expect(
+        await refusal(
+          remote("intercom.send", {
+            to: terminal.id,
+            message: terminalInput.message,
+          }),
+        ),
         "the remote binding denies a working terminal-style selector before dispatch",
-      ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      ).toMatchObject({
+        message: expect.stringMatching(
+          /not allowed on the remote Roam TLS binding/,
+        ),
+      });
       await expect(
         remote("intercom.send", { ...input, to: target.id }),
         "the remote binding rejects mixed selectors",

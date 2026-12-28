@@ -9,6 +9,14 @@ import { join } from "node:path";
 
 export const loopback = "127.0.0.1";
 
+// Keep the assertion label even if a refusal unexpectedly succeeds.
+export function refusal(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    (result) => ({ unexpectedSuccess: result }),
+    (error: unknown) => error,
+  );
+}
+
 export async function reserveLoopbackPort() {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {

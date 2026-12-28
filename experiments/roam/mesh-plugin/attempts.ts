@@ -19,6 +19,7 @@ import {
   query,
   type Static,
   str,
+  type Tx,
   union,
   uuidv7,
 } from "@earendil-works/pi-roam/v1";
@@ -74,12 +75,50 @@ const Attempt = obj({
 });
 const Page = obj({ rows: arr(Attempt), next: opt(str()) });
 
+const Eligibility = oneOf("ready", "busy", "stopped", "revoked");
+const DeliveryState = oneOf(
+  "pending",
+  "notification-only",
+  "reserved",
+  "accepted",
+  "unknown",
+  "suppressed",
+);
+const Notification = obj({
+  ...refFields,
+  requestId: Id,
+  revision: int(),
+  outcome: Outcome,
+  state: DeliveryState,
+});
+const Reservation = obj({
+  ...originFields,
+  ...refFields,
+  requestId: Id,
+  reservationId: Id,
+});
+const Acceptance = obj({
+  ...originFields,
+  ...refFields,
+  requestId: Id,
+  submissionId: Id,
+});
+const Notice = obj({
+  ...originFields,
+  requestId: Id,
+  notice: str({ max: 256 }),
+});
+
 export type AttemptOrigin = Static<typeof Origin>;
 export type AttemptRef = Static<typeof Ref>;
 export type AttemptRecord = Static<typeof Attempt>;
 export type CreateAttempt = Static<typeof Create>;
 export type VerifiedAttemptReceipt = Static<typeof Receipt>;
 export type VerifiedOutcomeProjection = Static<typeof Projection>;
+export type ContinuationEligibility = Static<typeof Eligibility>;
+export type ContinuationNotification = Static<typeof Notification>;
+export type ContinuationReservation = Static<typeof Reservation>;
+export type VerifiedContinuationAcceptance = Static<typeof Acceptance>;
 
 // The local object is never served as a remote or imported by the web facet.
 const Store = meshPlugin.local("attempt-store", {
@@ -103,6 +142,36 @@ const Store = meshPlugin.local("attempt-store", {
     reviseOutcome: method(
       obj({ origin: Origin, projection: Projection }),
       oneOf("applied", "duplicate", "stale"),
+    ),
+    listNotifications: method(
+      obj({ origin: Origin, after: opt(str()) }),
+      obj({ rows: arr(Notification), next: opt(str()) }),
+    ),
+    reserveContinuation: method(
+      obj({
+        origin: Origin,
+        requestId: Id,
+        projection: Projection,
+        eligibility: Eligibility,
+      }),
+      nullable(Reservation),
+    ),
+    recheckContinuation: method(
+      obj({
+        origin: Origin,
+        reservation: Reservation,
+        projection: Projection,
+        eligibility: Eligibility,
+      }),
+      nullable(Notice),
+    ),
+    recordContinuationUnknown: method(
+      obj({ origin: Origin, reservation: Reservation }),
+      bool(),
+    ),
+    recordContinuationAccepted: method(
+      obj({ origin: Origin, receipt: Acceptance }),
+      bool(),
     ),
   },
 });
@@ -139,6 +208,36 @@ const Attempts = meshPlugin.table("attempts", {
       "conversationId",
       "delegationId",
       "attemptId",
+    ],
+  },
+});
+
+const Outbox = meshPlugin.table("continuation-outbox", {
+  version: 1,
+  columns: {
+    originSessionId: str(),
+    conversationId: str(),
+    requestId: str(),
+    delegationId: str(),
+    attemptId: str(),
+    transition: str(),
+    revision: int(),
+    outcome: json(Outcome, { version: 1 }),
+    state: str<Static<typeof DeliveryState>>(),
+    reservation: opt(
+      json(obj({ id: Id, epoch: Id, checked: bool() }), { version: 1 }),
+    ),
+    acceptedSubmissionId: opt(str()),
+  },
+  key: ["originSessionId", "conversationId", "requestId"],
+  indexes: {
+    by_transition: [
+      "originSessionId",
+      "conversationId",
+      "delegationId",
+      "attemptId",
+      "transition",
+      "requestId",
     ],
   },
 });
@@ -190,11 +289,178 @@ function sameOutcome(
     : a.kind === b.kind;
 }
 
+function exactBinding(
+  row: AttemptRecord | undefined,
+  projection: VerifiedOutcomeProjection,
+): boolean {
+  return (
+    !!row?.binding &&
+    row.peerId === projection.peerId &&
+    sameBinding(row.binding, projection)
+  );
+}
+
+const outboxKey = (origin: AttemptOrigin, requestId: string) => ({
+  ...origin,
+  requestId,
+});
+const notificationRows = ({ originSessionId, conversationId }: AttemptOrigin) =>
+  query(Outbox).where((row) =>
+    and(
+      eq(row.originSessionId, originSessionId),
+      eq(row.conversationId, conversationId),
+    ),
+  );
+const transitionId = (outcome: Static<typeof Outcome>) =>
+  outcome.kind === "input-required"
+    ? `decision:${outcome.requestId}`
+    : "terminal";
+const noticeByOutcome = {
+  completed: "A delegated attempt completed.",
+  failed: "A delegated attempt failed.",
+  "input-required": "A delegated attempt needs input.",
+};
+
+function sameOrigin(a: AttemptOrigin, b: AttemptOrigin): boolean {
+  return (
+    a.originSessionId === b.originSessionId &&
+    a.conversationId === b.conversationId
+  );
+}
+
+function sameRef(a: AttemptRef, b: AttemptRef): boolean {
+  return a.delegationId === b.delegationId && a.attemptId === b.attemptId;
+}
+
 type RoamFacetHost = Parameters<Parameters<typeof defineFacet>[0]>[0];
 
 export function serveAttemptStore(host: RoamFacetHost): void {
+  const epoch = uuidv7();
   host.serve(Store, (_params, self) => {
     const rows = self.table(Attempts);
+    const outbox = self.table(Outbox);
+
+    async function isActive(tx: Tx, origin: AttemptOrigin, ref: AttemptRef) {
+      const delegation = originRows(origin).where((row) =>
+        eq(row.delegationId, ref.delegationId),
+      );
+      const parents = new Set<string>();
+      let after: string | undefined;
+      do {
+        const page = await tx.page(
+          rows,
+          delegation,
+          50,
+          after === undefined ? {} : { after },
+        );
+        for (const { retryOfAttemptId } of page.items) {
+          if (retryOfAttemptId === undefined) continue;
+          // Refuse to choose a head for a fork already recorded by the old store.
+          if (
+            retryOfAttemptId === ref.attemptId ||
+            parents.has(retryOfAttemptId)
+          )
+            return false;
+          parents.add(retryOfAttemptId);
+        }
+        after = page.next;
+      } while (after !== undefined);
+      return true;
+    }
+
+    async function findTransition(
+      tx: Tx,
+      origin: AttemptOrigin,
+      ref: AttemptRef,
+      transition: string,
+    ) {
+      const page = await tx.page(
+        outbox,
+        notificationRows(origin).where((row) =>
+          and(
+            eq(row.delegationId, ref.delegationId),
+            eq(row.attemptId, ref.attemptId),
+            eq(row.transition, transition),
+          ),
+        ),
+        1,
+      );
+      return page.items[0];
+    }
+
+    function addTransition(
+      tx: Tx,
+      origin: AttemptOrigin,
+      ref: AttemptRef,
+      value: Static<typeof OutcomeRevision>,
+      state: Static<typeof DeliveryState>,
+    ) {
+      tx.put(outbox, {
+        ...key(origin, ref),
+        ...value,
+        requestId: uuidv7(),
+        transition: transitionId(value.outcome),
+        state,
+      });
+    }
+
+    async function suppressPrevious(
+      tx: Tx,
+      origin: AttemptOrigin,
+      row: AttemptRecord,
+      rememberV1 = false,
+    ) {
+      if (!row.outcome) return;
+      const previous = await findTransition(
+        tx,
+        origin,
+        row,
+        transitionId(row.outcome.outcome),
+      );
+      if (!previous) {
+        // Remember the known v1 outcome, without making old work sendable.
+        if (rememberV1)
+          addTransition(tx, origin, row, row.outcome, "suppressed");
+      } else if (
+        previous.state === "pending" ||
+        previous.state === "reserved"
+      ) {
+        tx.update(outbox, outboxKey(origin, previous.requestId), {
+          state: "suppressed",
+        });
+      }
+    }
+
+    async function eligible(
+      tx: Tx,
+      origin: AttemptOrigin,
+      projection: VerifiedOutcomeProjection,
+      notification: ContinuationNotification,
+      eligibility: ContinuationEligibility,
+    ) {
+      const attempt = await tx.get(rows, key(origin, projection));
+      if (
+        !sameRef(notification, projection) ||
+        !exactBinding(attempt, projection) ||
+        attempt?.continuation !== "automatic" ||
+        attempt.outcome?.revision !== projection.revision ||
+        !sameOutcome(attempt.outcome.outcome, projection.outcome) ||
+        !sameOutcome(notification.outcome, projection.outcome)
+      )
+        return false;
+      if (
+        eligibility === "stopped" ||
+        eligibility === "revoked" ||
+        !(await isActive(tx, origin, projection))
+      ) {
+        tx.update(outbox, outboxKey(origin, notification.requestId), {
+          state: "suppressed",
+        });
+        return false;
+      }
+      return eligibility === "ready";
+    }
+
     // One Chord owner serializes the read/check/write, including across origins.
     return {
       create: ({ origin, input }, ctx) =>
@@ -229,6 +495,12 @@ export function serveAttemptStore(host: RoamFacetHost): void {
             const previous = await tx.get(rows, key(origin, input.retryOf));
             if (!previous)
               throw forbidden("Attempt not found in authorized origin");
+            if (!(await isActive(tx, origin, previous)))
+              throw invalid(
+                "args",
+                "Cannot retry a superseded or ambiguous attempt",
+              );
+            await suppressPrevious(tx, origin, previous);
             pinned = {
               delegationId: previous.delegationId,
               retryOfAttemptId: previous.attemptId,
@@ -318,11 +590,7 @@ export function serveAttemptStore(host: RoamFacetHost): void {
         self.tx(async (tx) => {
           const at = key(origin, projection);
           const row = await tx.get(rows, at);
-          if (
-            !row?.binding ||
-            row.peerId !== projection.peerId ||
-            !sameBinding(row.binding, projection)
-          ) {
+          if (!row || !exactBinding(row, projection)) {
             throw forbidden("Outcome requires the exact bound destination");
           }
           const { revision, outcome } = projection;
@@ -336,8 +604,148 @@ export function serveAttemptStore(host: RoamFacetHost): void {
               );
             return "duplicate";
           }
+          const changed = !current || !sameOutcome(current.outcome, outcome);
+          if (changed) {
+            if (current && current.outcome.kind !== "input-required")
+              throw invalid(
+                "args",
+                "Projection conflicts with the recorded terminal outcome",
+              );
+            if (
+              await findTransition(
+                tx,
+                origin,
+                projection,
+                transitionId(outcome),
+              )
+            )
+              throw invalid("args", "Projection reopens a recorded decision");
+            await suppressPrevious(tx, origin, row, true);
+          }
           tx.update(rows, at, { outcome: { revision, outcome } });
+          if (changed) {
+            const state =
+              row.continuation === "notification-only"
+                ? "notification-only"
+                : (await isActive(tx, origin, projection))
+                  ? "pending"
+                  : "suppressed";
+            addTransition(tx, origin, projection, { revision, outcome }, state);
+          }
           return "applied";
+        }, ctx),
+      listNotifications: async ({ origin, after }, ctx) => {
+        const page = await outbox.page(
+          notificationRows(origin),
+          50,
+          ctx,
+          after === undefined ? {} : { after },
+        );
+        return {
+          rows: page.items.map(
+            ({
+              delegationId,
+              attemptId,
+              requestId,
+              revision,
+              outcome,
+              state,
+            }) => ({
+              delegationId,
+              attemptId,
+              requestId,
+              revision,
+              outcome,
+              state,
+            }),
+          ),
+          ...(page.next === undefined ? {} : { next: page.next }),
+        };
+      },
+      reserveContinuation: (
+        { origin, requestId, projection, eligibility },
+        ctx,
+      ) =>
+        self.tx(async (tx) => {
+          const at = outboxKey(origin, requestId);
+          const row = await tx.get(outbox, at);
+          if (
+            row?.state !== "pending" ||
+            !(await eligible(tx, origin, projection, row, eligibility))
+          )
+            return null;
+          const reservationId = uuidv7();
+          tx.update(outbox, at, {
+            state: "reserved",
+            reservation: { id: reservationId, epoch, checked: false },
+          });
+          return { ...key(origin, row), requestId, reservationId };
+        }, ctx),
+      recheckContinuation: (
+        { origin, reservation, projection, eligibility },
+        ctx,
+      ) =>
+        self.tx(async (tx) => {
+          if (!sameOrigin(origin, reservation)) return null;
+          const at = outboxKey(origin, reservation.requestId);
+          const row = await tx.get(outbox, at);
+          if (
+            row?.state !== "reserved" ||
+            !sameRef(row, reservation) ||
+            row.reservation?.id !== reservation.reservationId
+          )
+            return null;
+          if (!(await eligible(tx, origin, projection, row, eligibility)))
+            return null;
+          // The durable reservation never becomes pending again. Only its original
+          // host lifetime can take the one pre-submission notice.
+          if (row.reservation.epoch !== epoch || row.reservation.checked)
+            return null;
+          tx.update(outbox, at, {
+            reservation: { ...row.reservation, checked: true },
+          });
+          return { ...at, notice: noticeByOutcome[row.outcome.kind] };
+        }, ctx),
+      recordContinuationUnknown: ({ origin, reservation }, ctx) =>
+        self.tx(async (tx) => {
+          if (!sameOrigin(origin, reservation)) return false;
+          const at = outboxKey(origin, reservation.requestId);
+          const row = await tx.get(outbox, at);
+          if (
+            !row ||
+            !sameRef(row, reservation) ||
+            row.reservation?.id !== reservation.reservationId
+          )
+            return false;
+          if (row.state === "unknown") return true;
+          if (
+            row.state !== "reserved" &&
+            !(row.state === "suppressed" && row.reservation.checked)
+          )
+            return false;
+          tx.update(outbox, at, { state: "unknown" });
+          return true;
+        }, ctx),
+      recordContinuationAccepted: ({ origin, receipt }, ctx) =>
+        self.tx(async (tx) => {
+          if (!sameOrigin(origin, receipt)) return false;
+          const at = outboxKey(origin, receipt.requestId);
+          const row = await tx.get(outbox, at);
+          if (!row?.reservation?.checked || !sameRef(row, receipt))
+            return false;
+          if (row.state === "accepted") {
+            if (row.acceptedSubmissionId !== receipt.submissionId)
+              throw invalid(
+                "args",
+                "Acceptance conflicts with the recorded submission",
+              );
+            return true;
+          }
+          tx.update(outbox, at, {
+            state: "accepted",
+            acceptedSubmissionId: receipt.submissionId,
+          });
+          return true;
         }, ctx),
     };
   });
@@ -402,5 +810,45 @@ export function attemptsForOrigin<C extends Ctx>(
     /** Pass only an explicit projection already verified and authorized by trusted server code. */
     reviseOutcome: (projection: VerifiedOutcomeProjection) =>
       run((store, origin) => store.reviseOutcome({ origin, projection }, ctx)),
+    listNotifications: (after?: string) =>
+      run((store, origin) =>
+        store.listNotifications(
+          { origin, ...(after === undefined ? {} : { after }) },
+          ctx,
+        ),
+      ),
+    /** Only trusted server code supplies the freshly verified projection and current eligibility. */
+    reserveContinuation: (
+      requestId: string,
+      projection: VerifiedOutcomeProjection,
+      eligibility: ContinuationEligibility,
+    ) =>
+      run((store, origin) =>
+        store.reserveContinuation(
+          { origin, requestId, projection, eligibility },
+          ctx,
+        ),
+      ),
+    /** Reverify both inputs; a successful recheck consumes the reservation's one local handoff. */
+    recheckContinuation: (
+      reservation: ContinuationReservation,
+      projection: VerifiedOutcomeProjection,
+      eligibility: ContinuationEligibility,
+    ) =>
+      run((store, origin) =>
+        store.recheckContinuation(
+          { origin, reservation, projection, eligibility },
+          ctx,
+        ),
+      ),
+    recordContinuationUnknown: (reservation: ContinuationReservation) =>
+      run((store, origin) =>
+        store.recordContinuationUnknown({ origin, reservation }, ctx),
+      ),
+    /** Only pass independently verified acceptance of this request in this exact origin. */
+    recordContinuationAccepted: (receipt: VerifiedContinuationAcceptance) =>
+      run((store, origin) =>
+        store.recordContinuationAccepted({ origin, receipt }, ctx),
+      ),
   };
 }

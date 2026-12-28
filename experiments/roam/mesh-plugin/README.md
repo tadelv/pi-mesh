@@ -28,3 +28,16 @@ clears snapshots on refresh, visibility change and after 15 seconds.
 
 Only the server reads `roam-mesh.json` in the Roam data directory. There is
 no configuration environment override. The live test uses temporary directories.
+
+## Receipts and explicit replies
+
+`accepted by Roam` confirms stock input acceptance, not a model response.
+`unknown` can mean a response was lost **after** admission. Never resend to
+check. Terminal receipts are separate.
+
+For an exported Roam recipient, select **Allow one explicit reply** when
+composing. At the destination choose **List reply addresses**, select the
+verified source session and timestamp, and compose a new message. The pane
+retains up to eight recent offers during participation. A reply expires in ten
+minutes or sooner on withdrawal or restart. Sending requires a new reverse
+grant check. No automatic answer, copied transcript or chained offer.

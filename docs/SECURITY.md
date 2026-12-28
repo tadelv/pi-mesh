@@ -389,3 +389,15 @@ To revoke a compromised swarm key:
    be removed from the registry.
 
 There is no online revocation list in v1.
+
+### Return addresses (ADR 0044)
+
+Treat tickets as private routing data. They are scoped to a live export, an
+exact destination and its pinned mTLS peer. No ticket in the broker, browser,
+transcript, logs or navigation. Access to an installation's agent, plugin and
+peer credentials remains one trust domain: the remote installation attests its
+responding endpoint, not the identity of a particular human. A ticket neither
+permits execution nor prevents independent chat that is already authorized.
+The reverse `intercom.send` still requires its own live authorization. A
+withdrawal or restart invalidates pending routes. Issuing an address does not
+authorize sharing history, forwarding model answers or starting a delegation.

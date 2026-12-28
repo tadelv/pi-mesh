@@ -15,7 +15,7 @@ export const ROAM_SEND_MS = 4_500;
 export const ROAM_RECEIPT_MS = 2_500;
 
 type AdmissionState =
-  | { phase: "pending"; text: string }
+  | { phase: "pending"; text: string; returnTicket?: string }
   | { phase: "claimed"; token: string }
   | { phase: "checking" | "accepted" };
 
@@ -51,6 +51,7 @@ export class RoamAdmissions {
     sender: PresencePrincipal,
     text: string,
     sendDeadline = Infinity,
+    returnTicket?: string,
   ): string {
     if (this.closed || this.pending.size >= this.limit) {
       throw new PiMeshError(
@@ -89,7 +90,11 @@ export class RoamAdmissions {
       endpointId,
       binding,
       sender,
-      state: { phase: "pending", text },
+      state: {
+        phase: "pending",
+        text,
+        ...(returnTicket ? { returnTicket } : {}),
+      },
       deadline: now + ROAM_ADMISSION_MS,
       timer,
       receipt: { deadline, done, finish },
@@ -108,6 +113,7 @@ export class RoamAdmissions {
     text: string;
     sender: PresencePrincipal;
     ack_token?: string;
+    return_ticket?: string;
   }> {
     const record = this.pending.get(id);
     if (
@@ -123,7 +129,7 @@ export class RoamAdmissions {
       !this.matches(record, endpointId, instanceId)
     )
       return refuse();
-    const { text } = record.state;
+    const { text, returnTicket } = record.state;
     const ackToken =
       wantAck && this.now() < record.receipt.deadline
         ? randomUUID()
@@ -145,6 +151,7 @@ export class RoamAdmissions {
       session_id: record.binding.sessionId,
       text,
       sender: record.sender,
+      ...(returnTicket ? { return_ticket: returnTicket } : {}),
       ...(ackToken === undefined ? {} : { ack_token: ackToken }),
     };
   }

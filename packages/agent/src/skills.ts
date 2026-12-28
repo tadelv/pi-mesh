@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { RoamReturns } from "./roam-returns.js";
 
 import {
   joinTxtValue,
@@ -184,6 +185,11 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
     localOnly: true,
   },
   "intercom.claim": { exposure: "peer", requires: "intercom", localOnly: true },
+  "intercom.return": {
+    exposure: "peer",
+    requires: "intercom",
+    localOnly: true,
+  },
   "intercom.ack": { exposure: "peer", requires: "intercom", localOnly: true },
   // ADR 0026 (M2): interactive job decisions behind the existing execution
   // gate. All three need a job manager, and the server additionally requires
@@ -1721,6 +1727,36 @@ export function createSkillRegistry(
     );
     return lists.flat();
   };
+  const returns = new RoamReturns(presence);
+  const roamId = (value: string) =>
+    value.startsWith(ROAM_ENDPOINT_PREFIX) &&
+    isPlainUuid(value.slice(ROAM_ENDPOINT_PREFIX.length));
+  skills.register("intercom.return", async (input) => {
+    if (input._presenceLocal !== true)
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "Return address requires authenticated loopback",
+      );
+    const source = requiredString(input, "endpoint_id"),
+      instance = requiredString(input, "instance_id"),
+      peer = requiredString(input, "peer_id"),
+      destination = requiredString(input, "destination");
+    if (
+      !roamId(source) ||
+      !isPlainUuid(instance) ||
+      !isPlainUuid(peer) ||
+      !roamId(destination)
+    )
+      throw new PiMeshError(-32602, "Invalid return address");
+    const matches = (await listEndpoints()).filter((s) => s.id === source);
+    const epoch =
+      matches.length === 1 && matches[0]?.broker === "secondary"
+        ? matches[0].endpointEpoch
+        : undefined;
+    return {
+      return_ticket: returns.issue(source, instance, epoch, peer, destination),
+    };
+  });
   skills.register("intercom.list", async (input) => {
     assertSkillRequirement("intercom.list", availability);
     // M1.3 slice 3 (ADR 0023 amendment): an authenticated mesh caller sees
@@ -1745,8 +1781,31 @@ export function createSkillRegistry(
               ? [{ ...session, roam_session_id: binding.sessionId }]
               : [];
           });
+    let selected = visible;
+    const targeted = "return_ticket" in input || "responding_endpoint" in input;
+    if (targeted) {
+      if (input._roamRemoteTls !== true || principal?.kind !== "peer")
+        throw new PiMeshError(
+          ErrorCode.Unauthorized,
+          "Reply resolution requires a pinned peer",
+        );
+      const source = returns.resolve(
+        requiredString(input, "return_ticket"),
+        principal.id,
+        requiredString(input, "responding_endpoint"),
+      );
+      selected = visible.filter(
+        (s) => s.id === source && "roam_session_id" in s,
+      );
+      if (selected.length !== 1)
+        throw new PiMeshError(
+          ErrorCode.UnknownSession,
+          "Return address unavailable",
+        );
+    }
     return {
-      sessions: visible.map((session) => ({
+      ...(targeted ? { return_verified: true } : {}),
+      sessions: selected.map((session) => ({
         id: session.id,
         ...(session.name === undefined ? {} : { name: session.name }),
         ...("roam_session_id" in session
@@ -1789,6 +1848,40 @@ export function createSkillRegistry(
     }
     assertSkillRequirement("intercom.send", availability);
     const principal = principalFromInput(input);
+    const offer =
+      "return_ticket" in input
+        ? requiredString(input, "return_ticket")
+        : undefined;
+    const reply =
+      "in_reply_to" in input ? requiredString(input, "in_reply_to") : undefined;
+    const responding =
+      "responding_endpoint" in input
+        ? requiredString(input, "responding_endpoint")
+        : undefined;
+    if (
+      offer !== undefined ||
+      reply !== undefined ||
+      responding !== undefined
+    ) {
+      if (
+        !exact ||
+        !roamId(to) ||
+        principal?.kind !== "peer" ||
+        input._roamRemoteTls !== true
+      )
+        throw new PiMeshError(
+          ErrorCode.Unauthorized,
+          "Reply routing requires exact remote TLS Roam chat",
+        );
+      if (
+        offer !== undefined
+          ? !isPlainUuid(offer) ||
+            reply !== undefined ||
+            responding !== undefined
+          : !reply || !isPlainUuid(reply) || !responding || !roamId(responding)
+      )
+        throw new PiMeshError(-32602, "Invalid reply routing");
+    }
     if (principal === undefined) {
       if (exact)
         throw new PiMeshError(
@@ -1870,7 +1963,24 @@ export function createSkillRegistry(
       pinnedId,
       binding === undefined
         ? message
-        : () => roam.admit(pinnedId, binding, principal, message, deadlineAt),
+        : () => {
+            if (reply && responding)
+              returns.consume(
+                reply,
+                principal.id,
+                responding,
+                pinnedId,
+                binding,
+              );
+            return roam.admit(
+              pinnedId,
+              binding,
+              principal,
+              message,
+              deadlineAt,
+              offer,
+            );
+          },
       {
         targetId: pinnedId,
         targetEpoch: pinnedEpoch,

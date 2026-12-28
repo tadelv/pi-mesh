@@ -14,7 +14,7 @@ import { meshPlugin } from "./plugin.ts";
 const endpoint = obj({ peer: str(), id: str(), name: str(), href: opt(str()) });
 
 export const MeshPanel = meshPlugin.remote("panel", {
-  version: 1,
+  version: 2,
   hostAddress: () => Server(),
   params: { session: SessionId },
   admission: obj({}),
@@ -22,8 +22,17 @@ export const MeshPanel = meshPlugin.remote("panel", {
     status: method(obj({}), bool()),
     participate: method(obj({ enabled: bool() }), bool()),
     list: method(obj({}), arr(endpoint)),
+    replies: method(obj({}), arr(endpoint)),
+    reply: method(
+      obj({
+        selection: str({ min: 1, max: 64 }),
+        text: str({ min: 1, max: 4096 }),
+      }),
+      str(),
+    ),
     send: method(
       obj({
+        offer: opt(bool()),
         peer: str({ min: 1, max: 256 }),
         id: str({ min: 1, max: 256 }),
         text: str({ min: 1, max: 4096 }),

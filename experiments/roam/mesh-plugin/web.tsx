@@ -19,7 +19,13 @@ import { MeshPanel } from "./own.ts";
 import { meshPlugin } from "./plugin.ts";
 import { MeshNavigation, type NavigationHost } from "./contract.ts";
 
-type Row = { peer: string; id: string; name: string; href?: string };
+type Row = {
+  reply?: boolean;
+  peer: string;
+  id: string;
+  name: string;
+  href?: string;
+};
 const Pane = plugin(meshPlugin.name).sidePart<undefined>("panel");
 const messages = meshPlugin.messages({ en: { title: "Mesh federation" } });
 
@@ -30,6 +36,7 @@ function MeshView({ session }: { session: SessionId }) {
   const [active, setActive] = useState<boolean>();
   const [rows, setRows] = useState<Row[]>([]);
   const [target, setTarget] = useState<Row>();
+  const [offer, setOffer] = useState(false);
   const [text, setText] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
@@ -157,10 +164,34 @@ function MeshView({ session }: { session: SessionId }) {
           >
             List chat recipients
           </button>
+          <button
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                setTarget(undefined);
+                setRows([]);
+                setHosts([]);
+                const available = await api.replies({}, BACKGROUND_CONTEXT);
+                setRows(available.map((r) => ({ ...r, reply: true })));
+                if (!available.length)
+                  setStatus("No verified reply addresses available.");
+              })
+            }
+          >
+            List reply addresses
+          </button>
           <ul>
             {rows.map((row) => (
               <li key={`${row.peer}/${row.id}`}>
-                <button disabled={busy} onClick={() => setTarget(row)}>
+                <button
+                  disabled={busy}
+                  onClick={() => {
+                    setOffer(false);
+                    setText("");
+                    setTarget(row);
+                  }}
+                >
+                  {row.reply ? "Reply to " : ""}
                   {row.name} · {row.peer}
                 </button>
               </li>
@@ -171,10 +202,19 @@ function MeshView({ session }: { session: SessionId }) {
               onSubmit={(event) => {
                 event.preventDefault();
                 void run(async () => {
-                  const sent = await api.send(
-                    { peer: target.peer, id: target.id, text },
-                    BACKGROUND_CONTEXT,
-                  );
+                  if (target.reply) {
+                    setRows([]);
+                    setTarget(undefined);
+                  }
+                  const sent = target.reply
+                    ? await api.reply(
+                        { selection: target.id, text },
+                        BACKGROUND_CONTEXT,
+                      )
+                    : await api.send(
+                        { peer: target.peer, id: target.id, text, offer },
+                        BACKGROUND_CONTEXT,
+                      );
                   setText("");
                   setStatus(`Mesh chat: ${sent}`);
                 });
@@ -188,8 +228,18 @@ function MeshView({ session }: { session: SessionId }) {
                   maxLength={4096}
                 />
               </label>
+              {!target.reply && target.id.startsWith("pi-mesh-roam:") && (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={offer}
+                    onChange={(event) => setOffer(event.currentTarget.checked)}
+                  />
+                  Allow one explicit reply for 10 minutes
+                </label>
+              )}
               <button disabled={busy || !text.trim()} type="submit">
-                Send mesh chat
+                {target.reply ? "Send reply" : "Send mesh chat"}
               </button>
             </form>
           )}

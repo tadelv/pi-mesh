@@ -84,7 +84,7 @@ export default defineFacet((host) => {
     const runtime = self.registry(ServerRuntime);
     const stopped = new Set<SessionId>();
     const bridge = new Bridge(
-      async (session, notice, text, sender, current) => {
+      async (session, notice, text, sender, current, placement) => {
         return runtime.value.host.root(
           async (ctx) => {
             if (!current() || stopped.has(session)) return false;
@@ -112,7 +112,7 @@ export default defineFacet((host) => {
                 author: {
                   kind: "plugin",
                   plugin: meshPlugin.name,
-                  name: `${label} ${sender.id.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 128)}`,
+                  name: `${placement ? `#${placement} ` : ""}${label} ${sender.id.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 128)}`,
                 },
               },
               ctx,
@@ -183,6 +183,11 @@ export default defineFacet((host) => {
       const runtime = self.registry(ServerRuntime);
       const check = (ctx: Ctx<PiRoamPrincipal>) =>
         authorize(ctx, principal, session, engine.value, runtime.value);
+      const recheck =
+        (ctx: Ctx<PiRoamPrincipal>, bridge: Bridge) => async () => {
+          if ((await check(ctx)).bridge !== bridge || engine.value !== bridge)
+            throw forbidden("Provider changed");
+        };
       return {
         status: async (_input, ctx) =>
           (await check(ctx)).bridge.active(session),
@@ -205,9 +210,34 @@ export default defineFacet((host) => {
           const { bridge, current } = await check(ctx);
           return bridge.list(session, current);
         },
-        send: async ({ id, peer, text }, ctx) => {
+        replies: async (_input, ctx) => {
           const { bridge, current } = await check(ctx);
-          return bridge.send(session, id, peer, text, current);
+          const rows = await bridge.replies(session, current);
+          if ((await check(ctx)).bridge !== bridge)
+            throw forbidden("Provider changed");
+          return rows;
+        },
+        reply: async ({ selection, text }, ctx) => {
+          const { bridge, current } = await check(ctx);
+          return bridge.reply(
+            session,
+            selection,
+            text,
+            current,
+            recheck(ctx, bridge),
+          );
+        },
+        send: async ({ id, peer, text, offer }, ctx) => {
+          const { bridge, current } = await check(ctx);
+          return bridge.send(
+            session,
+            id,
+            peer,
+            text,
+            current,
+            offer ? "offer" : undefined,
+            recheck(ctx, bridge),
+          );
         },
       };
     },

@@ -1256,3 +1256,26 @@ succeeded and reported a negative outcome".
 
 Standard JSON-RPC 2.0 errors (`-32600`-`-32699`) are used as the
 specification defines them and are not redefined here.
+
+### Explicit reply (ADR 0044)
+
+- The optional owner action requests one reply for a new exact Roam chat.
+  `intercom.return` is local only, on the same authenticated actual-loopback
+  boundary as claim, never a remote skill. Its `endpoint_id`, `instance_id`,
+  `peer_id` and `destination` identify a current local export and the expected
+  remote peer and exact Roam endpoint. The response is `{return_ticket}`.
+- An offer includes that UUID as `return_ticket` in `intercom.send`. Only the
+  remote mTLS binding accepts routing, and only between exact Roam endpoints.
+  The ticket passes in the authenticated claim, not the broker notification.
+  On successful placement the receiving plugin keeps up to eight recent
+  opaque owner selections per participation. A selection is not the ticket.
+- On that same authenticated peer's reverse mTLS connection, `intercom.list`
+  with `return_ticket` and `responding_endpoint` must yield `return_verified:
+  true` and exactly one live source row or fail. Never infer the address from
+  an unfiltered response. Check again at reply time. The owner submits fresh
+  text and the plugin adds `in_reply_to` (the ticket) and `responding_endpoint`
+  to the exact reverse `intercom.send`, never another offer. No automatic reply.
+- Recheck source generation and peer before consuming once at admission. A
+  ticket lasts up to ten minutes, in memory only, with at most 128 per agent.
+  Lost, withheld or stale proof is not a reason to resend. No other change to
+  sender grants, admission, acceptance or terminal chat.

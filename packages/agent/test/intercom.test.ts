@@ -1386,6 +1386,57 @@ describe("ADR 0023 intercom as a local channel", () => {
       ).resolves.toMatchObject({
         sessions: [{ id: target.id, roam_session_id: sessionId }],
       });
+      const destination = ROAM_ENDPOINT_PREFIX + randomUUID();
+      const address = {
+        endpoint_id: target.id,
+        instance_id: instanceId,
+        peer_id: callerIdentity.peerId,
+        destination,
+      };
+      await expect(
+        remote("intercom.return", address),
+        "return addresses cannot be minted on the remote binding",
+      ).rejects.toThrow(/not allowed on the remote Roam TLS binding/);
+      const issued = (await local("intercom.return", address)).parsed;
+      expect(
+        issued,
+        "authenticated current export can mint an address",
+      ).toMatchObject({
+        result: {
+          message: {
+            parts: [
+              { data: { result: { return_ticket: expect.any(String) } } },
+            ],
+          },
+        },
+      });
+      const ticket = (
+        issued.result as {
+          message: { parts: [{ data: { result: { return_ticket: string } } }] };
+        }
+      ).message.parts[0].data.result.return_ticket;
+      const query = { return_ticket: ticket, responding_endpoint: destination };
+      expect(
+        (await local("intercom.list", { ...query, _roamRemoteTls: true }))
+          .parsed.error,
+        "loopback cannot claim a pinned reverse connection",
+      ).toMatchObject({ code: -32100 });
+      await expect(
+        remote("intercom.list", query),
+        "verified reverse list returns exactly one live source",
+      ).resolves.toMatchObject({
+        return_verified: true,
+        sessions: [{ id: target.id, roam_session_id: sessionId }],
+      });
+      await expect(
+        remote("intercom.send", {
+          target_id: target.id,
+          message: "no grant",
+          in_reply_to: ticket,
+          responding_endpoint: destination,
+        }),
+        "a return address is not a reverse execution grant",
+      ).rejects.toMatchObject({ code: -32102 });
       const input = {
         target_id: target.id,
         message: "only in the local claim",

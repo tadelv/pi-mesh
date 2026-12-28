@@ -1160,12 +1160,63 @@ test(
         a.peer.id,
         "live destination can find the opted-in source",
       );
-      assert.match(
-        await reverse({
-          id: sourceRow.id,
-          text: "Reverse mesh positive control",
-        }),
-        /^accepted by Roam/,
+      const offer = async (text) =>
+        assert.match(
+          await src((panel, ctx) =>
+            panel.send(
+              { peer: b.peer.id, id: remote.id, text, offer: true },
+              ctx,
+            ),
+          ),
+          /^accepted by Roam/,
+        );
+      const replies = () => dest((panel, ctx) => panel.replies({}, ctx));
+      const reply = (selection) =>
+        dest((panel, ctx) =>
+          panel.reply(
+            { selection, text: "Reverse mesh positive control" },
+            ctx,
+          ),
+        );
+      assert.deepEqual(
+        await replies(),
+        [],
+        "ordinary chat carries no return address",
+      );
+      await offer("One explicit return requested");
+      const [first] = await replies();
+      assert.equal(
+        first?.peer,
+        a.peer.id,
+        "return selection belongs to verified source host",
+      );
+      assert.ok(
+        first.name.includes(source.session),
+        "return selection identifies the exact source",
+      );
+      await offer("Leave this request open for withdrawal");
+      const two = await replies();
+      assert.equal(
+        two.length,
+        2,
+        "simultaneous inputs have independent selections",
+      );
+      const stale = two.find((row) => row.id !== first.id);
+      assert.deepEqual(
+        await source.roam.workers(c),
+        {},
+        "no automatic reply or wake during address resolution",
+      );
+      assert.match(await reply(first.id), /^accepted by Roam/);
+      await assert.rejects(
+        reply(first.id),
+        /selection|expired|already/i,
+        "consumed reply selection cannot send twice",
+      );
+      assert.deepEqual(
+        await src((panel, ctx) => panel.replies({}, ctx)),
+        [],
+        "reply never invites an automatic return",
       );
       const control = (side, use) =>
         side.roam.host.root(
@@ -1186,6 +1237,16 @@ test(
       assert.equal(
         await src((panel, ctx) => panel.participate({ enabled: false }, ctx)),
         false,
+      );
+      assert.deepEqual(
+        await replies(),
+        [],
+        "withdrawn source has no reply address",
+      );
+      await assert.rejects(
+        reply(stale.id),
+        /unavailable|unknown|refused/i,
+        "a pending selection must not follow withdrawal",
       );
       assert.equal(
         await dest((panel, ctx) => panel.status({}, ctx)),
@@ -1262,6 +1323,11 @@ test(
         (await navigation(source)).filter((h) => h.peer === b.peer.id),
         expectedNav,
         "re-export preserves stable destination identity",
+      );
+      await assert.rejects(
+        reply(stale.id),
+        /unavailable|unknown|refused/i,
+        "a pending selection must not follow re-export",
       );
       await (await destination.runner()).stop(destination.session);
       assert.match(

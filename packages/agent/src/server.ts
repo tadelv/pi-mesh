@@ -1051,6 +1051,7 @@ export class HttpAgentServer implements AgentServer {
       const localPresence =
         call.skill === "session.presence" ||
         call.skill === "intercom.claim" ||
+        call.skill === "intercom.return" ||
         call.skill === "intercom.ack";
       if (
         localPresence &&
@@ -1073,12 +1074,14 @@ export class HttpAgentServer implements AgentServer {
           const allowed =
             call.skill === "session.presence"
               ? ["action", "session_id", "instance_id", "broker", "roam"]
-              : [
-                  "notice_id",
-                  "endpoint_id",
-                  "instance_id",
-                  call.skill === "intercom.claim" ? "want_ack" : "ack_token",
-                ];
+              : call.skill === "intercom.return"
+                ? ["endpoint_id", "instance_id", "peer_id", "destination"]
+                : [
+                    "notice_id",
+                    "endpoint_id",
+                    "instance_id",
+                    call.skill === "intercom.claim" ? "want_ack" : "ack_token",
+                  ];
           for (const key of Object.keys(call.input)) {
             if (!allowed.includes(key)) {
               throw new PiMeshError(
@@ -1129,7 +1132,10 @@ export class HttpAgentServer implements AgentServer {
               ...(localPresence ? { _presenceLocal: true } : {}),
               ...(call.skill === "intercom.send" ||
               call.skill === "intercom.list"
-                ? { _roamConfidential: isConfidentialRequest(incoming) }
+                ? {
+                    _roamConfidential: isConfidentialRequest(incoming),
+                    _roamRemoteTls: remoteTls,
+                  }
                 : {}),
             }
           : call.input;

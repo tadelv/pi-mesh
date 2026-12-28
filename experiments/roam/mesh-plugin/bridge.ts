@@ -20,7 +20,15 @@ type Destination = {
 };
 type Listing = { peer: string; available: boolean; rows: Destination[] };
 
+type ReturnRoute = {
+  peer: string;
+  ticket: string;
+  received: string;
+  placement: string;
+  source?: string;
+};
 type Export = {
+  readonly replies: Map<string, ReturnRoute>;
   readonly session: SessionId;
   readonly endpoint: string;
   readonly instance: string;
@@ -38,6 +46,7 @@ type Delivery = (
   text: string,
   sender: PresencePrincipal,
   current: () => boolean,
+  placement?: string,
 ) => Promise<boolean>;
 const uuid = (value: unknown): value is string =>
   typeof value === "string" &&
@@ -178,6 +187,7 @@ export class Bridge {
       endpoint: config.agent.ROAM_ENDPOINT_PREFIX + randomUUID(),
       instance: randomUUID(),
       notices: new Set(),
+      replies: new Map(),
       active: false,
       busy: false,
     };
@@ -392,13 +402,34 @@ export class Bridge {
         typeof sender.id !== "string"
       )
         return false;
+      const placement =
+        uuid(answer.return_ticket) && sender.kind === "peer"
+          ? randomUUID()
+          : undefined;
       const placed = await this.deliver(
         entry.session,
         notice,
         answer.text,
         { kind: sender.kind, id: sender.id },
         () => this.live(entry),
+        placement,
       );
+      if (
+        placed &&
+        this.live(entry) &&
+        placement &&
+        uuid(answer.return_ticket)
+      ) {
+        // Bounded owner selections only; never give the browser a ticket.
+        if (entry.replies.size >= 8)
+          entry.replies.delete(entry.replies.keys().next().value!);
+        entry.replies.set(randomUUID(), {
+          peer: sender.id,
+          ticket: answer.return_ticket,
+          placement,
+          received: new Date().toISOString(),
+        });
+      }
       if (placed && this.live(entry) && uuid(answer.ack_token)) {
         // ADR 0043: only the local agent sees the one-use proof. A failed
         // acknowledgement never changes placement or causes another send.
@@ -557,12 +588,101 @@ export class Bridge {
     );
   }
 
+  private async resolveReply(
+    entry: Export,
+    route: ReturnRoute,
+    active: () => void,
+  ) {
+    const { agent, peers, options } = await this.peers();
+    const peer = peers.find((p) => p.id === route.peer);
+    if (!peer) throw new Error("Reply host unavailable");
+    active();
+    await agent.handshake(peer, options);
+    active();
+    const response = record(
+      await agent.sendSkill(
+        peer,
+        "intercom.list",
+        { return_ticket: route.ticket, responding_endpoint: entry.endpoint },
+        options,
+      ),
+    );
+    active();
+    const rows = response?.sessions;
+    const source =
+      Array.isArray(rows) && rows.length === 1 ? record(rows[0]) : undefined;
+    if (
+      response?.return_verified !== true ||
+      !uuid(source?.roam_session_id) ||
+      typeof source?.id !== "string" ||
+      !source.id.startsWith(agent.ROAM_ENDPOINT_PREFIX) ||
+      !uuid(source.id.slice(agent.ROAM_ENDPOINT_PREFIX.length)) ||
+      (route.source && route.source !== source.id)
+    )
+      throw new Error("Reply source unavailable");
+    route.source = source.id;
+    return {
+      id: source.id,
+      name: typeof source.name === "string" ? source.name : "Roam",
+      session: source.roam_session_id,
+    };
+  }
+
+  async replies(session: SessionId, current: () => void) {
+    const active = this.guard(session, current);
+    const entry = this.exports.get(session)!;
+    const rows = await Promise.allSettled(
+      [...entry.replies].map(async ([id, route]) => {
+        const source = await this.resolveReply(entry, route, active);
+        if (entry.replies.get(id) !== route) throw new Error("Reply expired");
+        return {
+          id,
+          peer: route.peer,
+          name: `#${route.placement} · ${source.name} · ${source.session} · ${route.received}`,
+        };
+      }),
+    );
+    active();
+    return rows.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  }
+
+  async reply(
+    session: SessionId,
+    selection: string,
+    text: string,
+    current: () => void,
+    reauthorize: () => Promise<void>,
+  ) {
+    const active = this.guard(session, current);
+    const entry = this.exports.get(session)!;
+    const route = entry.replies.get(selection);
+    if (!route?.source || !text.trim() || Buffer.byteLength(text) > 4096)
+      throw new Error("No current reply selection");
+    const source = await this.resolveReply(entry, route, active);
+    active();
+    if (!entry.replies.delete(selection))
+      throw new Error("Reply already submitted");
+    return this.send(
+      session,
+      source.id,
+      route.peer,
+      text,
+      active,
+      {
+        reply: route.ticket,
+      },
+      reauthorize,
+    );
+  }
+
   async send(
     session: SessionId,
     id: string,
     peerId: string,
     text: string,
     current: () => void,
+    mode: "offer" | { reply: string } | undefined,
+    reauthorize: () => Promise<void>,
   ) {
     if (!this.active(session) || !text.trim() || Buffer.byteLength(text) > 4096)
       throw new Error("Mesh chat is unavailable");
@@ -573,12 +693,41 @@ export class Bridge {
     active();
     await agent.handshake(peer, options);
     active();
+    const entry = this.exports.get(session)!;
+    let routing = {};
+    if (mode === "offer") {
+      const config = await this.ready();
+      active();
+      const offer = record(
+        await agent.sendSkill(
+          config.local,
+          "intercom.return",
+          {
+            endpoint_id: entry.endpoint,
+            instance_id: entry.instance,
+            peer_id: peerId,
+            destination: id,
+          },
+          config.options,
+        ),
+      );
+      active();
+      if (!uuid(offer?.return_ticket))
+        throw new Error("Return address unavailable");
+      routing = { return_ticket: offer.return_ticket };
+    } else if (mode)
+      routing = {
+        in_reply_to: mode.reply,
+        responding_endpoint: entry.endpoint,
+      };
+    await reauthorize();
+    active();
     try {
       const result = record(
         await agent.sendSkill(
           peer,
           "intercom.send",
-          { target_id: id, message: text },
+          { target_id: id, message: text, ...routing },
           options,
         ),
       );

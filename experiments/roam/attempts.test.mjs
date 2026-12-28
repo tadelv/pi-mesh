@@ -35,8 +35,9 @@ async function start(t) {
       JSON.stringify({
         name: "mesh.federation",
         version: "0.1.0",
-        title: "Disposable M7.1 probe",
-        description: "Exercises the server-only attempt store.",
+        title: "Disposable M7 attempt store probe",
+        description:
+          "Exercises the server-only attempt and continuation store.",
       }),
     ),
     writeFile(
@@ -547,5 +548,695 @@ test(
         "a newer revision for the previous attempt cannot update its successor",
       );
     });
+  },
+);
+
+const decision = (requestId) => ({ kind: "input-required", requestId });
+const terminal = { kind: "completed" };
+const observe = (binding, outcome = terminal, revision = 1) => ({
+  ...binding,
+  revision,
+  outcome,
+});
+async function bound(api, options) {
+  const { attempt } = await api.create(intent(options));
+  const binding = receipt(attempt, { jobId: uuidv7() });
+  await api.bind(binding);
+  return binding;
+}
+async function notification(api, projection) {
+  assert.equal(await api.reviseOutcome(projection), "applied");
+  const { rows } = await api.listNotifications();
+  const row = rows.find((item) => item.attemptId === projection.attemptId);
+  assert.ok(
+    row,
+    "an explicit actionable projection creates a visible notification",
+  );
+  return row.requestId;
+}
+async function restart(fixture) {
+  const previous = fixture.server;
+  fixture.server = await previous.restart(context);
+  assert.notEqual(fixture.server.host, previous.host);
+  assert.equal(fixture.server.dataDir, previous.dataDir);
+  assert.deepEqual(
+    fixture.server.errors,
+    [],
+    "stock store reopens without errors",
+  );
+}
+
+test(
+  "outbox atomicity: SQLite insertion failure rolls back projection and suppression",
+  { timeout: 45_000 },
+  async (t) => {
+    const fixture = await start(t);
+    const origin = scope();
+    const binding = await fixture.at(origin, (api) => bound(api));
+    const prior = observe(binding, decision("first-decision"));
+    await fixture.at(origin, (api) => notification(api, prior));
+    const current = observe(binding, terminal, 2);
+    const db = new DatabaseSync(
+      join(fixture.server.dataDir, "server", "store.sqlite"),
+    );
+    try {
+      const { name, definition } = db
+        .prepare("SELECT name, definition FROM chord_tables WHERE name LIKE ?")
+        .get("%:mesh.federation.continuation-outbox");
+      assert.equal(
+        JSON.parse(definition).version,
+        1,
+        "outbox is a separate v1 Chord table",
+      );
+      db.exec(`CREATE TRIGGER outbox_probe BEFORE INSERT ON "${name.replaceAll('"', '""')}"
+      BEGIN SELECT RAISE(ABORT, 'outbox fixture blocked insertion'); END`);
+      await fixture.at(origin, async (api) => {
+        await assert.rejects(
+          api.reviseOutcome(current),
+          /outbox fixture blocked insertion/,
+          "an actionable update must attempt the outbox insert",
+        );
+      });
+      db.exec("DROP TRIGGER outbox_probe");
+    } finally {
+      db.close();
+    }
+    await restart(fixture);
+    await fixture.at(origin, async (api) => {
+      assert.deepEqual(
+        (await api.get(ref(binding))).outcome,
+        { revision: 1, outcome: prior.outcome },
+        "failed notification insert must roll back the attempt revision",
+      );
+      assert.deepEqual(
+        (await api.listNotifications()).rows.map((row) => row.state),
+        ["pending"],
+        "failed notification insert must roll back suppression of the previous decision",
+      );
+      assert.equal(await api.reviseOutcome(current), "applied");
+      assert.deepEqual(
+        (await api.listNotifications()).rows.map((row) => row.state).sort(),
+        ["pending", "suppressed"],
+        "replaying a verified projection after rollback commits both changes",
+      );
+    });
+  },
+);
+
+test(
+  "outbox transitions: count decisions and a stable terminal, not revisions",
+  { timeout: 45_000 },
+  async (t) => {
+    const fixture = await start(t);
+    const origin = scope();
+    await fixture.at(origin, async (api) => {
+      const binding = await bound(api);
+      const a = observe(binding, decision("decision-a"), 4);
+      const b = observe(binding, decision("decision-b"), 7);
+      assert.deepEqual(
+        (await api.listNotifications()).rows,
+        [],
+        "a receipt alone is not actionable",
+      );
+      await assert.rejects(
+        api.reviseOutcome({ ...a, outcome: { kind: "settled" } }),
+        { code: "invalid" },
+      );
+      assert.deepEqual(
+        (await api.listNotifications()).rows,
+        [],
+        "settlement does not create an action",
+      );
+      const concurrent = await Promise.all([
+        api.reviseOutcome(a),
+        api.reviseOutcome(a),
+      ]);
+      assert.deepEqual(concurrent.sort(), ["applied", "duplicate"]);
+      const initial = (await api.listNotifications()).rows;
+      assert.equal(
+        initial.length,
+        1,
+        "concurrent duplicate decision creates one notification",
+      );
+      assert.equal(await api.reviseOutcome({ ...a, revision: 6 }), "applied");
+      assert.deepEqual(
+        (await api.listNotifications()).rows,
+        initial,
+        "a higher revision of the same decision is not a new notification",
+      );
+      const reserve = (row, projection) =>
+        api.reserveContinuation(row.requestId, projection, "ready");
+      assert.equal(
+        await reserve(initial[0], a),
+        null,
+        "reservation requires the latest verified revision",
+      );
+      assert.equal(
+        await reserve(initial[0], { ...a, revision: 6, jobId: uuidv7() }),
+        null,
+        "reservation requires the exact bound destination",
+      );
+      assert.equal(await api.reviseOutcome(b), "applied");
+      assert.equal(await api.reviseOutcome({ ...a, revision: 5 }), "stale");
+      await assert.rejects(
+        api.reviseOutcome({ ...a, revision: 8 }),
+        /reopens a recorded decision/,
+        "a reopened decision must conflict even at a newer revision",
+      );
+      const done = observe(binding, terminal, 9);
+      assert.equal(await api.reviseOutcome(done), "applied");
+      assert.equal(
+        await api.reviseOutcome({ ...done, revision: 10 }),
+        "applied",
+      );
+      await assert.rejects(
+        api.reviseOutcome(observe(binding, { kind: "failed" }, 11)),
+        /conflicts with the recorded terminal outcome/,
+        "changed terminal outcome must be rejected",
+      );
+      await assert.rejects(
+        api.reviseOutcome({ ...b, revision: 11 }),
+        /conflicts with the recorded terminal outcome/,
+      );
+      assert.deepEqual(
+        (await api.get(ref(binding))).outcome,
+        { revision: 10, outcome: terminal },
+        "a terminal conflict leaves accepted history unchanged",
+      );
+      const items = (await api.listNotifications()).rows;
+      assert.deepEqual(
+        items.map((row) => row.revision).sort((a, b) => a - b),
+        [4, 7, 9],
+        "two decisions and one terminal transition keep their first revisions",
+      );
+      assert.equal(
+        items.filter((row) => row.state === "suppressed").length,
+        2,
+        "new actionable evidence suppresses earlier unsent decisions",
+      );
+      assert.equal(
+        await reserve(initial[0], { ...done, revision: 10 }),
+        null,
+        "a current projection cannot reserve a previously actionable decision",
+      );
+      assert.ok(
+        await reserve(
+          items.find((row) => row.outcome.kind === "completed"),
+          { ...done, revision: 10 },
+        ),
+        "positive control: latest verified terminal can be reserved",
+      );
+    });
+  },
+);
+
+test(
+  "outbox reservation: exclusive across restart, reconcile only exact acceptance",
+  { timeout: 45_000 },
+  async (t) => {
+    const fixture = await start(t);
+    const origin = scope();
+    const booking = await fixture.at(origin, async (api) => {
+      const projection = observe(await bound(api));
+      const requestId = await notification(api, projection);
+      const reserve = () =>
+        api.reserveContinuation(requestId, projection, "ready");
+      const wins = (
+        await Promise.all(Array.from({ length: 12 }, reserve))
+      ).filter(Boolean);
+      assert.equal(
+        wins.length,
+        1,
+        "concurrent dispatchers get exactly one reservation",
+      );
+      const reservation = wins[0];
+      assert.deepEqual(
+        Object.keys((await api.listNotifications()).rows[0]).sort(),
+        [
+          "attemptId",
+          "delegationId",
+          "outcome",
+          "requestId",
+          "revision",
+          "state",
+        ],
+        "passive view shows no reservation token or private attempt data",
+      );
+      assert.equal(
+        await api.recheckContinuation(
+          { ...reservation, reservationId: uuidv7() },
+          projection,
+          "ready",
+        ),
+        null,
+        "recheck refuses a changed reservation token",
+      );
+      assert.equal(
+        await api.recheckContinuation(
+          { ...reservation, attemptId: uuidv7() },
+          projection,
+          "ready",
+        ),
+        null,
+        "recheck refuses a changed attempt reference",
+      );
+      assert.equal(
+        await api.recheckContinuation(
+          reservation,
+          { ...projection, revision: 2 },
+          "ready",
+        ),
+        null,
+        "recheck refuses a projection not yet reconciled",
+      );
+      assert.equal(
+        await api.recheckContinuation(reservation, projection, "busy"),
+        null,
+        "busy recheck does not provide a notice",
+      );
+      assert.equal(
+        await reserve(),
+        null,
+        "busy after reservation does not reopen dispatch",
+      );
+      // Leave this one unchecked to exercise the owner-lifetime fence after restart.
+      const outgoing = observe(await bound(api));
+      const outgoingId = await notification(api, outgoing);
+      const claim = await api.reserveContinuation(
+        outgoingId,
+        outgoing,
+        "ready",
+      );
+      assert.ok(claim);
+      assert.deepEqual(
+        await api.recheckContinuation(claim, outgoing, "ready"),
+        {
+          ...origin,
+          requestId: outgoingId,
+          notice: "A delegated attempt completed.",
+        },
+      );
+      const proof = {
+        ...origin,
+        ...ref(outgoing),
+        requestId: outgoingId,
+        submissionId: uuidv7(),
+      };
+      return { reservation, projection, proof };
+    });
+    const { reservation, projection, proof } = booking;
+    await restart(fixture);
+    const uncertain = await fixture.at(origin, async (api) => {
+      assert.equal(
+        (await api.listNotifications()).rows[0].state,
+        "reserved",
+        "reservation survives a new stock host",
+      );
+      assert.equal(
+        await api.reserveContinuation(
+          reservation.requestId,
+          projection,
+          "ready",
+        ),
+        null,
+        "a restarted dispatcher must not reserve an already reserved notification",
+      );
+      assert.equal(
+        await api.recheckContinuation(reservation, projection, "ready"),
+        null,
+        "a pre-restart reservation cannot issue a notice on a new host",
+      );
+      assert.equal(
+        await api.recordContinuationAccepted({ ...proof, attemptId: uuidv7() }),
+        false,
+        "acceptance must name the exact attempt",
+      );
+      assert.equal(
+        await api.recordContinuationAccepted({ ...proof, conversationId: "2" }),
+        false,
+        "acceptance must name the exact origin conversation",
+      );
+      assert.equal(
+        (await api.listNotifications()).rows.find(
+          (item) => item.requestId === proof.requestId,
+        ).state,
+        "reserved",
+        "wrong proof cannot settle the reservation",
+      );
+      assert.equal(
+        await api.recordContinuationAccepted({
+          ...proof,
+          ...ref(projection),
+          requestId: reservation.requestId,
+        }),
+        false,
+        "an unchecked reservation cannot claim acceptance",
+      );
+      assert.equal(
+        await api.recordContinuationAccepted(proof),
+        true,
+        "exact proof reconciles a checked reservation after restart",
+      );
+      assert.equal(
+        await api.recordContinuationAccepted(proof),
+        true,
+        "an identical receipt is idempotent",
+      );
+      await assert.rejects(
+        api.recordContinuationAccepted({ ...proof, submissionId: uuidv7() }),
+        /conflicts with the recorded submission/,
+      );
+
+      const pending = observe(
+        await bound(api),
+        decision("fixture-untrusted-decision-id"),
+      );
+      const requestId = await notification(api, pending);
+      const pendingProof = {
+        ...origin,
+        ...ref(pending),
+        requestId,
+        submissionId: uuidv7(),
+      };
+      assert.equal(
+        await api.recordContinuationAccepted(pendingProof),
+        false,
+        "a pending record cannot claim acceptance",
+      );
+      const claimed = await api.reserveContinuation(
+        requestId,
+        pending,
+        "ready",
+      );
+      assert.ok(claimed);
+      const recheck = () => api.recheckContinuation(claimed, pending, "ready");
+      assert.deepEqual(
+        (await Promise.all([recheck(), recheck()])).filter(Boolean),
+        [{ ...origin, requestId, notice: "A delegated attempt needs input." }],
+        "one pre-submit recheck returns fixed text and the exact local address",
+      );
+      assert.equal(
+        await api.recordContinuationUnknown({
+          ...claimed,
+          reservationId: uuidv7(),
+        }),
+        false,
+      );
+      assert.equal(await api.recordContinuationUnknown(claimed), true);
+      return { claimed, pending, pendingProof };
+    });
+    await restart(fixture);
+    await fixture.at(origin, async (api) => {
+      const states = (await api.listNotifications()).rows
+        .map((row) => row.state)
+        .sort();
+      assert.deepEqual(
+        states,
+        ["accepted", "reserved", "unknown"],
+        "acceptance and uncertainty survive reopen",
+      );
+      assert.equal(
+        await api.reserveContinuation(
+          uncertain.claimed.requestId,
+          uncertain.pending,
+          "ready",
+        ),
+        null,
+        "an unknown delivery is never resent after reopening",
+      );
+      assert.equal(
+        await api.recordContinuationAccepted(uncertain.pendingProof),
+        true,
+        "exact acceptance is the only reconciliation from unknown",
+      );
+      assert.equal(
+        await api.recordContinuationUnknown(uncertain.claimed),
+        false,
+        "late uncertainty cannot overwrite accepted delivery",
+      );
+      assert.equal(
+        await api.reserveContinuation(
+          uncertain.claimed.requestId,
+          uncertain.pending,
+          "ready",
+        ),
+        null,
+        "an accepted delivery is never resent",
+      );
+    });
+  },
+);
+
+test(
+  "outbox suppression: busy, opt-out, stop, revoke and predecessor fencing",
+  { timeout: 45_000 },
+  async (t) => {
+    const fixture = await start(t);
+    const origin = scope();
+    const busy = await fixture.at(origin, async (api) => {
+      const projection = observe(await bound(api));
+      const requestId = await notification(api, projection);
+      assert.equal(
+        await api.reserveContinuation(requestId, projection, "busy"),
+        null,
+        "busy defers without reserving or submitting",
+      );
+      assert.equal(
+        (await api.listNotifications()).rows[0].state,
+        "pending",
+        "busy keeps durable pending work",
+      );
+      return { projection, requestId };
+    });
+    await restart(fixture);
+    await fixture.at(origin, async (api) => {
+      const state = async (id) =>
+        (await api.listNotifications()).rows.find(
+          (item) => item.requestId === id,
+        ).state;
+      const { projection, requestId } = busy;
+      assert.equal(
+        await state(requestId),
+        "pending",
+        "busy item is retained outside the worker inbox after reopening",
+      );
+      const held = await api.reserveContinuation(
+        requestId,
+        projection,
+        "ready",
+      );
+      assert.ok(held, "idle origin can reserve the formerly busy item");
+      assert.equal(
+        await api.recheckContinuation(held, projection, "stopped"),
+        null,
+        "stop observed after reservation blocks handoff",
+      );
+      assert.equal(
+        await state(requestId),
+        "suppressed",
+        "stop suppression is durable rather than a new pending item",
+      );
+      assert.equal(
+        await api.recheckContinuation(held, projection, "ready"),
+        null,
+        "a stopped reservation does not reopen",
+      );
+
+      const revoked = observe(await bound(api));
+      const revokedId = await notification(api, revoked);
+      assert.equal(
+        await api.reserveContinuation(revokedId, revoked, "revoked"),
+        null,
+        "revoked delivery policy blocks reservation",
+      );
+      assert.equal(
+        await state(revokedId),
+        "suppressed",
+        "revocation suppresses the notification",
+      );
+      assert.equal(
+        await api.reserveContinuation(revokedId, revoked, "ready"),
+        null,
+        "a revoked notification does not reopen",
+      );
+
+      const optedOut = observe(
+        await bound(api, { continuation: "notification-only" }),
+      );
+      const optedOutId = await notification(api, optedOut);
+      assert.equal(
+        await state(optedOutId),
+        "notification-only",
+        "opt-out is visible in the passive view",
+      );
+      assert.equal(
+        await api.reserveContinuation(optedOutId, optedOut, "ready"),
+        null,
+        "opt-out never reserves even when ready",
+      );
+
+      const previous = await bound(api);
+      const waiting = observe(previous, decision("old-decision"));
+      const waitingId = await notification(api, waiting);
+      const old = await api.reserveContinuation(waitingId, waiting, "ready");
+      assert.ok(
+        old,
+        "positive control: predecessor was reserved while current",
+      );
+      const retry = () =>
+        api.create(
+          { requestId: uuidv7(), retryOf: ref(previous) },
+          async () => true,
+        );
+      const results = await Promise.allSettled([retry(), retry()]);
+      const winners = results.filter(({ status }) => status === "fulfilled");
+      assert.equal(
+        winners.length,
+        1,
+        "a superseded attempt cannot branch into another retry",
+      );
+      assert.match(
+        results.find(({ status }) => status === "rejected").reason.message,
+        /Cannot retry a superseded/,
+      );
+      assert.equal(
+        await state(waitingId),
+        "suppressed",
+        "retry suppresses the predecessor reservation in the same transaction",
+      );
+      assert.equal(
+        await api.recheckContinuation(old, waiting, "ready"),
+        null,
+        "superseded reservation cannot hand off",
+      );
+      const late = observe(previous, terminal, 9);
+      assert.equal(
+        await api.reviseOutcome(late),
+        "applied",
+        "explicit late history still reconciles for a predecessor",
+      );
+      const oldDone = (await api.listNotifications()).rows.find(
+        (item) =>
+          item.attemptId === previous.attemptId &&
+          item.outcome.kind === "completed",
+      );
+      assert.equal(
+        oldDone.state,
+        "suppressed",
+        "a later actionable projection cannot revive a superseded attempt",
+      );
+      assert.equal(
+        await api.reserveContinuation(oldDone.requestId, late, "ready"),
+        null,
+      );
+      const { attempt } = winners[0].value;
+      const binding = receipt(attempt, { sessionId: previous.sessionId });
+      await api.bind(binding);
+      const latest = observe(binding);
+      const latestId = await notification(api, latest);
+      assert.ok(
+        await api.reserveContinuation(latestId, latest, "ready"),
+        "current attempt stays eligible in the same destination session",
+      );
+    });
+    assert.deepEqual(
+      await fixture.server.workers(context),
+      {},
+      "store never opens a worker",
+    );
+  },
+);
+
+test(
+  "outbox scope: returns both-key scoped pages and reauthorizes retained facades",
+  { timeout: 45_000 },
+  async (t) => {
+    const fixture = await start(t);
+    const origin = scope();
+    const partitions = [scope(origin.originSessionId, "2"), scope()];
+    const others = await Promise.all(
+      partitions.map((partition) =>
+        fixture.at(partition, async (api) => {
+          const projection = observe(await bound(api));
+          const requestId = await notification(api, projection);
+          return { requestId, projection };
+        }),
+      ),
+    );
+    await fixture.server.host.root(async (ctx) => {
+      let visible = true;
+      const api = attemptsForOrigin(ctx, async () => (visible ? origin : null));
+      const projection = observe(await bound(api), decision("own-1"));
+      const requestId = await notification(api, projection);
+      for (let revision = 2; revision <= 51; revision++) {
+        await api.reviseOutcome({
+          ...projection,
+          revision,
+          outcome: decision(`own-${revision}`),
+        });
+      }
+      const first = await api.listNotifications();
+      assert.equal(first.rows.length, 50);
+      assert.ok(first.next);
+      const last = await api.listNotifications(first.next);
+      const ids = [...first.rows, ...last.rows].map((row) => row.requestId);
+      assert.equal(last.next, undefined);
+      assert.ok(
+        others.every((other) => !ids.includes(other.requestId)),
+        "notifications filter on origin session AND conversation",
+      );
+      assert.equal(
+        new Set(ids).size,
+        51,
+        "both-key scoped pagination returns each own notification once",
+      );
+      assert.ok(ids.includes(requestId));
+      assert.equal(
+        await api.reserveContinuation(
+          others[0].requestId,
+          others[0].projection,
+          "ready",
+        ),
+        null,
+        "known notification and destination in another conversation cannot be reserved",
+      );
+      const latest = {
+        ...projection,
+        revision: 51,
+        outcome: decision("own-51"),
+      };
+      const latestId = [...first.rows, ...last.rows].find(
+        (item) => item.revision === 51,
+      ).requestId;
+      const reservation = await api.reserveContinuation(
+        latestId,
+        latest,
+        "ready",
+      );
+      assert.ok(
+        reservation,
+        "positive control: same facade can reserve while authorized",
+      );
+      visible = false;
+      await assert.rejects(
+        api.listNotifications(),
+        /Current attempt origin access is required/,
+      );
+      await assert.rejects(
+        api.recheckContinuation(reservation, latest, "ready"),
+        /Current attempt origin access is required/,
+        "recheck denies access revoked after reservation",
+      );
+    }, context);
+    for (const [index, partition] of partitions.entries()) {
+      const page = await fixture.at(partition, (api) =>
+        api.listNotifications(),
+      );
+      assert.deepEqual(
+        page.rows.map((row) => row.requestId),
+        [others[index].requestId],
+        "other scope has a nonempty independent list",
+      );
+    }
   },
 );

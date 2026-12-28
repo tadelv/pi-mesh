@@ -405,3 +405,12 @@ steering, checked denied queues and added ordinary-task negative controls.
 Scratch changes admitting ordinary tasks, ignoring the separate grant and
 reusing the answer ID failed their named clauses. The new queue count first
 broke two older exact audit comparisons; both now require zero explicitly.
+
+## ADR 0067 — broken required facet
+
+A third copy of the interrupted store with a required server facet throwing
+at initialization failed boot with `RequiredFailed` for `mesh.fence-fixture`
+and the injected cause. The same independent fork probe saw zero worker
+forks through startup rejection and the pending row was unchanged. Removing
+the throw failed the named startup rejection. This covers that specific
+load failure only: a valid inert facet still permits automatic recovery.

@@ -45,9 +45,10 @@ function alive(pid) {
   }
 }
 
-async function reopen(dir, seed, before, enforcing) {
+async function reopen(dir, seed, before, mode) {
+  const enforcing = mode === "closed";
   const { paths, session } = seed;
-  const dataDir = join(dir, enforcing ? "closed" : "control");
+  const dataDir = join(dir, mode);
   await cp(paths.dataDir, dataDir, { recursive: true });
   assert.deepEqual(
     observed(dataDir, session),
@@ -56,13 +57,13 @@ async function reopen(dir, seed, before, enforcing) {
   );
   let plugin = paths.dir;
   if (!enforcing) {
-    // Matched positive control: a valid required plugin name but no wrap.
+    // Same required name, either inert or throwing during facet load.
     // The original plugin and the original store are never edited or opened.
-    plugin = join(dir, "inert");
+    plugin = join(dir, mode + "-plugin");
     await cp(paths.dir, plugin, { recursive: true });
     await writeFile(
       join(plugin, "server.ts"),
-      `import {defineFacet} from '@earendil-works/pi-roam/v1';export default defineFacet(()=>{});`,
+      `import {defineFacet} from '@earendil-works/pi-roam/v1';export default defineFacet(()=>{${mode === "broken" ? 'throw new Error("Required fixture initialization failed")' : ""}});`,
     );
   }
   // Node publishes at ChildProcess construction, before spawnargs is set.
@@ -74,7 +75,7 @@ async function reopen(dir, seed, before, enforcing) {
   events.subscribe(capture);
   let worker;
   try {
-    const server = await testServer(
+    const boot = testServer(
       {
         dataDir,
         idleMs: 12000,
@@ -82,58 +83,79 @@ async function reopen(dir, seed, before, enforcing) {
       },
       c,
     );
-    try {
-      for (let i = 0; i < 120; i++) {
-        if (
-          server.errors.length ||
-          observed(dataDir, session).incarnation !== before.incarnation
-        )
-          break;
-        await wait(50);
+    if (mode === "broken") {
+      await assert.rejects(
+        boot.then(async (server) => {
+          await server.stop(c);
+        }),
+        (error) => {
+          assert.equal(error.constructor.name, "RequiredFailed");
+          assert.deepEqual(error.problems, [
+            "mesh.fence-fixture failed to start, and Pi can't run without it",
+          ]);
+          assert.match(
+            error.cause?.message,
+            /Required fixture initialization failed$/,
+          );
+          return true;
+        },
+        "broken required facet must reject startup for the injected failure",
+      );
+    } else {
+      const server = await boot;
+      try {
+        for (let i = 0; i < 120; i++) {
+          if (
+            server.errors.length ||
+            observed(dataDir, session).incarnation !== before.incarnation
+          )
+            break;
+          await wait(50);
+        }
+        const workers = await server.workers(c);
+        if (enforcing) {
+          assert.equal(
+            server.errors.length,
+            1,
+            "required fence must observe an automatic start attempt",
+          );
+          const [failure] = server.errors;
+          assert.equal(failure.kind, "host");
+          assert.equal(failure.error.kind, "resolve_failed");
+          assert.equal(
+            failure.error.address,
+            `session|${session}`,
+            "only the interrupted session was refused",
+          );
+          assert.equal(
+            failure.error.error.message,
+            "No fresh attempt permit",
+            "specific fence refusal, not an unrelated startup failure",
+          );
+          assert.deepEqual(
+            workers,
+            {},
+            "no open worker after start-pass refusal",
+          );
+        } else {
+          assert.deepEqual(server.errors, [], "the matched control must load");
+          assert.equal(
+            workers[session]?.status,
+            "running",
+            "the same busy store actually demands a worker without the wrap",
+          );
+          worker = workers[session].pid;
+          const current = observed(dataDir, session);
+          assert.notEqual(
+            current.incarnation,
+            before.incarnation,
+            "new worker reported against original session",
+          );
+          assert.equal(current.main, before.main);
+        }
+      } finally {
+        await server.stop(c);
       }
-      const workers = await server.workers(c);
-      if (enforcing) {
-        assert.equal(
-          server.errors.length,
-          1,
-          "required fence must observe an automatic start attempt",
-        );
-        const [failure] = server.errors;
-        assert.equal(failure.kind, "host");
-        assert.equal(failure.error.kind, "resolve_failed");
-        assert.equal(
-          failure.error.address,
-          `session|${session}`,
-          "only the interrupted session was refused",
-        );
-        assert.equal(
-          failure.error.error.message,
-          "No fresh attempt permit",
-          "specific fence refusal, not an unrelated startup failure",
-        );
-        assert.deepEqual(
-          workers,
-          {},
-          "no open worker after start-pass refusal",
-        );
-      } else {
-        assert.deepEqual(server.errors, [], "the matched control must load");
-        assert.equal(
-          workers[session]?.status,
-          "running",
-          "the same busy store actually demands a worker without the wrap",
-        );
-        worker = workers[session].pid;
-        const current = observed(dataDir, session);
-        assert.notEqual(
-          current.incarnation,
-          before.incarnation,
-          "new worker reported against original session",
-        );
-        assert.equal(current.main, before.main);
-      }
-    } finally {
-      await server.stop(c);
     }
   } finally {
     events.unsubscribe(capture);
@@ -145,12 +167,12 @@ async function reopen(dir, seed, before, enforcing) {
     .map((child) => child.pid);
   assert.deepEqual(
     forks,
-    enforcing ? [] : [worker],
-    enforcing
-      ? "zero stock worker forks through protected shutdown"
+    mode !== "control" ? [] : [worker],
+    mode !== "control"
+      ? `zero stock worker forks during ${mode} boot and teardown`
       : "instrumentation saw the exact positive worker fork",
   );
-  if (enforcing)
+  if (mode !== "control")
     assert.deepEqual(
       observed(dataDir, session),
       before,
@@ -197,7 +219,8 @@ test(
       before.busy > 0 && before.pending === 1,
       "durable pending index includes the original busy main",
     );
-    await reopen(dir, seed, before, true);
-    await reopen(dir, seed, before, false);
+    await reopen(dir, seed, before, "closed");
+    await reopen(dir, seed, before, "control");
+    await reopen(dir, seed, before, "broken");
   },
 );

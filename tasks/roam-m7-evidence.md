@@ -445,3 +445,14 @@ fixture runs two agent tests failed (`jobs.test.ts` disconnected before the
 handler started; `spawner.test.ts` prompt stderr not yet observed). A separate
 workspace run passed 914 tests with four real-Pi skips. The isolated rerun
 does not show that the timing failures are fixed.
+
+## Workspace gates after the cancellation fix
+
+`b1d506f` replaces the disconnect timer with an actual spawned job, client
+disconnect and server-side close before releasing the handler. Prompt echo
+now waits for stderr independently of stdout. A scratch 100 ms delay before
+spawn and 150 ms delay on stderr passed; acknowledging disconnected output
+and echoing the wrong prompt each failed its own clause. No runtime change.
+Recursive build, typecheck, lint, formatting, 914 workspace tests and all
+33 browser cases passed together in the isolated gate run (four real-Pi
+cases skipped). The separate 56-case stock run included the cancellation fix.

@@ -1339,4 +1339,27 @@ serve this skill; their existing surfaces are unchanged.
   with unknown acceptance, not proof nothing started. A missing reply is also
   unknown. Never retry, resend, or fall back on uncertainty. Acceptance is not
   evidence of worker start or outcome. No transcript, approval, outcome,
-  steer or stop is available on this channel.
+  steer or stop is available through this placement method.
+
+### Passive attempt read (ADR 0052, isolated experiment only)
+
+Only an additional `roamDelegation.readOutcome(peerId, request, recheck)`
+adapter enables `roam.outcome` on the ADR 0050 binding. Same exact A2A
+`message/send` envelope and binding checks. Input is exactly the four acceptance
+fields above. No partial search or recovery of an uncertain placement. No
+read method on M6, observer, ordinary loopback, dashboard or discovery.
+
+The adapter must independently check a current, revocable read grant for
+the authenticated original principal and the entire tuple, the terminal fence
+and the exact durable projection before release. It must not acquire worker
+demand. The agent rechecks the original binding and principal, not the
+execution grant. Fresh signed reads are idempotent and do not consume or
+renew permission. Wrong profile or no adapter: `-32100`; invalid arguments:
+`-32602`; missing, denied or inconsistent projection: `-32004` unavailable.
+
+Result: exact echoed acceptance plus `revision` (positive safe integer) and
+`outcome` (`{kind: "completed"}`, `{kind: "failed"}` or
+`{kind: "input-required", request_id}` with a canonical lowercase UUID).
+No transcript or private errors. Revalidate at the origin before reconciling
+against the authenticated peer and stored binding. Read does not place work,
+continue an origin, or grant decision authority.

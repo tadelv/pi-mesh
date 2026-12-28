@@ -2,6 +2,7 @@
 
 import type {
   RoamDelegationAcceptance,
+  RoamOutcome,
   RoamDelegationRequest,
 } from "@pi-mesh/protocol";
 import { PiMeshError } from "@pi-mesh/shared";
@@ -64,4 +65,71 @@ export function delegationAcceptance(
     }
   }
   throw new Error("Invalid delegation acceptance");
+}
+
+export function outcomeRequest(value: unknown): RoamDelegationAcceptance {
+  if (
+    exactObject(value, [
+      "delegation_id",
+      "attempt_id",
+      "session_id",
+      "submission_id",
+    ])
+  ) {
+    const { delegation_id, attempt_id } = value;
+    if (canonicalUuid(delegation_id) && canonicalUuid(attempt_id)) {
+      try {
+        return delegationAcceptance(value, { delegation_id, attempt_id });
+      } catch {
+        /* same error for every malformed tuple */
+      }
+    }
+  }
+  throw new PiMeshError(
+    -32602,
+    "roam.outcome requires the exact acceptance tuple",
+  );
+}
+
+export function verifiedOutcome(
+  value: unknown,
+  expected: RoamDelegationAcceptance,
+): RoamOutcome {
+  if (
+    exactObject(value, [
+      "delegation_id",
+      "attempt_id",
+      "session_id",
+      "submission_id",
+      "revision",
+      "outcome",
+    ])
+  ) {
+    const { revision, outcome, ...tuple } = value;
+    const accepted = delegationAcceptance(tuple, expected);
+    if (
+      accepted.session_id === expected.session_id &&
+      accepted.submission_id === expected.submission_id &&
+      typeof revision === "number" &&
+      Number.isSafeInteger(revision) &&
+      revision > 0
+    ) {
+      if (
+        exactObject(outcome, ["kind"]) &&
+        (outcome.kind === "completed" || outcome.kind === "failed")
+      )
+        return { ...accepted, revision, outcome: { kind: outcome.kind } };
+      if (
+        exactObject(outcome, ["kind", "request_id"]) &&
+        outcome.kind === "input-required" &&
+        canonicalUuid(outcome.request_id)
+      )
+        return {
+          ...accepted,
+          revision,
+          outcome: { kind: outcome.kind, request_id: outcome.request_id },
+        };
+    }
+  }
+  throw new Error("Unverified outcome");
 }

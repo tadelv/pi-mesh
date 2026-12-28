@@ -107,6 +107,9 @@ async function start(
     AgentServerOptions,
     "spawnPolicy" | "controlCredentialsPath"
   > = {},
+  readOutcome?: NonNullable<
+    AgentServerOptions["roamDelegation"]
+  >["readOutcome"],
 ) {
   // Hold all three ports concurrently so fixture configs cannot collide.
   const held = await Promise.all(
@@ -155,7 +158,13 @@ async function start(
     runsTmp: dir,
     roamTls: configs[0]!,
     roamObserverTls: configs[1]!,
-    ...(place && { roamDelegation: { tls: configs[2]!, place } }),
+    ...(place && {
+      roamDelegation: {
+        tls: configs[2]!,
+        place,
+        ...(readOutcome ? { readOutcome } : {}),
+      },
+    }),
   });
   servers.add(server);
   const { port: ordinary } = await server.start();
@@ -706,4 +715,102 @@ it("M72 destination obligation: an independent one-attempt adapter declines mism
   ).toMatchObject({ error: unknown });
   expect(reservations).toEqual([approved]);
   expect(starts).toEqual([approved.attempt_id]);
+});
+
+it("ADR 0052 outcome: independent grant and exact profile, no placement or replay", async () => {
+  const place = vi.fn<Place>(async (_, request) => accepted(request));
+  const input = accepted(newAttempt()),
+    body = wire(input, "roam.outcome");
+  const absent = await start(place);
+  expect(
+    (await rpc(absent.delegation, body)).body,
+    "placement alone does not grant read",
+  ).toMatchObject(unauthorized);
+  const outcome = { kind: "input-required", request_id: randomUUID() };
+  const projection = { ...input, revision: 1, outcome };
+  const observe = vi.fn<
+    NonNullable<
+      NonNullable<AgentServerOptions["roamDelegation"]>["readOutcome"]
+    >
+  >(async () => projection);
+  const ports = await start(
+    place,
+    { spawnPolicy: parseSpawnPolicy("", "") },
+    observe,
+  );
+  expect(
+    (await plain(ports.ordinary, "/", body, headers(body))).body,
+    "ordinary loopback cannot read",
+  ).toMatchObject(unauthorized);
+  for (const port of [ports.relay, ports.observer])
+    expect(
+      (await rpc(port, body)).body,
+      "other profiles cannot read",
+    ).toMatchObject(unauthorized);
+  for (const method of ["message/stream", "tasks/get", "roam.outcome"])
+    expect(
+      (await rpc(ports.delegation, wire(input, "roam.outcome", method))).body,
+      method,
+    ).toMatchObject(unauthorized);
+  for (const bad of [
+    newAttempt(),
+    { ...input, _peerId: peer.peerId },
+    { ...input, submission_id: "03" },
+    { ...input, submission_id: "9007199254740992" },
+    { ...input, session_id: "other" },
+  ])
+    expect(
+      (await rpc(ports.delegation, wire(bad, "roam.outcome"))).body,
+      "partial tuple or spoof rejected",
+    ).toMatchObject({ error: { code: -32602 } });
+  expect(
+    observe,
+    "no refused request reached read adapter",
+  ).not.toHaveBeenCalled();
+  const proof = headers(body);
+  const success = {
+    result: { message: { parts: [{ data: { result: projection } }] } },
+  };
+  expect(
+    (await rpc(ports.delegation, body, proof)).body,
+    "separate read opt-in does not depend on execution",
+  ).toMatchObject(success);
+  expect(observe).toHaveBeenCalledWith(
+    peer.peerId,
+    input,
+    expect.any(Function),
+  );
+  expect(
+    (await rpc(ports.delegation, body, proof)).body,
+    "replayed proof rejected",
+  ).toMatchObject(unauthorized);
+  expect(
+    (await rpc(ports.delegation, body)).body,
+    "fresh repeated reads are idempotent",
+  ).toMatchObject(success);
+  expect(observe).toHaveBeenCalledTimes(2);
+  for (const invalid of [
+    null,
+    { ...projection, details: "secret" },
+    { ...projection, revision: 0 },
+    { ...projection, session_id: randomUUID() },
+    { ...projection, submission_id: "1" },
+    { ...projection, attempt_id: randomUUID() },
+    { ...projection, outcome: { kind: "completed", request_id: randomUUID() } },
+    { ...projection, outcome: { kind: "input-required" } },
+    { ...projection, outcome: { kind: "failed", error: "secret" } },
+  ]) {
+    observe.mockResolvedValueOnce(invalid);
+    expect(
+      (await rpc(ports.delegation, body)).body,
+      "malformed or mismatched projection withheld",
+    ).toMatchObject({
+      error: { code: -32004, message: "Roam outcome unavailable" },
+    });
+  }
+  observe.mockRejectedValueOnce(Error("secret"));
+  const denied = (await rpc(ports.delegation, body)).body;
+  expect(denied).toMatchObject({ error: { code: -32004 } });
+  expect(JSON.stringify(denied)).not.toContain("secret");
+  expect(place, "a read cannot place work").not.toHaveBeenCalled();
 });

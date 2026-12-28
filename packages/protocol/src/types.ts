@@ -36,6 +36,7 @@ export type Skill =
   | "roam.observe"
   | "roam.report"
   | "roam.delegate"
+  | "roam.outcome"
   | "session.decisions"
   | "session.decision.respond"
   | "session.decisions.configure";
@@ -548,3 +549,11 @@ export type TaskCancelRequest = JsonRpcRequest<
   TaskCancelParams
 >;
 export type TaskCancelResponse = JsonRpcResponse<TaskCancelResult>;
+
+/** ADR 0052. The projection is a report, never a control grant. */
+export type RoamOutcome = RoamDelegationAcceptance & {
+  revision: number;
+  outcome:
+    | { kind: "completed" | "failed" }
+    | { kind: "input-required"; request_id: string };
+};

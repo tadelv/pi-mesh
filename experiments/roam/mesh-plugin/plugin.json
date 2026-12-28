@@ -1,0 +1,7 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "mesh.federation",
+  "version": "0.1.0",
+  "title": "Mesh federation (isolated trial)",
+  "description": "Owner-only discovery, chat and links for existing sessions."
+}

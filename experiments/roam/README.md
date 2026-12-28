@@ -1,8 +1,8 @@
 # M6 stock Roam compatibility check
 
-These are compatibility checks for [ADR 0036](../../docs/adr/0036-roam-m6-admission.md)
-and [proposed ADR 0037](../../docs/adr/0037-roam-m6-relay-admission.md), not a
-federation or deployment guide.
+These are isolated M6 checks for [ADR 0036](../../docs/adr/0036-roam-m6-admission.md)
+and [ADR 0037](../../docs/adr/0037-roam-m6-relay-admission.md). Do not point any
+probe or the [trial plugin](mesh-plugin/README.md) at a live Roam instance.
 
 ## Run (about 9 seconds on Artemis)
 
@@ -66,6 +66,60 @@ that cannot be a registered ID, the negotiated exact path refuses the departed
 endpoint. Separate connections can also register the same sender label: broker
 metadata does not prove who passed a mesh grant.
 
-These checks do not prove cross-machine routing, offline-host behavior in a
-mesh UI, Roam lease participation or opt-out, or chat with a real manual
-terminal Pi. Those still require the Roam integration.
+## Live relay and native pane (about 7 seconds on Artemis)
+
+Use the same installed Roam package and Chromium as above, plus the installed
+Intercom 0.19.0 and Pi 1.12.0. Run in Bash from the repo root. Replace the three
+installation paths if they differ on this machine. The Pi/Intercom imports are
+read-only; all peers, broker sockets, credentials, workspaces, model responses
+and terminal state are synthetic and disposable.
+
+```bash
+repo="$PWD"
+stock="$HOME/development/scratch/roam-trial/node_modules"
+intercom="$HOME/.pi/agent/npm/node_modules"
+pi_cli="$HOME/.pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+chrome=/absolute/path/to/installed/chromium
+state=$(mktemp -d /tmp/pi-mesh-m6.XXXXXX)
+pnpm -r build
+(
+  umask 077
+  mkdir -p "$state/home" "$state/tmp" "$state/plugin/node_modules/@pi-mesh"
+  ln -s "$stock" "$state/node_modules"
+  ln -s "$repo/packages/agent" "$state/plugin/node_modules/@pi-mesh/agent"
+  cp experiments/roam/mesh-plugin/* "$state/plugin/"
+  cp experiments/roam/{live-m6.test.mjs,manual-terminal.mjs} "$state/"
+  cd "$state" || exit 1
+  env -i HOME="$state/home" TMPDIR="$state/tmp" PATH="$PATH" \
+    CHROMIUM_BIN="$chrome" PI_ROAM_BROWSER_TESTS=1 \
+    M6_AGENT_MODULE="$repo/packages/agent/dist/index.js" \
+    M6_PLUGIN_ROOT="$state/plugin" \
+    M6_BROKER_ENTRY="$intercom/pi-intercom/broker/broker.ts" \
+    M6_TSX_LOADER="$intercom/tsx/dist/loader.mjs" \
+    M6_PI_CLI="$pi_cli" M6_INTERCOM_EXTENSION="$intercom/pi-intercom/index.ts" \
+    M6_PRESENCE_MODULE="$repo/packages/pi-overseer/presence.ts" \
+    node --import @earendil-works/pi-roam/v1/testing/register --test live-m6.test.mjs
+)
+```
+
+The live test starts two independent Roam hosts and pi-mesh agents on one
+machine. The Coding **+ → Mesh federation** pane runs in Chromium when
+`CHROMIUM_BIN` is set. When `M6_PI_CLI` is set, a separate private `tmux`
+server starts a manually launched terminal Pi with the stock Intercom extension.
+The terminal uses the existing presence client; its fixture-only slash command
+exercises an exact A2A reply. It uses no model credentials. Without these flags,
+only the core relay is exercised; a pass does not imply browser or terminal
+coverage.
+
+The closed-grant and unadmitted broker cases prove refusal before wake, the
+admitted send wakes the same session after idle retirement, and the reply from
+manual Pi reaches that session. The test reads the resulting history on the
+**destination** as its owner, not through the source plugin. It checks explicit
+stop, opt-out, credential-free links and offline refusal in the loopback setup.
+
+The agent tests separately cover registration proof, revocation between send
+and claim, concurrent claims, rebind, TTL and capacity. The current agent
+client is HTTP: the facet dials only loopback endpoints from the local mesh
+registry and does not add LAN encryption or direct static peers. A physical
+two-host trial needs independently configured confidential transport and has
+not been verified here. No production cutover or M7 work is implied.

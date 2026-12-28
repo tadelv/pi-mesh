@@ -1,0 +1,15 @@
+{
+  "name": "@pi-mesh/roam-trial",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "chord": {
+    "external": [
+      "@pi-mesh/agent"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "1.12.0",
+    "@pi-mesh/agent": "0.0.0"
+  }
+}

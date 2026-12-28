@@ -41,11 +41,12 @@ wake the exact opted-in Roam session after idle retirement. Verify this with
 refusals must not wake workers. Never replace missing targets or retry a send
 whose outcome is unknown.
 
-**Partial implementation:** authenticated `intercom.send` now has an exact,
-live-only target selector. Roam delivery must follow
-[ADR 0037](../docs/adr/0037-roam-m6-relay-admission.md): the stock broker frame
-does not prove an original mesh sender or grant. Stock compatibility is not
-end-to-end federation evidence.
+**Implemented for the isolated trial.** [ADR 0037](../docs/adr/0037-roam-m6-relay-admission.md)
+adds a one-use destination claim before an existing Roam session may wake.
+The [live test](../experiments/roam/README.md#live-relay-and-native-pane-about-7-seconds-on-artemis)
+exercises two isolated stock Roam hosts and a manually launched terminal Pi
+on Artemis. Physical cross-host confidential transport and a coordinated
+retirement-overlapping-send proof remain unverified. No production cutover.
 
 ## M7 — Delegate work to the selected host
 

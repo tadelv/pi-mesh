@@ -25,4 +25,5 @@ export * from "./spawn-env.js";
 export * from "./spawner.js";
 export * from "./intercom.js";
 export * from "./presence.js";
+export { ROAM_ENDPOINT_PREFIX, ROAM_NOTICE_PREFIX } from "./roam-admission.js";
 export * from "./decisions.js";

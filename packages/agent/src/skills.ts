@@ -43,7 +43,9 @@ import {
   SessionPresence,
   type PresencePrincipal,
   type PresencePrincipalKind,
+  type RoamExport,
 } from "./presence.js";
+import { RoamAdmissions, ROAM_ENDPOINT_PREFIX } from "./roam-admission.js";
 
 export type SkillInput = Record<string, unknown>;
 export type SkillHandler = (input: SkillInput) => Promise<unknown>;
@@ -101,6 +103,8 @@ export interface SkillRegistryOptions
    * in-memory table that dies with the agent.
    */
   presence?: SessionPresence;
+  /** AgentServer's current authenticated-principal and execution policy check. */
+  assertRoamSender?: (sender: PresencePrincipal) => void;
 }
 
 /** Who may call a skill: any swarm member, or only an execution grantee. */
@@ -175,6 +179,7 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
     requires: "none",
     localOnly: true,
   },
+  "intercom.claim": { exposure: "peer", requires: "intercom", localOnly: true },
   // ADR 0026 (M2): interactive job decisions behind the existing execution
   // gate. All three need a job manager, and the server additionally requires
   // a confidential transport (TLS or loopback) before dispatch.
@@ -487,6 +492,17 @@ export function createSkillRegistry(
   // filtering (intercom/job views); the server passes the same instance so
   // registration and filtering can never disagree.
   const presence = options.presence ?? new SessionPresence();
+  const roam = new RoamAdmissions(
+    presence,
+    options.assertRoamSender ??
+      (() => {
+        throw new PiMeshError(
+          ErrorCode.Unauthorized,
+          "Roam admission requires AgentServer",
+        );
+      }),
+  );
+  skills.onClose(() => roam.close());
   const catalog = new ModelCatalog({
     ...(options.piBinary === undefined ? {} : { piBinary: options.piBinary }),
     ...(options.modelCatalogTtlMs === undefined
@@ -1516,7 +1532,7 @@ export function createSkillRegistry(
         "session.presence is restricted to the local swarm identity over loopback",
       );
     }
-    const allowed = ["action", "session_id", "instance_id", "broker"];
+    const allowed = ["action", "session_id", "instance_id", "broker", "roam"];
     // Only these markers are injected by the server after the wire input has
     // been validated; any other underscore-prefixed field is a caller-supplied
     // extra and is refused like any other unexpected key.
@@ -1572,7 +1588,48 @@ export function createSkillRegistry(
     ) {
       throw new PiMeshError(-32004, "secondary Intercom broker unavailable");
     }
-    return presence[action](sessionId, instanceId, input.broker ?? "primary");
+    const broker = input.broker ?? "primary";
+    if (broker === "secondary" && sessionId.startsWith(ROAM_ENDPOINT_PREFIX)) {
+      const spec = input.roam as Record<string, unknown> | undefined;
+      if (
+        !isPlainUuid(sessionId.slice(ROAM_ENDPOINT_PREFIX.length)) ||
+        !isPlainUuid(instanceId) ||
+        instanceId === sessionId.slice(ROAM_ENDPOINT_PREFIX.length) ||
+        !spec ||
+        typeof spec !== "object" ||
+        Array.isArray(spec) ||
+        Object.keys(spec).length !== 2 ||
+        typeof spec.session_id !== "string" ||
+        !isPlainUuid(spec.session_id) ||
+        instanceId === spec.session_id ||
+        typeof spec.endpoint_epoch !== "string" ||
+        !isPlainUuid(spec.endpoint_epoch) ||
+        instanceId === spec.endpoint_epoch
+      )
+        throw new PiMeshError(-32602, "invalid Roam export binding");
+      const binding: RoamExport = {
+        sessionId: spec.session_id,
+        endpointEpoch: spec.endpoint_epoch,
+      };
+      if (action === "withdraw") {
+        const existing = presence.roamExport(sessionId, instanceId);
+        if (
+          existing?.sessionId === binding.sessionId &&
+          existing.endpointEpoch === binding.endpointEpoch
+        ) {
+          roam.withdraw(existing);
+          return presence.withdraw(sessionId, instanceId, broker);
+        }
+        return { active: false };
+      }
+      return presence[action](sessionId, instanceId, broker, binding);
+    }
+    if (input.roam !== undefined)
+      throw new PiMeshError(
+        -32602,
+        "Roam export requires a secondary Roam endpoint",
+      );
+    return presence[action](sessionId, instanceId, broker);
   });
 
   const primary = intercomOptions?.available
@@ -1585,6 +1642,32 @@ export function createSkillRegistry(
           ...intercomOptions,
           socketPath: intercomOptions.secondarySocketPath,
         });
+  const secondaryEpoch = async (id: string) => {
+    const matches = (await secondary?.listSessions())?.filter(
+      (session) => session.id === id,
+    );
+    return matches?.length === 1 ? matches[0]?.endpointEpoch : undefined;
+  };
+  skills.register("intercom.claim", async (input) => {
+    if (input._presenceLocal !== true)
+      throw new PiMeshError(
+        ErrorCode.Unauthorized,
+        "intercom.claim requires authenticated loopback",
+      );
+    const noticeId = requiredString(input, "notice_id");
+    const endpointId = requiredString(input, "endpoint_id");
+    const instanceId = requiredString(input, "instance_id");
+    if (
+      !isPlainUuid(noticeId) ||
+      !endpointId.startsWith(ROAM_ENDPOINT_PREFIX) ||
+      !isPlainUuid(endpointId.slice(ROAM_ENDPOINT_PREFIX.length)) ||
+      !isPlainUuid(instanceId)
+    )
+      throw new PiMeshError(-32602, "invalid Roam admission claim");
+    return roam.claim(noticeId, endpointId, instanceId, () =>
+      secondaryEpoch(endpointId),
+    );
+  });
   const localBroker = () => {
     if (!primary)
       throw new PiMeshError(-32004, "primary Intercom broker unavailable");
@@ -1617,13 +1700,27 @@ export function createSkillRegistry(
     const visible =
       principal === undefined
         ? await localBroker().listSessions()
-        : (await listEndpoints()).filter((session) =>
-            presence.isActive(session.id, session.broker),
-          );
+        : (await listEndpoints()).flatMap((session) => {
+            if (!presence.isActive(session.id, session.broker)) return [];
+            if (
+              session.broker !== "secondary" ||
+              !session.id.startsWith(ROAM_ENDPOINT_PREFIX)
+            )
+              return [session];
+            const binding = presence.roamExport(session.id);
+            return input._roamConfidential === true &&
+              binding &&
+              binding.endpointEpoch === session.endpointEpoch
+              ? [{ ...session, roam_session_id: binding.sessionId }]
+              : [];
+          });
     return {
       sessions: visible.map((session) => ({
         id: session.id,
         ...(session.name === undefined ? {} : { name: session.name }),
+        ...("roam_session_id" in session
+          ? { roam_session_id: session.roam_session_id }
+          : {}),
         cwd: session.cwd,
         model: session.model,
         pid: session.pid,
@@ -1703,6 +1800,16 @@ export function createSkillRegistry(
       return refuseTarget();
     }
     if (!presence.isActive(pinnedId, broker)) return refuseTarget();
+    const roamTarget =
+      broker === "secondary" && pinnedId.startsWith(ROAM_ENDPOINT_PREFIX);
+    const binding = roamTarget ? presence.roamExport(pinnedId) : undefined;
+    if (
+      roamTarget &&
+      (!exact ||
+        input._roamConfidential !== true ||
+        binding?.endpointEpoch !== pinnedEpoch)
+    )
+      return refuseTarget();
     // Recheck against a fresh broker listing and the current lease immediately
     // before handing the pinned exact id+epoch to the broker. If the alias now
     // points elsewhere, the endpoint rebound, or the session disappeared,
@@ -1722,14 +1829,27 @@ export function createSkillRegistry(
     // the lease). Past that write the broker owns delivery: the agent cannot
     // recall or cancel the message, and broker-side queued delivery can
     // outlive a later withdraw/expiry.
-    return client.sendMessage(pinnedId, message, {
-      targetId: pinnedId,
-      targetEpoch: pinnedEpoch,
-      liveOnly: exact,
-      beforeWrite: () => {
-        if (!presence.isActive(pinnedId, broker)) return refuseTarget();
+    const result = await client.sendMessage(
+      pinnedId,
+      binding === undefined
+        ? message
+        : () => roam.admit(pinnedId, binding, principal, message),
+      {
+        targetId: pinnedId,
+        targetEpoch: pinnedEpoch,
+        liveOnly: exact,
+        beforeWrite: () => {
+          if (!presence.isActive(pinnedId, broker)) return refuseTarget();
+        },
       },
-    });
+    );
+    return binding === undefined
+      ? result
+      : {
+          delivery: "unknown",
+          injected: false,
+          note: "Broker notification is not a Roam input receipt; do not retry automatically",
+        };
   });
 
   // ADRs 0026–0028: gated at dispatch, with a confidential channel and a

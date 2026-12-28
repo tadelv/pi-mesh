@@ -308,6 +308,34 @@ authority needs stating because the actor is new, even though the grant is not.
   no swarm key on the machine every action refuses before a request is
   constructed, and local oversight is unaffected.
 
+## Isolated Roam relay (M6)
+
+[ADRs 0036 and 0037](adr/0037-roam-m6-relay-admission.md) do not add a
+principal, credential, listener or execution grant. A Roam installation owner
+must export each session explicitly and pass current owner and session-access
+checks to use its mesh panel. The destination applies its ordinary
+`intercom.send` gate on admission and again on claim for the **original**
+caller, not for the local claimant. Its existing Roam login and viewer grant
+still govern every navigation link.
+
+The secondary Intercom socket is not an authentication boundary. A broker
+frame contains an opaque notice but no submitted text, caller data or
+registration proof. Roam claims over the actual loopback socket with the
+agent's local swarm identity and independent per-export registration evidence.
+The agent rechecks lease and epoch, checks the original grant and consumes once
+before releasing data. The Roam facet accepts only that data and rechecks local
+consent, existence and explicit stop before calling stock Roam. Unsolicited,
+expired, stale and repeated notices do not authorize a wake. No request via
+presence or the panel can invoke process control. An uncertain reply can follow
+successful placement or a lost message; do not retry automatically.
+
+**Identity limit:** a mesh peer ID is a claim bound into a proof of shared
+swarm membership, not individual peer authentication (ADR 0007). Known paired
+controls remain a separate kind. The relay neither makes peer allowlists a
+security boundary nor isolates a compromised local account that can access
+mesh credentials. The isolated adapter accepts only loopback mesh transport
+endpoints; it does not add LAN encryption or change default network profiles.
+
 ## Revocation
 
 To revoke a compromised swarm key:

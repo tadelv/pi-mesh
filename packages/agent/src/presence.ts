@@ -36,10 +36,23 @@ export interface PresenceOutcome {
 
 export type PresenceBroker = "primary" | "secondary";
 
+export interface RoamExport {
+  readonly sessionId: string;
+  readonly endpointEpoch: string;
+}
+
 interface PresenceLease {
   broker: PresenceBroker;
   instanceId: string;
   expiresAt: number;
+  roam?: RoamExport;
+}
+
+function sameExport(
+  a: RoamExport | undefined,
+  b: RoamExport | undefined,
+): boolean {
+  return a?.sessionId === b?.sessionId && a?.endpointEpoch === b?.endpointEpoch;
 }
 
 export class SessionPresence {
@@ -58,12 +71,17 @@ export class SessionPresence {
     sessionId: string,
     instanceId: string,
     broker: PresenceBroker = "primary",
+    roam?: RoamExport,
   ): PresenceOutcome {
     const now = this.now();
     this.prune(now);
     const existing = this.leases.get(sessionId);
     if (existing !== undefined) {
-      if (existing.instanceId !== instanceId || existing.broker !== broker)
+      if (
+        existing.instanceId !== instanceId ||
+        existing.broker !== broker ||
+        !sameExport(existing.roam, roam)
+      )
         return { active: false };
       // Re-registering the same instance is an idempotent refresh rather than
       // a second lease.
@@ -78,6 +96,7 @@ export class SessionPresence {
       broker,
       instanceId,
       expiresAt: now + this.leaseTtlMs,
+      ...(roam === undefined ? {} : { roam: { ...roam } }),
     });
     return { active: true };
   }
@@ -86,6 +105,7 @@ export class SessionPresence {
     sessionId: string,
     instanceId: string,
     broker: PresenceBroker = "primary",
+    roam?: RoamExport,
   ): PresenceOutcome {
     const now = this.now();
     this.prune(now);
@@ -93,7 +113,8 @@ export class SessionPresence {
     if (
       existing === undefined ||
       existing.instanceId !== instanceId ||
-      existing.broker !== broker
+      existing.broker !== broker ||
+      !sameExport(existing.roam, roam)
     ) {
       return { active: false };
     }
@@ -132,6 +153,18 @@ export class SessionPresence {
     const now = this.now();
     this.prune(now);
     return this.leases.get(sessionId)?.broker === broker;
+  }
+
+  /** The object identity changes when an export expires or is withdrawn. */
+  roamExport(endpointId: string, instanceId?: string): RoamExport | undefined {
+    this.prune(this.now());
+    const lease = this.leases.get(endpointId);
+    if (
+      lease?.broker !== "secondary" ||
+      (instanceId !== undefined && instanceId !== lease.instanceId)
+    )
+      return undefined;
+    return lease.roam;
   }
 
   private prune(now: number): void {

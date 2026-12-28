@@ -21,7 +21,7 @@ protocol change.
 
 `caps` is a comma-separated list of skill names the agent serves, and it MUST
 list exactly the remotely reachable skills the listener actually answers. Local-only
-skills (currently `session.presence`, ADR 0024) are deliberately omitted from
+skills (`session.presence` and `intercom.claim`, ADRs 0024 and 0037) are deliberately omitted from
 `caps` and the agent card: they are answered only on the local loopback
 connection by the local swarm identity. Advertising a skill that would be refused
 is worse than omitting it.
@@ -79,7 +79,8 @@ Each skill also declares its **exposure**:
 | `run.steer` | **gated on the spawn policy** (recognised run layout required) | `{ run_id, message (non-blank, ≤128 KiB UTF-8) }` | `{ run_id, request_id: string\|null, requested: boolean, observed_state: RunState }`; `request_id` is the committed filename without `.json` (no filesystem path is exposed); a terminal run is `-32109` naming the observed state; refused with `-32102` when closed, `-32004` when no recognised layout exists at all |
 | `intercom.list` | peer (ungated; read, live local broker required) | `{}` | `{ sessions: [{ id, name?, cwd, model, pid, started_at, last_activity }] }` - which Pi sessions are **live right now** on this machine, not which transcript files exist; refused with `-32004` (naming the broker) when absent. Remote (mesh) calls return only broker sessions whose exact broker `id` has an active `session.presence` lease: unregistered/legacy, withdrawn and expired sessions are hidden (ADR 0023 amendment). The broker's `endpointEpoch` is retained internally for send pinning and never returned. |
 | `intercom.send` | **gated on the spawn policy** (live local broker required) | `{ to, message }` or exact `{ target_id, message }` | `{ delivery: delivered \| queued \| unknown \| failed, code?, reason?, injected, note? }`; refused with `-32102` when closed, `-32004` when the broker is absent, `-32101` when a remote `to` does not resolve uniquely to an active-lease broker session (unknown/ambiguous/hidden indistinguishable, nothing delivered). The resolved broker id AND its broker `endpointEpoch` are both pinned from the current list (a listing without an epoch is refused); the listing and lease are rechecked before connecting, and the lease is rechecked synchronously after connect/register immediately before the send frame is written. The broker's exact target (both `targetId` and `targetEpoch`) refuses a rebound endpoint with `E_TARGET_REBOUND`. Refusals happen before submission: once the send frame is written the broker owns delivery, the agent cannot recall or cancel it, and broker-side queued delivery to a disconnected session can outlive a later withdraw/expiry. Malformed principal metadata on a filtered skill is `-32602`, never an unfiltered local call. |
-| `session.presence` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ action: "register" \| "renew" \| "withdraw", session_id, instance_id, broker?: "secondary" }` | `{ active: boolean }`; refused with `-32100` outside the local boundary, `-32602` on malformed input |
+| `session.presence` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ action: "register" \| "renew" \| "withdraw", session_id, instance_id, broker?: "secondary", roam? }` | `{ active: boolean }`; refused with `-32100` outside the local boundary, `-32602` on malformed input |
+| `intercom.claim` | **local-only** (actual loopback + authenticated local swarm identity; not advertised) | `{ notice_id, endpoint_id, instance_id }` | `{ session_id, text, sender: { kind: "peer" \| "control", id } }` once on admission; otherwise no data (ADR 0037) |
 | `session.decisions` | **gated on the spawn policy** (job manager required; confidential transport required) | `{}` or `{ job_id? }` | `{ decisions: [PendingDecision], receipts: [DecisionReceipt] }`; owner (paired control origin) sees its own jobs; a paired control delegate named by an applicable owner grant may observe pending items with server-computed `authority` (`owner` or `delegate`) and `answerable`; receipts are visible to the owner and to a paired delegate whose applicable grant covers that receipt's owner, delegate, node, canonical cwd, job, handle and expiry; refused with `-32110` on a non-confidential transport |
 | `session.decision.respond` | **gated on the spawn policy** (job manager required; confidential transport required) | `{ handle, answer, job_id? }` | `{ receipt: DecisionReceipt }`; `answer` is `{ kind: "choice", value }` for `select` (exact advertised option), `{ kind: "text", value }` for `input` (≤4096 UTF-8 bytes), `{ kind: "confirm", value: boolean }` for `confirm`, or `{ kind: "cancel" }`; refused with `-32110` non-confidential, `-32111` unknown/expired/retired/wrong-job, `-32112` already resolved (race/duplicate), `-32100` unauthorized owner/delegate, `-32602` wrong answer type/value |
 | `session.decisions.configure` | **gated on the spawn policy** (job manager required; confidential transport required; owner paired control only) | `{ action: "set_standing", grant }` \| `{ action: "clear_standing", grant_id }` \| `{ action: "set_override", job_id, override }` \| `{ action: "clear_override", job_id }` \| `{ action: "classify", handle, job_id?, action_id }` \| `{ action: "list" }` | `{ standing: Grant[], overrides: [{ job_id, override }], classified?: { handle, job_id, action_id } }`; refused with `-32110` non-confidential, `-32100` for a swarm peer or non-owner, `-32103` for an unknown job, `-32111` for an unknown/mismatched classify handle, `-32602` malformed grant/override/classify |
@@ -166,6 +167,45 @@ name or disconnected mailbox path. A lost broker reply after submission or
 unexpected `queued` response is `unknown`, never a reason to retry. Legacy
 `to` and its mailbox behavior are unchanged. This selector alone does not
 admit a Roam worker wake.
+
+### Roam relay (isolated M6, ADR 0037)
+
+- An owner-enabled Roam facet registers a secondary broker endpoint named
+  `pi-mesh-roam:<uuid>` with a fresh UUID not derived from the session or
+  broker epoch. It sends `session.presence` with `broker: "secondary"`, that
+  endpoint as `session_id`, a separate random UUID `instance_id`, and
+  `roam: { session_id, endpoint_epoch }` (the real Roam workspace UUID and
+  exact live broker epoch, both UUIDs). `register`, `renew`, and `withdraw`
+  bind the complete tuple; the `instance_id` stays off the broker and never
+  appears in responses. A second generation cannot displace an active one.
+  Roam leases never confer primary job visibility or control.
+- Authenticated `intercom.list` includes a Roam row only on a confidential
+  connection and while the registered epoch matches the current broker list.
+  Its `id` is the chat endpoint; its optional `roam_session_id` is the
+  destination workspace to navigate to, not a credential. Never infer a Roam
+  binding from a broker name or infer a web origin from the mesh response.
+- On confidential, gated exact `intercom.send`, immediately before submitting
+  to a matching Roam export, the agent stores the original principal (kind and
+  ID), input, binding and monotonic deadline. It creates at most 128 volatile
+  admissions, refusing capacity exhaustion; each expires within 30 seconds.
+  The only broker content is `pi-mesh-roam-notice:<uuid>`. A notice is not a
+  bearer grant. Roam sends neither text nor attribution back in its claim.
+  Legacy aliases cannot reach Roam, and the sender sees `delivery:"unknown"`,
+  `injected:false` after broker submission: a broker receipt is not a Roam
+  input receipt. Never retry automatically.
+- `intercom.claim` is on the existing authenticated A2A listener. An actual
+  loopback connection with the agent's own swarm identity is required; paired,
+  unsigned or other peer requests cannot claim. Validate notice UUID, exact
+  `endpoint_id` and the independent registration `instance_id`. After a fresh
+  broker read, match the same active export and epoch again, check the deadline
+  and the **original** principal's current `intercom.send` gate, and consume
+  without an intervening await. Withdraw, changed epoch or restart invalidates
+  the admission. A malformed claim is `-32602`, a stale/mismatched/used notice
+  is `-32101`, and a closed original grant is `-32102`. No refusal returns text.
+- The admitted facet checks the exact workspace, consent and stop state before
+  it obtains the `SessionControl` route; only there may stock Roam wake the
+  same session. Use only agent-returned text and labelled attribution. A claim
+  or notice carries no create, delegation, read-history or control authority.
 
 Steering is gated with spawning because injected prompts cause tool
 execution. Stopping is not gated: `session.abort` and `process.stop` are

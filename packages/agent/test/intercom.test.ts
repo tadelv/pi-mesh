@@ -16,7 +16,7 @@
  */
 
 import { mkdtemp, rm } from "node:fs/promises";
-import { request } from "node:http";
+import { request, type IncomingMessage } from "node:http";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,7 +36,10 @@ import {
   resolveIntercomSocketPath,
   SKILL_CLASSIFICATION,
   SessionPresence,
+  ROAM_ENDPOINT_PREFIX,
+  ROAM_NOTICE_PREFIX,
   type IntercomSendResult,
+  type Principal,
 } from "../src/index.js";
 
 const testIdentity = {
@@ -1227,6 +1230,229 @@ describe("ADR 0023 intercom as a local channel", () => {
       }
     },
   );
+
+  it("admits a Roam notice only through the live original grant and consumes it atomically", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "m6-claims-"));
+    const target = {
+      ...liveSession(`${ROAM_ENDPOINT_PREFIX}${randomUUID()}`),
+      endpointEpoch: randomUUID(),
+      name: "Roam session",
+    };
+    const broker = await startFixtureBroker(dir, {
+      sessions: [target],
+      exactFeature: true,
+    });
+    const sessionId = randomUUID();
+    const instanceId = randomUUID();
+    const text = "Only the admitted destination may receive this text.";
+    const paired = { peerId: randomUUID(), name: "Pair" };
+    let originalAllowed = true;
+    const server = createAgentServer({
+      host: "127.0.0.1",
+      port: 0,
+      identity: testIdentity,
+      swarmKey: testKey,
+      intercom: { secondarySocketPath: broker.socketPath, receiptWaitMs: 1 },
+      spawnPolicy: {
+        allows: (peerId) => peerId !== callerIdentity.peerId || originalAllowed,
+        enabled: true,
+        source: "cli",
+      },
+      controlCredentials: [
+        {
+          controlId: paired.peerId,
+          credential: wrongKey.toString("base64"),
+          pairedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    try {
+      const { port } = await server.start();
+      const rpc = (
+        skill: string,
+        input: Record<string, unknown>,
+        who = testIdentity,
+        key = testKey,
+      ) => postRpc(port, sendMessage(skill, input), key, who);
+      const result = (reply: Awaited<ReturnType<typeof rpc>>) =>
+        (
+          reply.parsed.result as
+            | { message?: { parts: Array<{ data: { result: unknown } }> } }
+            | undefined
+        )?.message?.parts[0]?.data.result;
+      const set = (action: string) =>
+        rpc("session.presence", {
+          action,
+          session_id: target.id,
+          instance_id: instanceId,
+          broker: "secondary",
+          roam: { session_id: sessionId, endpoint_epoch: target.endpointEpoch },
+        });
+      const send = async () => {
+        const answer = await rpc(
+          "intercom.send",
+          {
+            target_id: target.id,
+            message: text,
+            sender: "caller metadata is not authority",
+          },
+          callerIdentity,
+        );
+        expect(
+          result(answer),
+          "the broker is not an authoritative Roam receipt",
+        ).toMatchObject({ delivery: "unknown", injected: false });
+        const frame = broker.received
+          .filter(({ type }) => type === "send")
+          .at(-1)?.raw as { message: { content: { text: string } } };
+        expect(
+          JSON.stringify(frame),
+          "broker frame exposes neither real text, export proof nor author",
+        ).not.toMatch(
+          new RegExp(`${text}|${instanceId}|${callerIdentity.peerId}`),
+        );
+        expect(
+          frame.message.content.text,
+          "opaque correlation notice only",
+        ).toMatch(/^pi-mesh-roam-notice:[\da-f-]{36}$/);
+        return frame.message.content.text.slice(ROAM_NOTICE_PREFIX.length);
+      };
+      const claim = (
+        id: string,
+        proof = instanceId,
+        who = testIdentity,
+        key = testKey,
+      ) =>
+        rpc(
+          "intercom.claim",
+          { notice_id: id, endpoint_id: target.id, instance_id: proof },
+          who,
+          key,
+        );
+      expect(result(await set("register"))).toEqual({ active: true });
+      expect(
+        server.agentCard().skills.some(({ id }) => id === "intercom.claim"),
+      ).toBe(false);
+      expect(
+        result(await rpc("intercom.list", {}, callerIdentity)),
+      ).toMatchObject({
+        sessions: [{ id: target.id, roam_session_id: sessionId }],
+      });
+      expect(
+        (
+          await rpc(
+            "intercom.send",
+            { to: target.name, message: text },
+            callerIdentity,
+          )
+        ).parsed.error?.code,
+      ).toBe(-32101);
+      expect(
+        broker.received.filter(({ type }) => type === "send"),
+        "legacy alias submits no plaintext to Roam",
+      ).toHaveLength(0);
+      const once = await send();
+      const unsigned = await fetch(`http://127.0.0.1:${port}/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "A2A-Version": "1.0" },
+        body: JSON.stringify(
+          sendMessage("intercom.claim", {
+            notice_id: once,
+            endpoint_id: target.id,
+            instance_id: instanceId,
+          }),
+        ),
+      });
+      expect(
+        await unsigned.json(),
+        "an unsigned loopback claim cannot release the stored input",
+      ).toMatchObject({ error: { code: -32100 } });
+      const claimInput = {
+        notice_id: once,
+        endpoint_id: target.id,
+        instance_id: instanceId,
+      };
+      expect(
+        (await rpc("intercom.claim", { ...claimInput, _presenceLocal: true }))
+          .parsed.error?.code,
+      ).toBe(-32602);
+      // Exercise dispatch after authentication without opening a LAN listener.
+      const dispatch = server as unknown as {
+        call(
+          request: unknown,
+          principal: Principal,
+          input: IncomingMessage,
+        ): Promise<unknown>;
+      };
+      await expect(
+        dispatch.call(
+          sendMessage("intercom.claim", claimInput),
+          { kind: "peer", id: testIdentity.peerId },
+          {
+            socket: { remoteAddress: "192.0.2.2" },
+            headers: { "x-forwarded-for": "127.0.0.1" },
+          } as unknown as IncomingMessage,
+        ),
+        "a forwarded loopback header cannot override the simulated remote TCP socket",
+      ).rejects.toMatchObject({ code: -32100 });
+      expect(
+        (await claim(once, randomUUID())).parsed.error?.code,
+        "the notice alone is not the registration proof",
+      ).toBe(-32101);
+      expect(
+        (await claim(once, instanceId, callerIdentity)).parsed.error?.code,
+      ).toBe(-32100);
+      expect(
+        (await claim(once, instanceId, paired, wrongKey)).parsed.error?.code,
+      ).toBe(-32100);
+      const winning = (await Promise.all([claim(once), claim(once)]))
+        .map(result)
+        .filter((value) => value !== undefined);
+      expect(
+        winning,
+        "concurrent claims consume exactly one admission and return only the agent's text and author",
+      ).toEqual([
+        {
+          session_id: sessionId,
+          text,
+          sender: { kind: "peer", id: callerIdentity.peerId },
+        },
+      ]);
+      const revoked = await send();
+      originalAllowed = false;
+      expect(
+        (await claim(revoked)).parsed.error?.code,
+        "revoked original grant refuses claim even though local claimant has a grant",
+      ).toBe(-32102);
+      originalAllowed = true;
+      expect(
+        (await claim(revoked)).parsed.error?.code,
+        "restoring the grant does not restore the denied admission",
+      ).toBe(-32101);
+      const withdrawn = await send();
+      await set("withdraw");
+      expect(
+        (await claim(withdrawn)).parsed.error?.code,
+        "withdrawal invalidates the outstanding notice",
+      ).toBe(-32101);
+      expect(result(await rpc("intercom.list", {}, callerIdentity))).toEqual({
+        sessions: [],
+      });
+      const rebound = await (async () => {
+        await set("register");
+        return send();
+      })();
+      target.endpointEpoch = randomUUID();
+      expect(
+        (await claim(rebound)).parsed.error?.code,
+        "a reconnected broker endpoint cannot claim the old admission",
+      ).toBe(-32101);
+    } finally {
+      await server.stop();
+      await broker.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   it("skill input is validated before any broker contact", async () => {
     const registry = createSkillRegistry({

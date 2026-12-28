@@ -30,6 +30,7 @@ export type Skill =
   | "intercom.list"
   | "intercom.send"
   | "session.presence"
+  | "intercom.claim"
   | "session.decisions"
   | "session.decision.respond"
   | "session.decisions.configure";

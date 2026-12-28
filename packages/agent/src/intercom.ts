@@ -578,7 +578,7 @@ export class IntercomClient {
    */
   async sendMessage(
     to: string,
-    text: string,
+    text: string | (() => string),
     pin?: IntercomSendPin,
   ): Promise<IntercomSendResult> {
     if (
@@ -606,6 +606,7 @@ export class IntercomClient {
         throw new PiMeshError(-32004, "intercom.send requires exact-send-v1");
       }
       pin?.beforeWrite?.();
+      const brokerText = typeof text === "function" ? text() : text;
       // M1.3 slice 3 race guard: connect/register awaited above, so the lease
       // (or any other pin invariant) is rechecked synchronously here, in the
       // same tick as the broker write below. A throw refuses before
@@ -633,7 +634,7 @@ export class IntercomClient {
           message: {
             id: messageId,
             timestamp: Date.now(),
-            content: { text },
+            content: { text: brokerText },
           },
         },
         (message): SendOutcome | undefined => {

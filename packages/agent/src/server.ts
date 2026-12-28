@@ -398,9 +398,27 @@ export class HttpAgentServer implements AgentServer {
     this.maxPendingHandshakes =
       options.maxPendingHandshakes ?? MAX_PENDING_HANDSHAKES;
     this.presence = options.presence ?? new SessionPresence();
+    this.spawnPolicy = options.spawnPolicy ?? parseSpawnPolicy();
     this.skills =
       options.skillRegistry ??
-      createSkillRegistry({ ...options, presence: this.presence });
+      createSkillRegistry({
+        ...options,
+        presence: this.presence,
+        assertRoamSender: (sender) => {
+          const control = this.controlCredentials.get(canonicalId(sender.id));
+          if (
+            sender.kind === "control"
+              ? !control || this.controlCredentialsStale
+              : control !== undefined
+          ) {
+            throw new PiMeshError(
+              ErrorCode.Unauthorized,
+              "Roam admission unavailable",
+            );
+          }
+          assertExecutionAllowed(this.spawnPolicy, sender.id, "intercom.send");
+        },
+      });
     this.runsAvailable = hasRecognisedRunLayout(
       options.runsTmp ?? defaultRunsTmp(),
     );
@@ -408,7 +426,6 @@ export class HttpAgentServer implements AgentServer {
       options.sessionsRoot ?? defaultSessionsRoot(),
     );
     this.intercomAvailable = hasIntercom(options.intercom);
-    this.spawnPolicy = options.spawnPolicy ?? parseSpawnPolicy();
     this.confidential = options.confidential ?? isConfidentialRequest;
     if (this.spawnPolicy.warning !== undefined) {
       // stderr, not stdout: the CLI prints machine-readable JSON on stdout, and
@@ -919,13 +936,13 @@ export class HttpAgentServer implements AgentServer {
   }
 
   /**
-   * ADR 0024: `session.presence` is a local-only collaboration signal. It is
+   * ADRs 0024 and 0037: presence and Roam claims are local-only. Each is
    * accepted only over an actual loopback TCP connection, after the swarm-key
    * proof authenticated a `peer` principal whose id is this agent's own local
    * swarm identity. Paired control principals, non-loopback swarm members and
    * an absent transport are all refused.
    */
-  private presenceAllowed(
+  private localSwarmAllowed(
     principal: Principal,
     incoming: IncomingMessage,
   ): boolean {
@@ -943,16 +960,15 @@ export class HttpAgentServer implements AgentServer {
   ): Promise<unknown> {
     if (request.method === "message/send") {
       const call = invocation(objectParams(request.params).message);
-      if (
-        call.skill === "session.presence" &&
-        !this.presenceAllowed(principal, incoming)
-      ) {
+      const localPresence =
+        call.skill === "session.presence" || call.skill === "intercom.claim";
+      if (localPresence && !this.localSwarmAllowed(principal, incoming)) {
         throw new PiMeshError(
           ErrorCode.Unauthorized,
-          "session.presence is restricted to the local swarm identity over loopback",
+          `${call.skill} is restricted to the local swarm identity over loopback`,
         );
       }
-      if (call.skill === "session.presence") {
+      if (localPresence) {
         // Validate the wire keys BEFORE trusted metadata is injected, so an
         // underscore-prefixed extra (or a spoofed `_presenceLocal`) is refused
         // with -32602 exactly like any other unexpected field.
@@ -961,12 +977,15 @@ export class HttpAgentServer implements AgentServer {
           call.input !== null &&
           !Array.isArray(call.input)
         ) {
-          const allowed = ["action", "session_id", "instance_id", "broker"];
+          const allowed =
+            call.skill === "session.presence"
+              ? ["action", "session_id", "instance_id", "broker", "roam"]
+              : ["notice_id", "endpoint_id", "instance_id"];
           for (const key of Object.keys(call.input)) {
             if (!allowed.includes(key)) {
               throw new PiMeshError(
                 -32602,
-                `session.presence rejects unexpected field: ${key}`,
+                `${call.skill} rejects unexpected field: ${key}`,
               );
             }
           }
@@ -1009,8 +1028,10 @@ export class HttpAgentServer implements AgentServer {
               _peerId: principal.id,
               _principalKind: principal.kind,
               _localPeerId: this.identity?.peerId,
-              ...(call.skill === "session.presence"
-                ? { _presenceLocal: true }
+              ...(localPresence ? { _presenceLocal: true } : {}),
+              ...(call.skill === "intercom.send" ||
+              call.skill === "intercom.list"
+                ? { _roamConfidential: isConfidentialRequest(incoming) }
                 : {}),
             }
           : call.input;

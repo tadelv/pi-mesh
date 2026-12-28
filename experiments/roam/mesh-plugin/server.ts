@@ -30,6 +30,7 @@ import { Bridge, activityWarnings } from "./bridge.ts";
 import { MeshPanel, MeshOverseer } from "./own.ts";
 import { meshPlugin } from "./plugin.ts";
 import { MeshNavigation } from "./contract.ts";
+import { serveAttemptStore, attemptsForOrigin } from "./attempts.ts";
 import { join } from "node:path";
 
 const Engine = meshPlugin.registry<Bridge, Bridge | undefined>("engine", {
@@ -82,6 +83,7 @@ async function authorize(
   };
 }
 export default defineFacet((host) => {
+  serveAttemptStore(host);
   host.serve(Engine, { compose: (table) => table[0]?.value });
   contribute(host, meshPlugin.id("relay"), (self) => {
     const runtime = self.registry(ServerRuntime);
@@ -206,6 +208,39 @@ export default defineFacet((host) => {
                   )
                 : [],
           }));
+          const page = share
+            ? undefined
+            : await attemptsForOrigin(ctx, async () => {
+                const current = await check();
+                if (
+                  current.bridge !== bridge ||
+                  current.agentThing !== agentThing ||
+                  (await until(agent.main, () => true, ctx)) !== main
+                )
+                  return null;
+                return { originSessionId: session, conversationId: main };
+              }).list();
+          const attempts = (page?.rows ?? []).map((row) => ({
+            delegation: row.delegationId,
+            attempt: row.attemptId,
+            peer: row.peerId,
+            assignment: row.assignment,
+            continuation: row.continuation,
+            dispatch: row.dispatch,
+            ...(row.binding
+              ? {
+                  session: row.binding.sessionId,
+                  submission: row.binding.submissionId,
+                  ...(row.binding.jobId ? { job: row.binding.jobId } : {}),
+                }
+              : {}),
+            ...(row.outcome
+              ? {
+                  outcome: row.outcome.outcome.kind,
+                  revision: row.outcome.revision,
+                }
+              : {}),
+          }));
           const latest = await check();
           if (
             latest.bridge !== bridge ||
@@ -234,6 +269,8 @@ export default defineFacet((host) => {
             : false;
           return {
             published,
+            attempts,
+            more: page?.next !== undefined,
             main,
             worker,
             observed: new Date(observed).toISOString(),
@@ -245,8 +282,11 @@ export default defineFacet((host) => {
       };
       return {
         snapshot: async (_input, ctx) => {
-          const { main, worker, runs, observed } = await read(ctx, false);
-          return { main, worker, runs, observed };
+          const { main, worker, runs, observed, attempts, more } = await read(
+            ctx,
+            false,
+          );
+          return { main, worker, runs, observed, attempts, more };
         },
         share: async (_input, ctx) => (await read(ctx, true)).published,
         observe: async (_input, ctx) => {

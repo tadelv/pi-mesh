@@ -1589,11 +1589,63 @@ test(
       await cp(process.env.M6_PLUGIN_ROOT, installed, { recursive: true });
       const side = await fixture(closers, data);
       await setConfig(me, { peer: { id: randomUUID() }, port: 12345 }, side);
-      const { MeshPanel } = await import(
+      const { MeshPanel, MeshOverseer } = await import(
         pathToFileURL(join(process.env.M6_PLUGIN_ROOT, "own.ts"))
       );
       let server = side.roam;
       closers.push(() => server.close(c));
+      const { attemptsForOrigin } = await import(
+        pathToFileURL(join(process.env.M6_PLUGIN_ROOT, "attempts.ts"))
+      );
+      async function snapshot() {
+        const client = await server.client(side.admin, c);
+        return client.root(
+          async (ctx) =>
+            (await ctx.get(MeshOverseer, { session: side.session })).snapshot(
+              {},
+              ctx,
+            ),
+          withAbortSignal(AbortSignal.timeout(3000), c),
+        );
+      }
+      const initial = await snapshot();
+      assert.deepEqual(
+        initial.attempts,
+        [],
+        "no automatic adoption of old work",
+      );
+      const create = async (conversationId, assignment) =>
+        server.host.root(
+          async (ctx) =>
+            attemptsForOrigin(ctx, async () => ({
+              originSessionId: side.session,
+              conversationId,
+            })).create({
+              requestId: randomUUID(),
+              peerId: randomUUID(),
+              assignment,
+            }),
+          c,
+        );
+      const marker = `Scoped assignment ${randomUUID()}`;
+      const { attempt } = await create(initial.main, marker);
+      await create(
+        "other-conversation",
+        "Never show this unrelated assignment",
+      );
+      const assertScope = async () => {
+        const report = await snapshot();
+        assert.deepEqual(
+          report.attempts.map((row) => [
+            row.assignment,
+            row.attempt,
+            row.continuation,
+          ]),
+          [[marker, attempt.attemptId, "automatic"]],
+          "owner view selects only the current stable conversation",
+        );
+      };
+      await assertScope();
       async function panel(enabled) {
         const client = await server.client(side.admin, c);
         return client.root(
@@ -1743,9 +1795,11 @@ test(
         () => server.plugins.value.dirty.length > 0,
       );
       await server.apply(c);
+      await assertScope();
       assert.equal(await panel(), false, "reload clears participation");
       assert.equal(await panel(true), true, "reloaded plugin can export");
       server = await server.restart(c);
+      await assertScope();
       assert.equal(await panel(), false, "restart clears participation");
       assert.equal(await panel(true), true, "restarted plugin can export");
       assert.equal(await panel(false), false, "withdraw before removal");

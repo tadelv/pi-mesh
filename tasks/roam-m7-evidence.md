@@ -44,3 +44,24 @@ not prove completion. No second steer or replacement job was issued.
 - Recursive build, typecheck, plugin typecheck, lint, formatting, 896 workspace
   tests and 33 Playwright cases passed on Phobos. Four real-Pi cases were
   skipped under isolated HOME/PATH. No live service or credential changes.
+
+## Passive pane and origin records
+
+- Artemis `bfff99a`, job `49ae2879-62de-4cf5-9b68-ad9fe8ca19bf`, session
+  `01a2bd57-fc87-73ed-8292-13f6df132c21`: a final transcript answer and
+  independently fetched commit existed while the process still lived and
+  `process.list` returned no visible jobs. Neither the empty inventory nor
+  the PID identified a turn. Phobos independently reran the three stock
+  [store cases](roam-m71-verification.md) and merged through `6e3cc4d`.
+- The packaged plugin test populated two conversation partitions via the
+  trusted server API. The owner panel saw only the current main conversation's
+  attempt, including after Apply and server restart. No export was resurrected.
+  This is not a real remote execution result. The owner view shows the first
+  50 records and labels overflow. No browser method creates or binds work.
+- The stock two-host fixture checked a non-owner refusal, passive observation
+  before any worker existed, a separate Chromium pane at desktop and phone
+  widths, a real reported idle turn, no implicit sharing, and an explicitly
+  shared snapshot over the distinct observer binding. The destination stayed
+  asleep. 57 focused agent tests passed including M6/observer isolation. The
+  pane has no run controls. Snapshots are manual; they are not an unattended
+  delegation feed. Budget and failure history are not inferred from run state.

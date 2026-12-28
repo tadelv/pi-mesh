@@ -264,6 +264,20 @@ type Report = {
   main: string;
   worker: string;
   observed: string;
+  more: boolean;
+  attempts: {
+    delegation: string;
+    attempt: string;
+    peer: string;
+    assignment: string;
+    continuation: string;
+    dispatch: string;
+    session?: string;
+    submission?: string;
+    job?: string;
+    outcome?: string;
+    revision?: number;
+  }[];
   runs: {
     id: string;
     name: string;
@@ -471,6 +485,48 @@ function OverseerView({ session }: { session: SessionId }) {
             Share one snapshot
           </button>
           <output>{sharing}</output>
+          <h4>Delegations · conversation {snapshot.local.main}</h4>
+          {!snapshot.local.attempts.length && <p>No recorded delegations.</p>}
+          {snapshot.local.attempts.map((row) => (
+            <details key={row.attempt}>
+              <summary>
+                {row.outcome ??
+                  (row.dispatch === "bound"
+                    ? "Outcome unknown"
+                    : row.dispatch)}{" "}
+                · {row.peer}
+              </summary>
+              <p>{row.assignment}</p>
+              <p>
+                {row.continuation} · {row.dispatch}
+              </p>
+              <p>
+                Delegation {row.delegation}
+                <br />
+                Attempt {row.attempt}
+              </p>
+              {row.session && (
+                <p>
+                  Session {row.session}
+                  <br />
+                  Submission {row.submission}
+                  {row.job && (
+                    <>
+                      <br />
+                      Job {row.job}
+                    </>
+                  )}
+                </p>
+              )}
+              {row.revision !== undefined && (
+                <p>Recorded revision {row.revision} · not a live check</p>
+              )}
+              {row.dispatch === "uncertain" && (
+                <p>Dispatch unconfirmed. Do not retry.</p>
+              )}
+            </details>
+          ))}
+          {snapshot.local.more && <p>Showing only the first 50 attempts.</p>}
           <h4>Other hosts</h4>
           {snapshot.hosts === undefined ? (
             <p>Navigation unavailable. Check participation.</p>

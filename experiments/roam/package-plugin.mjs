@@ -40,6 +40,7 @@ for (const name of [
   "plugin.ts",
   "contract.ts",
   "own.ts",
+  "attempts.ts",
   "web.tsx",
   "README.md",
   "tsconfig.json",

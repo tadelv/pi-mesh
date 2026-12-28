@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { until, Workspace } from "@earendil-works/pi-roam/v1";
@@ -81,6 +82,7 @@ export async function makeDestination(
     if (withdrawn) return refuse();
     await verifyPrivateTarget(host);
   }
+  let pendingGrant;
   let decisionEpoch = 0;
   let observation,
     accepted,
@@ -133,6 +135,54 @@ export async function makeDestination(
               ? { kind, request_id: requestId }
               : { kind },
         },
+      };
+    },
+    allowPending(caller, receipt) {
+      if (withdrawn || caller !== peer || !matches(accepted, receipt))
+        return refuse();
+      pendingGrant = { ...accepted };
+    },
+    revokePending() {
+      pendingGrant = undefined;
+    },
+    async readPending(caller, receipt, recheck) {
+      const current = route,
+        approval = pendingGrant;
+      if (
+        !current ||
+        !approval ||
+        caller !== peer ||
+        !matches(approval, receipt)
+      )
+        return refuse();
+      const valid = () => {
+        if (
+          withdrawn ||
+          consumedControl ||
+          current !== route ||
+          current.ctx.abortSignal?.aborted ||
+          pendingGrant !== approval ||
+          performance.now() >= current.until ||
+          !current.worker ||
+          host.currentWorker(session) !== current.worker
+        )
+          return false;
+        const held = current.placement.held?.value;
+        return (
+          !!held &&
+          held.attempt === attempt_id &&
+          held.conversation === conversation &&
+          held.submission === approval.submission_id
+        );
+      };
+      if (!valid()) return refuse();
+      recheck();
+      await verifyTarget();
+      recheck();
+      if (!valid()) return refuse();
+      return {
+        authorizeRelease: valid,
+        projection: { ...approval, state: "confirmation-pending" },
       };
     },
     async pendingConfirmation() {
@@ -393,6 +443,8 @@ export async function makeDestination(
         check = recheck;
         try {
           const placement = await ctx.get(Placement, { session });
+          const worker = host.currentWorker(session),
+            until = performance.now() + 4000;
           const receipt = await placement.place(
             { conversation, attempt: attempt_id },
             ctx,
@@ -422,7 +474,7 @@ export async function makeDestination(
             submission_id: receipt.submissionId,
           };
           const control = await ctx.get(SessionControl, { session });
-          route = { control, placement, ctx, recheck };
+          route = { control, placement, ctx, recheck, worker, until };
           resolve({ ...accepted });
           // Retain original demand only; no status read can start a worker.
           const evidence = await placement.audit({ conversation }, ctx);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { performance } from "node:perf_hooks";
 import { Fence, Placement } from "./fence-fixture/contract.ts";
 import { SessionControl } from "@earendil-works/pi-roam/v1/sessions";
 import { setTimeout as wait } from "node:timers/promises";
@@ -672,6 +673,14 @@ for (const cause of ["expiry", "abort", "stop", "restart"])
     { timeout: 15000 },
     async (t) => {
       const { dest, receipt, handle } = await heldConfirmation(t);
+      dest.allowPending(peer, receipt);
+      const read = () => dest.readPending(peer, receipt, () => {});
+      const witness = await read();
+      assert.equal(
+        witness.authorizeRelease(),
+        true,
+        "confirmation visible before retirement",
+      );
       await dest.allowConfirmation(peer, receipt, handle, true);
       assert.equal(
         await dest.pendingConfirmation(),
@@ -692,6 +701,16 @@ for (const cause of ["expiry", "abort", "stop", "restart"])
       }
       if (cause === "restart") await dest.host.restart();
       assert.equal(await dest.observed(), false, "retirement is not a report");
+      assert.equal(
+        witness.authorizeRelease(),
+        false,
+        `held evidence retired after ${cause}`,
+      );
+      await assert.rejects(
+        read(),
+        /approval unavailable/,
+        "passive read cannot recover retired worker",
+      );
       await assert.rejects(
         dest.answerConfirmation(peer, receipt, handle, true),
         /approval unavailable/,
@@ -706,3 +725,102 @@ for (const cause of ["expiry", "abort", "stop", "restart"])
       assert.deepEqual(dest.host.starts, [dest.host.session]);
     },
   );
+
+test(
+  "ADR 0064 held evidence requires a separate current grant, not approval or a worker call",
+  { timeout: 15000 },
+  async (t) => {
+    const { dest, receipt, handle } = await heldConfirmation(t);
+    const read = (recheck = () => {}) =>
+      dest.readPending(peer, receipt, recheck);
+    dest.allowRead(peer, receipt);
+    await assert.rejects(
+      read(),
+      /approval unavailable/,
+      "outcome read cannot observe pending",
+    );
+    dest.allowPending(peer, receipt);
+    const first = await read();
+    const generation = dest.host.currentWorker;
+    try {
+      dest.host.currentWorker = () => undefined;
+      assert.equal(
+        first.authorizeRelease(),
+        false,
+        "lost worker generation blocks release",
+      );
+    } finally {
+      dest.host.currentWorker = generation;
+    }
+    const clock = t.mock.method(
+      performance,
+      "now",
+      () => Number.MAX_SAFE_INTEGER,
+    );
+    try {
+      assert.equal(
+        first.authorizeRelease(),
+        false,
+        "exclusive controller deadline blocks late release",
+      );
+    } finally {
+      clock.mock.restore();
+    }
+    assert.equal(
+      first.authorizeRelease(),
+      true,
+      "original retained worker reports the live confirmation",
+    );
+    assert.deepEqual(
+      first.projection,
+      { ...receipt, state: "confirmation-pending" },
+      "no handle or answer in snapshot",
+    );
+    await assert.rejects(
+      dest.readPending(randomUUID(), receipt, () => {}),
+      /approval unavailable/,
+      "wrong peer",
+    );
+    await assert.rejects(
+      dest.readPending(peer, { ...receipt, submission_id: "999999" }, () => {}),
+      /approval unavailable/,
+      "wrong submission",
+    );
+    await assert.rejects(
+      dest.answerConfirmation(peer, receipt, handle, true),
+      /approval unavailable/,
+      "observation does not authorize an answer",
+    );
+    dest.revokePending();
+    dest.allowPending(peer, receipt);
+    assert.equal(
+      first.authorizeRelease(),
+      false,
+      "replacement grant cannot authorize a prior read",
+    );
+    let calls = 0;
+    await assert.rejects(
+      read(() => {
+        if (++calls === 2) dest.revokePending();
+      }),
+      /approval unavailable/,
+      "withdrawn during target verification",
+    );
+    dest.allowPending(peer, receipt);
+    const second = await read();
+    assert.equal(second.authorizeRelease(), true);
+    await dest.allowConfirmation(peer, receipt, handle, false);
+    await dest.answerConfirmation(peer, receipt, handle, false);
+    assert.equal(
+      second.authorizeRelease(),
+      false,
+      "reserved answer retires pending evidence",
+    );
+    await assert.rejects(
+      read(),
+      /approval unavailable/,
+      "settled confirmation cannot be observed again",
+    );
+    assert.deepEqual(dest.host.starts, [dest.host.session]);
+  },
+);

@@ -224,6 +224,7 @@ async function openRuntime(
   let server;
   let runner;
   const starts = [];
+  let currentWorker;
   let failStop = false;
   const facet = defineFacet((host) => {
     host.serve(Seal, {
@@ -232,6 +233,7 @@ async function openRuntime(
     host.serve(Authority, () => ({ check: async (ref) => authority(ref) }));
     contribute(host, "test.fence-probe.runtime", (self) => {
       const runtime = self.registry(ServerRuntime);
+      currentWorker = (session) => runtime.value.currentWorker(session);
       runner = () => runtime.value.runner(c);
       if (seal) self.contribute(Seal, seal);
       self.contribute(WorkerRunnerWraps, (inner) => ({
@@ -269,6 +271,7 @@ async function openRuntime(
       return server;
     },
     root,
+    currentWorker: (session) => currentWorker(session),
     simulateStopFailure: (value) => {
       failStop = value;
     },

@@ -19,6 +19,7 @@ import {
   SessionSettings,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import {
+  type ConversationKey,
   inputAuthor,
   conversationId,
 } from "@earendil-works/pi-roam/v1/harness";
@@ -92,7 +93,12 @@ export default defineFacet((host) => {
     { handle: string; callId: string; marker?: string } | undefined;
   let holding = false;
   let release: (() => void) | undefined;
-  type Turn = { attempt: string; submission: string; conversation: string };
+  type Turn = {
+    attempt: string;
+    submission: string;
+    conversation: ConversationKey;
+  };
+  let publishHeld: ((active: boolean) => void) | undefined;
   let matches: ((turn: Turn, ctx: Context) => Promise<boolean>) | undefined;
   let aborted: ((turn: Turn, ctx: Context) => Promise<string>) | undefined;
   let applySteer: ((turn: Turn, ctx: Context) => Promise<string>) | undefined;
@@ -149,11 +155,13 @@ export default defineFacet((host) => {
                       resolve(value);
                     },
                   };
+                  publishHeld?.(true);
                 });
                 const marker = value ? "test-allowed" : "test-declined";
                 confirmation.marker = marker;
                 return { output: [{ type: "text", text: marker }] };
               } finally {
+                publishHeld?.(false);
                 pending = undefined;
                 holding = false;
               }
@@ -236,7 +244,9 @@ export default defineFacet((host) => {
       const harness = self.registry(SessionHarness),
         settings = self.registry(SessionSettings);
 
+      const held = self.writable<Turn | null>(null);
       return {
+        held: () => self.derive([held], ([value]) => value),
         pending: async (turn, ctx) =>
           matches &&
           (await matches(turn, ctx)) &&
@@ -449,6 +459,17 @@ export default defineFacet((host) => {
             );
           };
           matches = live;
+          // Only the original verified input in this disposable, single-start
+          // main can invoke confirm_test. Never publish its decision handle.
+          if (grant === "task") {
+            publishHeld = (active) =>
+              held.set(
+                active && pending && performance.now() < pending.deadline
+                  ? { attempt, submission: String(id), conversation }
+                  : null,
+              );
+            publishHeld(!!pending);
+          }
           aborted = async (turn, context) => {
             const status = await submission!.status(context);
             if (!exact(turn) || status.status !== "unanswered" || holding)
@@ -542,7 +563,7 @@ export default defineFacet((host) => {
       admit: (_params, principal) =>
         constant(
           principal.kind === "server"
-            ? allow({})
+            ? allow({ granted: ["read"] })
             : deny("Test controller only"),
         ),
     },

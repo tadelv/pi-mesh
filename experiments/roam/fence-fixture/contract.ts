@@ -53,7 +53,9 @@ const turn = {
   conversation: ConversationKey,
 };
 export const Placement = fixture.remote("placement", {
-  version: 1,
+  version: 2,
+  state: { held: nullable(obj(turn)) },
+  ticks: { read: { gives: ["held"] } },
   params: { session: SessionId },
   hostAddress: ({ session }) => Session({ session }),
   admission: obj({}),

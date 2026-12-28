@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global URL, process */
+import { setTimeout as delay } from "node:timers/promises";
+import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
@@ -70,10 +72,12 @@ for (const stop of [false, true])
     },
   );
 
+const offlineMs =
+  process.env.MESH_TRIAL_OVERNIGHT === "1" ? 9 * 60 * 60 * 1000 : 0;
 for (const lose of [false, true])
   test(
     `ADR 0060 both controllers cold: ${lose ? "lost receipt" : "accepted receipt"}`,
-    { timeout: 60000 },
+    { timeout: 60000 + offlineMs },
     async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "pair-"));
       t.after(() => rm(dir, { recursive: true, force: true }));
@@ -100,6 +104,27 @@ for (const lose of [false, true])
         return result;
       }
       const { paths, expected, pid } = await generation();
+      if (offlineMs && !lose) {
+        const began = performance.now(),
+          wall = Date.now();
+        t.diagnostic(
+          `Both controllers stopped at ${new Date(wall).toISOString()}`,
+        );
+        process.stdout.write(
+          `Cold interval started ${new Date(wall).toISOString()} after seed PID ${pid} exited.\n`,
+        );
+        while (performance.now() - began < offlineMs)
+          await delay(
+            Math.max(1, Math.ceil(offlineMs - (performance.now() - began))),
+          );
+        assert.ok(
+          Date.now() - wall >= offlineMs,
+          "wall clock must also confirm the full outage",
+        );
+        t.diagnostic(
+          `Cold interval ${Math.floor(performance.now() - began)} ms; recovery starting ${new Date().toISOString()}`,
+        );
+      }
       const first = await generation(paths);
       assert.equal(first.calls, 1, "one handoff attempted");
       assert.deepEqual(first.originStarts, [paths.origin.session]);

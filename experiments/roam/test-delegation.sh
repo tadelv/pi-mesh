@@ -17,5 +17,13 @@ node_modules/.bin/tsc --noEmit --target es2022 --module nodenext --strict \
   --exactOptionalPropertyTypes --noUncheckedIndexedAccess --noUnusedLocals \
   --allowImportingTsExtensions --skipLibCheck --types node "$scratch/fence-fixture/"*.ts
 cd "$scratch"
-env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH="$PATH" M7_ROOT="$M7_ROOT" \
-  node --test --test-concurrency=2 ./*.test.mjs
+args=(--test-concurrency=2 ./*.test.mjs)
+overnight=0
+if [[ ${1:-} == --overnight ]]; then
+  overnight=1
+  args=(--test-name-pattern='ADR 0060 both controllers cold: accepted receipt' ./cold.test.mjs)
+elif [[ $# != 0 ]]; then
+  echo 'Only --overnight is supported' >&2; exit 2
+fi
+env -i MESH_TRIAL_OVERNIGHT="$overnight" HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH="$PATH" M7_ROOT="$M7_ROOT" \
+  node --test "${args[@]}"

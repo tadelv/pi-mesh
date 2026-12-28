@@ -303,3 +303,11 @@ process intact with the same notice ID, no handoff calls and zero admissions
 on either host. Mutations bypassing origin matching and skipping settlement
 audit failed the respective clauses. This was clean shutdown, not a crash
 or a nine-hour disconnect.
+
+### Timed trial in progress — not a pass
+
+Phobos private staged copy `/tmp/m6x.lzrIUS/night60/`, `overnight.log` and
+`overnight.exit`. Seed PID 47789 exited; cold interval began 2026-12-28
+17:27:38.053 UTC. Earliest recovery 2026-12-29 02:27:38.053 UTC. This is a
+local two-store controller outage, not a physical network partition or a
+nine-hour live worker. A shortened scratch smoke run is not timed evidence.

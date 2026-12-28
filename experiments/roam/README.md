@@ -173,3 +173,14 @@ process replacement with fresh read permission. The injected
 destination adapter and required worker fence belong only to this test. Never
 install them in a shared server. The separate physical trial uses real mDNS;
 the loopback test uses a synthetic current discovery record.
+
+### Nine-hour cold interval (opt in)
+
+From the same isolated built checkout, use
+`ROAM_MODULES=/absolute/path/to/stock/node_modules bash experiments/roam/test-delegation.sh --overnight`.
+This selects only the accepted-receipt pair. The parent waits **nine real
+hours** after the seed child exits, with no test servers listening, then
+starts fresh processes for recovery and duplicate suppression. Keep the
+private test tree and dependencies unchanged. Sleep may lengthen the wait.
+Check the elapsed diagnostic, one completed case and exit code; the start
+line alone is not evidence of recovery. The ordinary suite has no long wait.

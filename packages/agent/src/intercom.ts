@@ -21,7 +21,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { connect, type Socket } from "node:net";
@@ -527,6 +527,7 @@ export class IntercomClient {
       );
     }
     try {
+      this.assertBrokers?.();
       await registerSender(connection, this.timeoutMs);
       const requestId = randomUUID();
       const sessions = await connection.request(
@@ -555,6 +556,7 @@ export class IntercomClient {
         },
         this.timeoutMs,
       );
+      this.assertBrokers?.();
       // cwd, name and pid pass through as display data only (types.ts): the
       // broker's trust model is a same-UID file permission, not an identity,
       // so none of these fields identifies anything.
@@ -614,6 +616,7 @@ export class IntercomClient {
     }
     let submitted = false;
     try {
+      this.assertBrokers?.();
       const { exactSend } = await registerSender(connection, this.timeoutMs);
       if (pin?.liveOnly && !exactSend) {
         throw new PiMeshError(-32004, "intercom.send requires exact-send-v1");
@@ -830,11 +833,16 @@ export async function holdRoamBrokers(
   const paths = [primary, secondary];
   const timeout = 1000;
   const held = new Map<string, BrokerConnection>();
-  const sockets = async () => {
-    const [a, b] = await Promise.all([stat(primary), stat(secondary)]);
-    if (!a.isSocket() || !b.isSocket() || (a.dev === b.dev && a.ino === b.ino))
-      throw new Error("Roam broker hold requires distinct sockets");
-    return [a, b].map((s) => `${s.dev}:${s.ino}`);
+  // Check at use, not just on a timer: a stock replacement may unlink and
+  // rebind while the old socket connection remains completely healthy.
+  const identityOf = (path: string) => {
+    try {
+      const s = statSync(path, { bigint: true });
+      if (s.isSocket()) return `${s.dev}:${s.ino}`;
+    } catch {
+      /* absent or inaccessible */
+    }
+    return undefined;
   };
   const identities = new Map<string, string>();
   let closed = false;
@@ -904,10 +912,26 @@ export async function holdRoamBrokers(
     }
   };
   const refresh = async () => {
-    const ids = await sockets();
+    const ids = paths.map(identityOf);
+    if (ids[0] && ids[0] === ids[1]) {
+      paths.forEach(drop);
+      throw new Error("Roam broker hold requires distinct sockets");
+    }
     if (closed) return;
     const results = await Promise.allSettled(
-      paths.map((path, i) => maintain(path, ids[i]!)),
+      paths.map(async (path, i) => {
+        const id = ids[i];
+        if (!id) {
+          drop(path);
+          throw new Error("Missing Roam broker socket");
+        }
+        if (held.get(path)?.disconnected) drop(path);
+        await maintain(path, id);
+        if (identityOf(path) !== id) {
+          drop(path);
+          throw new Error("Roam broker changed during validation");
+        }
+      }),
     );
     const failed = results.find((r) => r.status === "rejected");
     if (failed) throw failed.reason;
@@ -925,12 +949,12 @@ export async function holdRoamBrokers(
             () => {
               if (!failures && !closed)
                 report("Roam broker unavailable; waiting for original sockets");
-              failures = Math.min(4, failures + 1);
+              failures = Math.min(2, failures + 1);
             },
           )
           .finally(schedule);
       },
-      Math.min(15000, 1000 * 2 ** failures),
+      500 * 2 ** failures,
     );
     timer.unref();
   };
@@ -951,6 +975,7 @@ export async function holdRoamBrokers(
           closed ||
           failures ||
           held.size !== 2 ||
+          paths.some((path) => identityOf(path) !== identities.get(path)) ||
           [...held.values()].some((c) => c.disconnected)
         )
           throw new PiMeshError(-32004, "Roam broker pair unavailable");

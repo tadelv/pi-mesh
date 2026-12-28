@@ -424,7 +424,7 @@ variable unset for ordinary attended operation. Do not share the private
 secondary with Pocket or assume the agent starts or replaces either broker.
 
 A lost broker blocks combined operations. Restore it at its original path;
-the agent checks again with backoff up to 15 seconds. Check both the restored
+the agent checks again with backoff up to two seconds. Check both the restored
 log and signed list before use. Re-export withdrawn sessions explicitly.
 Stopping the agent releases its scoped registrations; otherwise idle brokers
 may exit after five seconds. This is not a boot supervisor or a deployment

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdtemp, rm, symlink, rename } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,6 +118,15 @@ it("pins a private relay per broker, refuses partial operation, and recovers onl
       [...secondary.active.values()].filter((x) => x.scope),
       "secondary has private transport",
     ).toHaveLength(1);
+    const moved = join(dir, "moved");
+    await rename(secondarySocketPath, moved);
+    await symlink(socketPath, secondarySocketPath);
+    await expect(
+      client.listSessions(),
+      "rebound path must invalidate the still-connected holder before polling",
+    ).rejects.toThrow("broker pair unavailable");
+    await rm(secondarySocketPath);
+    await rename(moved, secondarySocketPath);
     await secondary.stop();
     await vi.waitFor(() => expect(events[0]).toContain("unavailable"), {
       timeout: 2500,
@@ -126,6 +135,17 @@ it("pins a private relay per broker, refuses partial operation, and recovers onl
       client.listSessions(),
       "primary may not appear healthy alone",
     ).rejects.toThrow("broker pair unavailable");
+    const existing = [...primary.active.keys()];
+    expect(existing).toHaveLength(1);
+    existing[0]?.destroy();
+    await vi.waitFor(
+      () =>
+        expect(
+          [...primary.active.keys()].some((s) => !existing.includes(s)),
+          "maintain surviving registration even without secondary",
+        ).toBe(true),
+      { timeout: 3200 },
+    );
     secondary = await broker(secondarySocketPath);
     await vi.waitFor(() => expect(events[1]).toContain("restored"), {
       timeout: 4500,

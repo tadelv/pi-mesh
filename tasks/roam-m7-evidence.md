@@ -176,3 +176,23 @@ words alone, two conflicting calls (all three withheld); a completion call;
 a failure call despite success-like answer text. A reported success remains
 a claim to verify against artifacts. No real model, second decision, remote
 read, approval or live rollout is inferred.
+
+## ADR 0053 — isolated local terminal stop
+
+The fixture durably binds the accepted delegation and submission to the
+existing one-attempt slot before releasing a receipt. A separate volatile
+stop grant is checked by generation inside the transaction. An admitted
+worker held a pending scripted tool, confirmed by its own signal and the
+server's busy report. A second case settled before stop. In both, placement
+and read access alone failed; wrong caller, wrong tuple fields and a grant
+withdrawn and replaced before execution failed. Confirmed exit, idempotent
+stop, no post-stop report release or recovery worker. The third case forced
+runner stop failure with a live worker: the durable fence existed but exit
+was not confirmed. A new explicit operator action discarded its response;
+passive recovery after restart found the tombstone without reissuing work.
+
+22 stock cases passed. Scratch mutations dropping the generation check,
+active tool signal and distinction between fenced and exited failed the
+corresponding named clauses. These calls use the isolated local adapter;
+no remote stop, general-purpose authorization or recovery of volatile grants
+is implied.

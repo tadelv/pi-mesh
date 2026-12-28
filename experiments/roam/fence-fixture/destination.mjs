@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { until, Workspace } from "@earendil-works/pi-roam/v1";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
@@ -17,6 +18,7 @@ export async function makeDestination(
   let withdrawn = false,
     consumed = false,
     check;
+  let stopGeneration;
   const host = await makeHost(
     t,
     async (target) => {
@@ -40,6 +42,23 @@ export async function makeDestination(
       '\u0001call report_attempt {"kind":"input-required"}',
       "Isolated report finished",
     ],
+    (target) => {
+      if (
+        !stopGeneration ||
+        target.generation !== stopGeneration ||
+        target.peer !== peer ||
+        target.session !== session ||
+        target.conversation !== conversation ||
+        target.delegation !== delegation_id ||
+        target.attempt !== attempt_id ||
+        target.submission !== accepted?.submission_id
+      )
+        return false;
+      withdrawn = true;
+      check = undefined;
+      grant = undefined;
+      return true;
+    },
   );
   const { root, session, conversation, project, machine, folder, provider } =
     host;
@@ -119,6 +138,27 @@ export async function makeDestination(
         },
       };
     },
+    allowStop(caller, receipt) {
+      if (caller !== peer || !matches(accepted, receipt)) return refuse();
+      stopGeneration = randomUUID();
+    },
+    revokeStop() {
+      stopGeneration = undefined;
+    },
+    async stopAccepted(caller, receipt) {
+      const generation = stopGeneration;
+      if (!generation || caller !== peer || !matches(accepted, receipt))
+        return refuse();
+      const request = {
+        ...ref,
+        delegation: delegation_id,
+        submission: receipt.submission_id,
+        generation,
+      };
+      return root(async (ctx) =>
+        (await ctx.get(Fence, {})).stopAccepted(request, ctx),
+      );
+    },
     observed: () => observation,
     async read(caller, request, submission, recheck) {
       if (
@@ -192,6 +232,17 @@ export async function makeDestination(
             receipt.session !== session ||
             receipt.conversation !== conversation ||
             !["queued", "placed", "done"].includes(receipt.status)
+          )
+            return refuse();
+          if (
+            !(await fence.bind(
+              {
+                ...ref,
+                delegation: delegation_id,
+                submission: receipt.submissionId,
+              },
+              ctx,
+            ))
           )
             return refuse();
           accepted = {

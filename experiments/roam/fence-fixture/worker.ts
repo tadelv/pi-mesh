@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { setTimeout as delay } from "node:timers/promises";
 import {
   allow,
   contribute,
@@ -25,6 +26,7 @@ import { Claim, Placement, fixture } from "./contract.ts";
 // Disposable single-start worker only. Failed or uncertain placement consumes
 // the right to try; the stock harness is never called to recover the result.
 export default defineFacet((host) => {
+  let holding = false;
   let admitted: number | undefined;
   const reports: { id: string; kind: string }[] = [];
   contribute(host, fixture.id("reporter"), (part) => {
@@ -32,6 +34,24 @@ export default defineFacet((host) => {
       defineExtension({
         name: fixture.id("report"),
         tools: [
+          {
+            ...{ direct: true, scope: "main" },
+            name: "hold_test",
+            callers: ["model"],
+            description: "Hold the disposable test turn until stopped.",
+            parameters: obj({}),
+            execute: async (_args, api, context) => {
+              if (!admitted || api.conversationId !== admitted)
+                throw forbidden("Not this task");
+              holding = true;
+              try {
+                await delay(12000, undefined, { signal: context.abortSignal });
+              } finally {
+                holding = false;
+              }
+              return { output: [] };
+            },
+          },
           {
             ...{ direct: true, scope: "main" },
             name: "report_attempt",
@@ -78,6 +98,7 @@ export default defineFacet((host) => {
         settings = self.registry(SessionSettings);
 
       return {
+        holding: async () => holding,
         audit: async ({ conversation }, ctx) => {
           const open = harness.value;
           const found = await open?.durable.conversation(

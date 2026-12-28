@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
+  type Static,
   bool,
   nullable,
   opt,
@@ -22,6 +23,11 @@ export const reference = {
   peer: str({ min: 1, max: 64 }),
 };
 const bound = { ...reference, delegation: str(), submission: str() };
+const stopRequest = obj({ ...bound, generation: str() });
+type StopGrant = (request: Static<typeof stopRequest>) => boolean;
+export const Seal = fixture.registry<StopGrant, StopGrant | undefined>("seal", {
+  version: 1,
+});
 const kind = oneOf("input-required", "failed", "completed");
 export const Fence = fixture.local("control", {
   version: 1,
@@ -29,6 +35,8 @@ export const Fence = fixture.local("control", {
   members: {
     reserve: method(obj(reference), bool()),
     terminal: method(obj(reference), bool()),
+    bind: method(obj(bound), bool()),
+    stopAccepted: method(stopRequest, oneOf("fenced", "exit-confirmed")),
     publish: method(obj({ ...bound, kind }), bool()),
     readReport: method(
       obj(bound),
@@ -45,6 +53,7 @@ export const Placement = fixture.remote("placement", {
   hostAddress: ({ session }) => Session({ session }),
   admission: obj({}),
   methods: {
+    holding: method(obj({}), bool()),
     audit: method(
       obj({ conversation: ConversationKey }),
       obj({

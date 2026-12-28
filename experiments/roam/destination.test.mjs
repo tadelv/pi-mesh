@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { Placement } from "./fence-fixture/contract.ts";
+import { Fence, Placement } from "./fence-fixture/contract.ts";
 import { SessionControl } from "@earendil-works/pi-roam/v1/sessions";
 import { setTimeout as wait } from "node:timers/promises";
 import { test } from "node:test";
@@ -204,3 +204,161 @@ for (const [label, script, expected] of [
       "terminal withdrawal suppresses even a cached report",
     );
   });
+
+for (const active of [true, false])
+  test(
+    `ADR 0053 independent terminal stop during ${active ? "work" : "idle"}`,
+    { timeout: 30000 },
+    async (t) => {
+      const tuple = request();
+      const dest = await makeDestination(
+        t,
+        { peer, destinationId, ...tuple },
+        active ? ["\u0001call hold_test {}", "Should not resume"] : undefined,
+      );
+      const { host } = dest;
+      const receipt = await dest.place(peer, tuple, () => {});
+      const phase = () =>
+        host.root(async (ctx) => (await ctx.get(Fence, {})).phase({}, ctx));
+      if (active) {
+        const holding = () =>
+          host.root(async (ctx) =>
+            (await ctx.get(Placement, { session: host.session })).holding(
+              {},
+              ctx,
+            ),
+          );
+        for (let i = 0; i < 60; i++) {
+          if (await holding()) break;
+          await wait(25);
+        }
+        assert.equal(await holding(), true, "a real pending tool is active");
+        assert.equal(
+          (await host.root(host.inspect)).turn,
+          "busy",
+          "active turn before terminal stop",
+        );
+      } else
+        assert.equal(
+          await dest.observed(),
+          true,
+          "settled report exists before idle stop",
+        );
+      dest.allowRead(peer, receipt);
+      await assert.rejects(
+        dest.stopAccepted(peer, receipt),
+        /approval unavailable/,
+        "read and placement do not grant stop",
+      );
+      dest.allowStop(peer, receipt);
+      for (const field of Object.keys(receipt))
+        await assert.rejects(
+          dest.stopAccepted(peer, { ...receipt, [field]: randomUUID() }),
+          /approval unavailable/,
+          `wrong ${field} cannot stop`,
+        );
+      await assert.rejects(
+        dest.stopAccepted(randomUUID(), receipt),
+        /approval unavailable/,
+        "wrong peer cannot stop",
+      );
+      const stale = dest.stopAccepted(peer, receipt);
+      dest.revokeStop();
+      dest.allowStop(peer, receipt);
+      await assert.rejects(
+        stale,
+        /Stop not authorized/,
+        "revoked stop cannot inherit a replacement grant",
+      );
+      assert.equal(await phase(), "reserved", "refusals do not fence");
+      assert.equal(
+        (await host.runner()).pids().length,
+        1,
+        "real original worker before permitted stop",
+      );
+      const pending = active
+        ? null
+        : await dest.readOutcome(peer, receipt, () => {});
+      assert.equal(
+        await dest.stopAccepted(peer, receipt),
+        "exit-confirmed",
+        "separate grant fences and confirms exit",
+      );
+      if (pending)
+        assert.equal(
+          pending.authorizeRelease(),
+          false,
+          "stop invalidates in-flight report release",
+        );
+      assert.equal(await phase(), "stopped");
+      assert.equal(
+        await dest.observed(),
+        !active,
+        "stop never publishes a task result",
+      );
+      assert.deepEqual((await host.runner()).pids(), []);
+      assert.equal(
+        await dest.stopAccepted(peer, receipt),
+        "exit-confirmed",
+        "authorized duplicate succeeds",
+      );
+      await host.restart();
+      assert.equal(
+        await phase(),
+        "stopped",
+        "lost-response recovery reads tombstone without resending",
+      );
+      assert.deepEqual(host.starts, [host.session], "no recovery worker");
+      assert.deepEqual((await host.runner()).pids(), []);
+    },
+  );
+
+test(
+  "ADR 0053 durable fence is not evidence of worker exit",
+  { timeout: 20000 },
+  async (t) => {
+    const requestForStop = request();
+    const dest = await makeDestination(t, {
+      peer,
+      destinationId,
+      ...requestForStop,
+    });
+    const { host } = dest;
+    const receipt = await dest.place(peer, requestForStop, () => {});
+    assert.equal(await dest.observed(), true);
+    dest.allowStop(peer, receipt);
+    host.simulateStopFailure(true);
+    try {
+      assert.equal(
+        await dest.stopAccepted(peer, receipt),
+        "fenced",
+        "runner failure cannot report exit",
+      );
+      assert.equal(
+        await host.root(async (ctx) =>
+          (await ctx.get(Fence, {})).phase({}, ctx),
+        ),
+        "stopped",
+        "fence committed before stopping the worker",
+      );
+      assert.equal(
+        (await host.runner()).pids().length,
+        1,
+        "test failure leaves an actual worker alive",
+      );
+    } finally {
+      host.simulateStopFailure(false);
+    }
+    // Deliberately discard the response to a separately authorized operator action.
+    dest.revokeStop();
+    dest.allowStop(peer, receipt);
+    await dest.stopAccepted(peer, receipt);
+    await host.restart();
+    assert.equal(
+      await host.root(async (ctx) => (await ctx.get(Fence, {})).phase({}, ctx)),
+      "stopped",
+      "passive recovery proves the irreversible fence",
+    );
+    assert.deepEqual(host.starts, [host.session]);
+  },
+);

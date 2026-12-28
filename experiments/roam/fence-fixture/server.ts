@@ -12,12 +12,20 @@ import {
   opt,
   uuidv7,
   type SessionId,
+  type Context,
 } from "@earendil-works/pi-roam/v1";
 import {
   WorkerRunnerWraps,
   ServerRuntime,
 } from "@earendil-works/pi-roam/v1/server";
-import { Authority, Claim, Fence, fixture, reference } from "./contract.ts";
+import {
+  Seal,
+  Authority,
+  Claim,
+  Fence,
+  fixture,
+  reference,
+} from "./contract.ts";
 const Slot = fixture.table("slot", {
   version: 1,
   columns: {
@@ -32,6 +40,11 @@ const Slot = fixture.table("slot", {
 const Target = fixture.table("target", {
   version: 1,
   columns: { slot: str(), conversation: str() },
+  key: ["slot"],
+});
+const Accepted = fixture.table("accepted", {
+  version: 1,
+  columns: { slot: str(), delegation: str(), submission: str() },
   key: ["slot"],
 });
 const Reports = fixture.table("reports", {
@@ -124,6 +137,17 @@ export default defineFacet((host) => {
     }));
   });
   host.serve(Fence, (_params, self) => {
+    const accepted = self.table(Accepted),
+      seal = self.registry(Seal);
+    async function exit(session: SessionId, ctx: Context) {
+      const runner = await runtime.value.runner(ctx);
+      if (!runner) throw forbidden("Missing runner");
+      await runner.stop(session);
+      const state = runner.state()[session];
+      return (
+        runner.pids().length === 0 && (!state || state.status === "failed")
+      );
+    }
     const reports = self.table(Reports);
     const rows = self.table(Slot),
       targets = self.table(Target);
@@ -171,19 +195,65 @@ export default defineFacet((host) => {
           if (!row.stopped) tx.update(rows, key, { stopped: true });
           return null;
         }, ctx);
-        const runner = await runtime.value.runner(ctx);
-        if (!runner) throw forbidden("Missing runner");
-        await runner.stop(ref.session);
-        const state = runner.state()[ref.session];
-        return (
-          runner.pids().length === 0 && (!state || state.status === "failed")
-        );
+        return exit(ref.session, ctx);
+      },
+      bind: async (ref, ctx) =>
+        self.tx(async (tx) => {
+          const row = await tx.get(rows, key);
+          if (
+            !row ||
+            row.stopped ||
+            row.peer !== ref.peer ||
+            row.attempt !== ref.attempt ||
+            row.session !== ref.session ||
+            (await tx.get(targets, key))?.conversation !== ref.conversation ||
+            (await tx.get(accepted, key))
+          )
+            return false;
+          tx.put(accepted, {
+            ...key,
+            delegation: ref.delegation,
+            submission: ref.submission,
+          });
+          return true;
+        }, ctx),
+      stopAccepted: async (ref, ctx) => {
+        await self.tx(async (tx) => {
+          const slot = await tx.get(rows, key),
+            target = await tx.get(targets, key),
+            bound = await tx.get(accepted, key);
+          if (
+            !slot ||
+            slot.peer !== ref.peer ||
+            slot.session !== ref.session ||
+            slot.attempt !== ref.attempt ||
+            target?.conversation !== ref.conversation ||
+            bound?.delegation !== ref.delegation ||
+            bound.submission !== ref.submission ||
+            seal.value?.(ref) !== true
+          )
+            throw forbidden("Stop not authorized");
+          sealed = true;
+          permit = undefined;
+          claim = undefined;
+          if (!slot.stopped) tx.update(rows, key, { stopped: true });
+          return null;
+        }, ctx);
+        try {
+          return (await exit(ref.session, ctx)) ? "exit-confirmed" : "fenced";
+        } catch {
+          return "fenced";
+        }
       },
       publish: async (ref, ctx) =>
         self.tx(async (tx) => {
+          const binding = await tx.get(accepted, key);
           const slot = await tx.get(rows, key),
             target = await tx.get(targets, key);
           if (
+            !binding ||
+            binding.delegation !== ref.delegation ||
+            binding.submission !== ref.submission ||
             !slot ||
             slot.stopped ||
             slot.peer !== ref.peer ||
@@ -204,10 +274,14 @@ export default defineFacet((host) => {
         }, ctx),
       readReport: async (ref, ctx) =>
         self.tx(async (tx) => {
+          const binding = await tx.get(accepted, key);
           const slot = await tx.get(rows, key),
             target = await tx.get(targets, key),
             record = await tx.get(reports, key);
           if (
+            !binding ||
+            binding.delegation !== ref.delegation ||
+            binding.submission !== ref.submission ||
             !slot ||
             slot.stopped ||
             slot.peer !== ref.peer ||

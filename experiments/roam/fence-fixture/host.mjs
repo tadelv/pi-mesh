@@ -35,8 +35,8 @@ import {
   ids,
 } from "@earendil-works/pi-roam/v1/testing";
 
-import { fixture, Authority } from "./contract.ts";
-export async function makeHost(t, authority, script) {
+import { fixture, Authority, Seal } from "./contract.ts";
+export async function makeHost(t, authority, script, seal) {
   const dir = await mkdtemp(join(tmpdir(), "fence-"));
   let server;
   t.after(async () => {
@@ -68,18 +68,26 @@ export async function makeHost(t, authority, script) {
   );
   let runner;
   const starts = [];
+  let failStop = false;
   const facet = defineFacet((host) => {
+    host.serve(Seal, {
+      compose: (items) => (items.length === 1 ? items[0].value : undefined),
+    });
     host.serve(Authority, () => ({ check: async (ref) => authority(ref) }));
     contribute(host, "test.fence-probe.runtime", (self) => {
       const runtime = self.registry(ServerRuntime);
       runner = () => runtime.value.runner(c);
+      if (seal) self.contribute(Seal, seal);
       self.contribute(WorkerRunnerWraps, (inner) => ({
         start: async (address, context) => {
           const worker = await inner.start(address, context);
           starts.push(address.params.session);
           return worker;
         },
-        stop: inner.stop.bind(inner),
+        stop: async (session) => {
+          if (failStop) throw Error("Simulated runner stop failure");
+          return inner.stop(session);
+        },
         retry: inner.retry.bind(inner),
         remove: inner.remove.bind(inner),
         stored: inner.stored.bind(inner),
@@ -209,6 +217,9 @@ export async function makeHost(t, authority, script) {
       return server;
     },
     root,
+    simulateStopFailure: (value) => {
+      failStop = value;
+    },
     starts,
     runner: () => runner(),
     session,

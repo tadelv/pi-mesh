@@ -178,7 +178,14 @@ export async function makeHost(t, authority, script) {
     const main = await until(agent.main, (value) => value !== null, ctx);
     const location = await until(agent.location, () => true, ctx);
     const model = await until(agent.model, () => true, ctx);
-    return { main, location, model };
+    const { rows: conversations } = await until(
+      agent.conversations,
+      () => true,
+      ctx,
+    );
+    const turn = conversations.find((row) => row.conversation === main)?.run
+      .kind;
+    return { main, location, model, turn };
   };
   const { main: conversation } = await root(inspect);
   return {

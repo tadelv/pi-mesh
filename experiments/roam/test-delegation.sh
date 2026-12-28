@@ -1,0 +1,21 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Run from a built checkout. Never put the required test plugin on a live Pi.
+set -euo pipefail
+umask 077
+: "${ROAM_MODULES:?Absolute path to stock Roam 1.12.0 node_modules}"
+[[ "$ROAM_MODULES" = /* && -d "$ROAM_MODULES/@earendil-works/pi-roam" ]]
+export M7_ROOT="$PWD"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/m7-probe.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/mesh-plugin" "$scratch/home" "$scratch/tmp"
+ln -s "$ROAM_MODULES" "$scratch/node_modules"
+printf '{"type":"module"}\n' > "$scratch/package.json"
+cp -R experiments/roam/{fence-fixture,start-fence.test.mjs,destination.test.mjs,delegation.test.mjs,attempts.test.mjs} "$scratch/"
+cp experiments/roam/mesh-plugin/{plugin.ts,attempts.ts,plugin.json,package.json} "$scratch/mesh-plugin/"
+node_modules/.bin/tsc --noEmit --target es2022 --module nodenext --strict \
+  --exactOptionalPropertyTypes --noUncheckedIndexedAccess --noUnusedLocals \
+  --allowImportingTsExtensions --skipLibCheck --types node "$scratch/fence-fixture/"*.ts
+cd "$scratch"
+env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH="$PATH" M7_ROOT="$M7_ROOT" \
+  node --test --test-concurrency=2 ./*.test.mjs

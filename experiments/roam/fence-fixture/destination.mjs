@@ -76,9 +76,46 @@ export async function makeDestination(
         return refuse();
     });
   }
-  let observation;
-  return {
+  let observation, accepted, grant;
+  const matches = (a, b) =>
+    a &&
+    b &&
+    a.delegation_id === b.delegation_id &&
+    a.attempt_id === b.attempt_id &&
+    a.session_id === b.session_id &&
+    a.submission_id === b.submission_id;
+  const destination = {
     host,
+    // Operator actions only, never on the wire. Replace rather than mutate
+    // the grant so revoke-and-regrant cannot authorize an in-flight read.
+    allowRead(caller, receipt) {
+      if (withdrawn || caller !== peer || !matches(accepted, receipt))
+        return refuse();
+      grant = { ...accepted };
+    },
+    revokeRead() {
+      grant = undefined;
+    },
+    async readOutcome(caller, request, recheck) {
+      const current = grant;
+      if (!matches(current, request)) return refuse();
+      const report = await destination.read(
+        caller,
+        request,
+        request.submission_id,
+        recheck,
+      );
+      if (!report || withdrawn || grant !== current) return refuse();
+      const { kind, requestId } = report.outcome;
+      return {
+        ...current,
+        revision: report.revision,
+        outcome:
+          kind === "input-required"
+            ? { kind, request_id: requestId }
+            : { kind },
+      };
+    },
     observed: () => observation,
     async read(caller, request, submission, recheck) {
       if (
@@ -154,12 +191,13 @@ export async function makeDestination(
             !["queued", "placed", "done"].includes(receipt.status)
           )
             return refuse();
-          resolve({
+          accepted = {
             delegation_id,
             attempt_id,
             session_id: session,
             submission_id: receipt.submissionId,
-          });
+          };
+          resolve({ ...accepted });
           // Retain original demand only; no status read can start a worker.
           const evidence = await placement.audit({ conversation }, ctx);
           if (
@@ -191,4 +229,5 @@ export async function makeDestination(
       return promise;
     },
   };
+  return destination;
 }

@@ -133,3 +133,55 @@ is not rotation), physical retirement overlap and terminal controls, and live
 rollback readiness including Pocket. The two existing HTTPS routes lead to
 persistent Roam data, not these disposable workspaces. Do not repoint them or
 install the provider as a shortcut. M6.6 requires separate sign-off.
+
+## Physical follow-up — 28 December 2026, Phobos and Artemis
+
+**Passed in isolation; no persistent canary.** Both Macs ran Node 26.15.1,
+Roam 1.12.0 and the packaged provider from the `88bd693` code tree (Phobos
+also had the roadmap-only `7e5851e`). The disposable two-host controller
+extended the live test fixtures, not the installed plugin. Both agents used
+real multicast discovery and remote-only mTLS, isolated primary and secondary
+brokers and disposable credentials. No SSH forwarding or production changes.
+
+1. **Browser admission.** Each Mac handed the other its actual navigation link.
+   A separate Chromium profile on the destination opened that link as a signed-in
+   outsider and as a Viewer. The outsider saw “Not available” at the same URL,
+   with no worker start. The Viewer reached the exact workspace on the correct
+   host despite equal titles. The browser alone resolved the exact HTTPS host
+   name to an ephemeral loopback TLS terminator with a disposable pinned key;
+   Roam admitted that host via its stock HTTP host contribution. No system DNS,
+   trust store, Traefik or persistent data changed. This does **not** prove a
+   production Viewer login through Traefik. Separate normal HTTPS checks of both
+   live roots returned 200 with certificate verification enabled.
+2. **Replacement, not just pin restoration.** With both trial agents stopped,
+   issued new keys and certificates under the same test CA and replaced both
+   peer pins. Kept the same mesh IDs, swarm key and TLS endpoints. Restarted
+   with fresh disposable workspaces and explicit exports. Both directions
+   listed the destination, rejected the old client leaf and old server pin
+   separately, and recovered with the new credentials. No HTTP fallback.
+3. **Retirement.** Both directions delivered after retirement and during it.
+   Held exit of the old PID, observed the admitted relay encountering that PID
+   stopping, proved no early demand, released it and observed exactly one
+   replacement plus one durable input. A second overlap with withdrawal on
+   each side left no replacement; re-export required explicit participation.
+4. **Terminal.** A standalone terminal Pi ran on each host. Both were listed
+   for chat, not navigation. Phobos sent to Artemis's terminal and verified
+   the displayed text. Its fixture-only reply command used current discovery
+   and mTLS to reach the Phobos session; owner history contained the reply
+   once. After opt-out, incoming and outgoing terminal chat were refused and a
+   fresh local entry appeared. Both terminals left the roster. Final checks
+   found no extra sessions or job actions. Both trial directories were removed.
+
+**Failure found before the passing run:** the idle primary disappeared while
+Roam was still exported. Intercom 0.19.0 schedules a shutdown check five seconds
+following last disconnect, including a temporary listing sender. The failing
+send reported unknown; no retry was attempted. The successful run kept actual
+terminal clients attached. The new packaged regression also observes normal
+exit of the withdrawn secondary and recovery at both original paths. A scratch
+mutation that treated broker failure as an empty list failed specifically at
+“loss of the primary must not return a partial roster”.
+
+Both machines still had running mesh, Pocket, Roam and TLS launch jobs. No
+secondary socket variable was shown in the loaded mesh jobs. This is not a
+functional Pocket rollback proof or permission to restart. See proposed
+[ADR 0041](../docs/adr/0041-roam-broker-lifetime.md) before M6.6.

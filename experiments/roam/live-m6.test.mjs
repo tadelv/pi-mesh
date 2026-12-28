@@ -104,17 +104,7 @@ async function transport(base) {
   };
 }
 
-async function machine(
-  agent,
-  key,
-  label,
-  base,
-  closers,
-  tls,
-  terminal = false,
-) {
-  const dir = join(base, label);
-  await mkdir(dir);
+async function startBroker(agent, dir, closers, label) {
   const socket = join(dir, "intercom/broker.sock");
   const proc = spawn(
     process.execPath,
@@ -132,12 +122,47 @@ async function machine(
   );
   const exited = once(proc, "exit");
   closers.push(async () => {
-    proc.kill();
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill();
     await exited;
   });
   await untilClause(`${label}: stock broker is healthy`, () =>
     agent.probeIntercomBroker(socket, 100),
   );
+  return {
+    socket,
+    async expectIdleExit() {
+      await untilClause(
+        `${label}: idle broker process shut down`,
+        () => proc.exitCode !== null || proc.signalCode !== null,
+      );
+      assert.deepEqual(
+        await exited,
+        [0, null],
+        `${label}: broker exited normally rather than crashing`,
+      );
+      assert.equal(
+        await agent.probeIntercomBroker(socket, 100),
+        false,
+        `${label}: socket no longer answers`,
+      );
+    },
+  };
+}
+
+async function machine(
+  agent,
+  key,
+  label,
+  base,
+  closers,
+  tls,
+  terminal = false,
+  primarySocket,
+) {
+  const dir = join(base, label);
+  await mkdir(dir);
+  const broker = await startBroker(agent, dir, closers, label);
+  const { socket } = broker;
   const identity = { peerId: tls.id, name: label };
   const registry = new agent.PeerRegistry();
   const allowed = new Set();
@@ -176,6 +201,7 @@ async function machine(
     jobs,
     controlCredentials: [],
     intercom: {
+      ...(primarySocket ? { available: true, socketPath: primarySocket } : {}),
       ...(terminal
         ? { available: true, socketPath: socket }
         : { secondarySocketPath: socket }),
@@ -206,6 +232,7 @@ async function machine(
   return {
     dir,
     socket,
+    broker,
     tlsFile: tls.file,
     registry,
     allowed,
@@ -1358,13 +1385,19 @@ test(
     try {
       const agent = await import(pathToFileURL(process.env.M6_AGENT_MODULE));
       const tls = await transport(base);
+      const swarmKey = randomBytes(32);
+      const primaryDir = join(base, "primary");
+      await mkdir(primaryDir);
+      const primary = await startBroker(agent, primaryDir, closers, "primary");
       const me = await machine(
         agent,
-        randomBytes(32),
+        swarmKey,
         "p",
         base,
         closers,
         await tls("p"),
+        false,
+        primary.socket,
       );
       const data = join(base, "data");
       const installed = join(data, "plugins", "mesh.federation");
@@ -1392,6 +1425,87 @@ test(
         await panel(true),
         true,
         "fresh install exports on explicit request",
+      );
+      // A stock broker may exit five seconds after its last registration
+      // closes. Listing uses a temporary sender; a health check alone does not.
+      const roster = async () =>
+        (
+          await agent.sendSkill(
+            me.peer,
+            "intercom.list",
+            {},
+            { identity: me.identity, swarmKey, timeoutMs: 3000 },
+          )
+        ).sessions;
+      const [original] = await roster();
+      assert.equal(
+        original?.roam_session_id,
+        side.session,
+        "both brokers initially expose the exact export",
+      );
+      await primary.expectIdleExit();
+      assert.equal(
+        await panel(),
+        true,
+        "secondary export is still active during primary loss",
+      );
+      await assert.rejects(
+        roster(),
+        /intercom.list refused: no live broker/,
+        "loss of the primary must not return a partial roster",
+      );
+      const restored = await startBroker(
+        agent,
+        primaryDir,
+        closers,
+        "restored primary",
+      );
+      assert.deepEqual(
+        (await roster()).map((row) => row.id),
+        [original.id],
+        "restoring the primary recovers the same secondary export",
+      );
+      assert.equal(
+        await panel(false),
+        false,
+        "withdraw the last secondary export",
+      );
+      await Promise.all([
+        restored.expectIdleExit(),
+        me.broker.expectIdleExit(),
+      ]);
+      await assert.rejects(
+        panel(true),
+        /ENOENT|ECONNREFUSED|broker/i,
+        "an absent secondary must not acknowledge an export",
+      );
+      await startBroker(agent, me.dir, closers, "restored secondary");
+      await startBroker(agent, primaryDir, closers, "restored primary");
+      assert.equal(
+        await panel(),
+        false,
+        "broker recovery does not restore consent",
+      );
+      assert.equal(
+        await panel(true),
+        true,
+        "owner can re-export without restarting the agent",
+      );
+      const [fresh] = await roster();
+      assert.equal(
+        fresh?.roam_session_id,
+        side.session,
+        "re-export keeps the conversation",
+      );
+      assert.notEqual(
+        fresh.id,
+        original.id,
+        "re-export invalidates the old chat endpoint",
+      );
+      assert.deepEqual(
+        side.starts,
+        [],
+        "broker recovery never demands a worker",
       );
       await appendFile(
         join(installed, "server.ts"),

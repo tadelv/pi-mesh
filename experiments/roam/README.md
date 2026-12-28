@@ -145,3 +145,13 @@ operator TLS file from [deployment](../../docs/DEPLOYMENT.md)), and `origins` (p
 pinned browser HTTPS origin). Only the disposable harness permits loopback
 HTTP navigation. Withdraw before removal; remove only the plugin directory
 and restart the disposable host. Do not remove its sessions or credentials.
+
+### Broker lifetime is a separate canary check
+
+The packaged lifecycle test now runs **two** stock Intercom 0.19.0 brokers.
+It waits for real process exit, not a five-second sleep. A temporary listing
+sender can leave the primary empty; final withdrawal can leave the secondary
+empty. Loss of either must fail closed. Restoring a broker at the original
+path does not require restarting a running agent that already probed that
+path. Recovery must not restore a withdrawn session. See the proposed
+[attended canary procedure](../../docs/adr/0041-roam-broker-lifetime.md).

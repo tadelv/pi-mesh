@@ -370,3 +370,21 @@ watch observed `busy → stopped`, suppressed the same request and did not
 reopen it or start another worker after restart. Removing the stopped check
 failed `stop suppresses the same request without dropping or replacing it`.
 This does not turn the controlled busy-to-ready test into a real one.
+
+## ADR 0067 — interrupted automatic startup
+
+The seed controller exited abruptly during a live held tool in a disposable
+stock 1.12.0 worker. Its exact placed submission and busy main were checked
+before exit, and the worker disappeared before copying. The persisted agents
+row had `busy=1`, `pending=1`. Two independent copies received no user input,
+retry or worker request from the test. On the enforcing copy stock startup
+attempted the original session, reported `No fresh attempt permit`, produced
+zero observed worker forks through shutdown and left the row unchanged.
+The inert same-name control actually forked the expected worker PID and a
+new incarnation reported on the original main. This measures a start, not
+successful execution or safe resumption of an interrupted external action.
+
+Staging the inert facet in the protected copy failed the automatic-start
+refusal clause. Disabling process observation failed the positive-control
+fork assertion. The ordinary isolated suite passed 52 cases. No OS policy,
+production store, live plugin, broken-load transition or Apply was exercised.

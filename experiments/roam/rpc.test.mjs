@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global AbortSignal */
+import { prepare, runCheck, passing } from "./rpc-fixture/check.mjs";
+import { makeView } from "./rpc-fixture/view.mjs";
 import { inspect, packagedStore } from "./rpc-fixture/overseer.mjs";
 import { env } from "node:process";
 import { randomBytes } from "node:crypto";
 import { attachTrial, pairedExchange } from "./rpc-fixture/paired.mjs";
-import { access, mkdtemp } from "node:fs/promises";
+import { access, realpath, mkdtemp, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -85,17 +87,18 @@ for (const mode of [
   "lost",
 ])
   test(
-    `ADR 0102 Roam → real Pi RPC: ${mode}`,
+    `ADR 0105 Roam → real Pi RPC: ${mode}`,
     { timeout: 60000 },
     async (t) => {
       const agent = mode === "complete" ? await paired(t) : await freshAgent(t);
       let flow;
+      const receiptView = await makeView();
       const origin = await makeHost(
         t,
         (target) => flow.authority(target),
         ["One response"],
         undefined,
-        { packagedStore },
+        { packagedStore, receiptView },
       );
       const call = async (skill, args) => {
         const response = await agent.call(skill, args);
@@ -108,6 +111,7 @@ for (const mode of [
         { ...agent, call },
         AbortSignal.timeout(48000),
         mode === "notify" ? "notification-only" : "automatic",
+        receiptView,
       );
       const steps = Array.from({ length: 3 }, () => Promise.withResolvers());
       let offered = 0;
@@ -119,7 +123,7 @@ for (const mode of [
         );
       assert.equal(await flow.run(), "spent");
       let submission;
-      async function act(index, choice, choices) {
+      async function act(index, choice, choices, afterAnswer) {
         const request = await Promise.race([
           steps[index].promise,
           finished.then((outcome) => {
@@ -138,27 +142,56 @@ for (const mode of [
           flow.attemptId,
           choice,
           job ? [job.job_id, job.session_id, agent.nonce] : [agent.nonce],
-          { viewport: job ? PHONE : DESKTOP, choices },
+          { viewport: job ? PHONE : DESKTOP, choices, afterAnswer },
         );
       }
-      await act(0, "Start once");
-      await act(
-        1,
-        { abort: "Abort run", stop: "Stop job", leave: "Do not authorize" }[
-          mode
-        ] ?? "Steer once",
-        ["Steer once", "Abort run", "Stop job", "Do not authorize"],
-      );
-      const { job_id, pid } = flow.job();
-      assert.equal(agent.starts(), 1);
-      assert.deepEqual(origin.starts, []);
-      const intervened = ["abort", "stop", "leave"].includes(mode);
-      if (!intervened) {
+      await act(0, "Start once", undefined, async (desktop, url) => {
+        await Promise.race([
+          steps[1].promise,
+          finished.then((outcome) => {
+            throw outcome.error ?? Error("no held job");
+          }),
+        ]);
+        await desktop.open(`${url}/?app=mesh.codec.result`);
+        const status = async (state) =>
+          desktop.wait(
+            `document.querySelector('[data-codec="${state}"]')!==null`,
+          );
+        await status("held");
+        await desktop.evaluate("window.sameReceiptDocument=true");
         await act(
-          2,
-          mode === "decline" ? "Do not authorize" : "Approve marker once",
+          1,
+          { abort: "Abort run", stop: "Stop job", leave: "Do not authorize" }[
+            mode
+          ] ?? "Steer once",
+          ["Steer once", "Abort run", "Stop job", "Do not authorize"],
         );
-      }
+
+        assert.equal(agent.starts(), 1);
+        assert.deepEqual(origin.starts, []);
+
+        if (!["abort", "stop", "leave"].includes(mode)) {
+          await status("queued");
+          await act(
+            2,
+            mode === "decline" ? "Do not authorize" : "Run tests once",
+          );
+        }
+        const result = await finished;
+        await status(result.error ? "unknown" : result.value);
+        assert.equal(
+          await desktop.evaluate("window.sameReceiptDocument"),
+          true,
+        );
+        assert.equal(
+          await desktop.evaluate(
+            'document.body.innerText.includes("27 passed, 0 skipped")',
+          ),
+          ["complete", "notify"].includes(mode),
+        );
+      });
+      const { job_id, pid } = flow.job();
+      const intervened = ["abort", "stop", "leave"].includes(mode);
       const { value, error } = await finished;
       if (mode === "withdraw")
         assert.match(error.message, /session.decisions refused -32102/);
@@ -227,8 +260,26 @@ for (const mode of [
         "no repeated decision",
       );
       if (!["complete", "notify", "lost"].includes(mode))
-        await assert.rejects(access(join(agent.project, "approved.txt")), {
+        await assert.rejects(access(join(agent.project, "report.json")), {
           code: "ENOENT",
         });
     },
   );
+
+test("ADR 0105: reject suite replacement, missing cases and skips", async () => {
+  const dir = await realpath(await mkdtemp(join(env.TMPDIR, "pin-check-")));
+  await prepare(join(env.M7_ROOT, "experiments/roam"), dir);
+  const tap = await runCheck(dir);
+  assert.throws(
+    () => passing(tap.replace("ok 27 -", "ok 26 -")),
+    /complete passing/,
+  );
+  assert.throws(
+    () => passing(tap.replace("# skipped 0", "# skipped 1")),
+    /complete passing/,
+  );
+  const path = join(dir, "suite/inference-codec.test.mjs");
+  await rename(path, path + ".original");
+  await writeFile(path, 'throw Error("should not execute")', { flag: "wx" });
+  await assert.rejects(runCheck(dir), /Reviewed suite pin changed/);
+});

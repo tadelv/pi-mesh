@@ -6,10 +6,11 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { readFile, writeFile } from "node:fs/promises";
-import { env } from "node:process";
+import { runCheck } from "./check.mjs";
+import { cwd, env } from "node:process";
 export default function extension(pi) {
-  const nonce = env.TRIAL_MARKER;
-  if (!nonce) throw Error("Missing isolated marker");
+  const nonce = env.TRIAL_NONCE;
+  if (!nonce) throw Error("Missing isolated nonce");
   const faux = fauxProvider({
     provider: "mesh-offline",
     api: "mesh-offline",
@@ -25,9 +26,12 @@ export default function extension(pi) {
   faux.setResponses([
     ({ messages }) => {
       const inputs = messages.filter((m) => m.role === "user");
-      if (inputs.length !== 1 || text(inputs[0]) !== `Check ${nonce}`)
+      if (
+        inputs.length !== 1 ||
+        text(inputs[0]) !== `Run codec suite 5425334 · ${nonce}`
+      )
         throw Error("Wrong assignment");
-      return fauxAssistantMessage([fauxToolCall("check_marker", {})], {
+      return fauxAssistantMessage([fauxToolCall("run_codec", {})], {
         stopReason: "toolUse",
       });
     },
@@ -35,15 +39,17 @@ export default function extension(pi) {
       const inputs = messages.filter((m) => m.role === "user");
       const ok =
         inputs.length === 2 &&
-        text(inputs[1]) === `Use green ${nonce}` &&
+        text(inputs[1]) === `Include pass and skip counts · ${nonce}` &&
         messages.some(
           (m) =>
             m.role === "toolResult" &&
-            m.toolName === "check_marker" &&
+            m.toolName === "run_codec" &&
             !m.isError &&
-            text(m) === `Recorded ${nonce}`,
+            text(m) === `Codec 5425334: 27 passed, 0 skipped · ${nonce}`,
         );
-      return fauxAssistantMessage(ok ? `Green ${nonce}` : "Not verified");
+      return fauxAssistantMessage(
+        ok ? `27 passed, 0 skipped · ${nonce}` : "Not verified",
+      );
     },
   ]);
   pi.registerProvider("mesh-offline", {
@@ -56,20 +62,28 @@ export default function extension(pi) {
   });
   let spent = false;
   pi.registerTool({
-    name: "check_marker",
-    label: "Marker",
-    description: "Record this test marker once",
+    name: "run_codec",
+    label: "Codec suite",
+    description: "Run pinned codec tests once",
     parameters: Type.Object({}),
     async execute(_id, _args, signal, _update, ctx) {
       if (spent) throw Error("Spent");
       spent = true;
-      const yes = await ctx.ui.confirm("Record marker?", nonce);
+      const yes = await ctx.ui.confirm("Run pinned codec suite?", nonce);
       if (!yes || signal?.aborted) throw Error("Declined");
-      await writeFile("approved.txt", nonce, { flag: "wx", mode: 0o600 });
-      if ((await readFile("approved.txt", "utf8")) !== nonce)
-        throw Error("Marker mismatch");
+      const tap = await runCheck(cwd(), signal);
+      if (signal?.aborted) throw Error("Cancelled");
+      const report = JSON.stringify({ nonce, tap });
+      await writeFile("report.json", report, { flag: "wx", mode: 0o600 });
+      if ((await readFile("report.json", "utf8")) !== report)
+        throw Error("Report mismatch");
       return {
-        content: [{ type: "text", text: `Recorded ${nonce}` }],
+        content: [
+          {
+            type: "text",
+            text: `Codec 5425334: 27 passed, 0 skipped · ${nonce}`,
+          },
+        ],
         details: {},
       };
     },

@@ -510,3 +510,35 @@ this repeat. Neither worker's conversation or job was accessed. The seven
 ADR 0103 cases also passed on Artemis at `4e93319` from an isolated build;
 Phobos workspace build, typecheck, lint, formatting, unit and dashboard
 browser gates (33 passed) succeeded on that implementation.
+
+### ADR 0105 — A real project check, fixed workflow
+
+The workload now executes the actual offline inference codec and approval
+suite pinned at `5425334`, not a marker file. The model remains scripted.
+The phone-sized browser selected Steer (include pass and skip counts), then
+separately approved the run. Phobos desktop held the same receipt document
+through waiting → queued → accepted. The owner-only read facet displayed
+**27 passed, 0 skipped** without a reload. The original conversation received
+the fixed completion notice, not arbitrary remote text. A synthetic local
+provider answered it. This is not a general conversation transcript view.
+
+Phobos `01a2c24a-f70d-76b1-aa24-9c61e870834e`, attempt
+`01a2c24a-f721-76b1-aa24-9ca47b57ac76`, Artemis job
+`95a8b1f4-4672-4ef0-98f9-feac830de038`, session
+`01a2c24b-054b-71d5-bf20-21f97a2a70f4`, PID 86765. One dispatch, one
+settlement, six signed reads and one origin start. Both harnesses exited 0.
+Independent read of the Artemis report: 27 named passing cases, zero failed,
+cancelled, skipped or todo. Original production worker unchanged; disposable
+Pi exited. No production config changes or live dist rebuild. See the
+[canary decision and rollback](roam-rpc-canary.md) before any deployment.
+
+Automated checks include strict stock TS/TSX, eight real RPC/Chromium paths
+and an independent staged-source and TAP check. The latter initially failed
+before testing anything: macOS canonicalized `/var` to `/private/var` and
+Node's narrow read permission did not match. Canonicalizing the test root
+preserved the permission boundary. Removing the second pin check in a
+scratch copy failed the named `Reviewed suite pin changed` assertion.
+The lost-receipt case verifies an actual passing report on the destination
+but no accepted origin result; the desktop must say unconfirmed. Workspace
+build, typecheck, lint, formatting, unit and 33 dashboard browser cases
+passed separately (the normal workspace runner excludes real Pi).

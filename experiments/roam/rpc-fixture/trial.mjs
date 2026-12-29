@@ -40,29 +40,38 @@ async function evidence(agent, job, finished) {
     return block.text;
   };
   const { nonce } = agent;
-  assert.equal(text(input), `Check ${nonce}`);
+  assert.equal(text(input), `Run codec suite 5425334 · ${nonce}`);
   assert.ok(input.id);
   assert.equal(tool.message.stopReason, "toolUse");
   assert.equal(tool.message.content.length, 1);
   const [call] = tool.message.content;
   assert.equal(call.type, "toolCall");
-  assert.equal(call.name, "check_marker");
+  assert.equal(call.name, "run_codec");
   assert.ok(call.id);
   if (finished) {
     assert.equal(result.message.toolCallId, call.id);
     assert.equal(result.message.isError, false);
-    assert.equal(text(result), `Recorded ${nonce}`);
-    assert.equal(text(steer), `Use green ${nonce}`);
+    assert.equal(
+      text(result),
+      `Codec 5425334: 27 passed, 0 skipped · ${nonce}`,
+    );
+    assert.equal(text(steer), `Include pass and skip counts · ${nonce}`);
     assert.equal(last.message.stopReason, "stop");
     assert.equal(
       text(last),
-      `Green ${nonce}`,
+      `27 passed, 0 skipped · ${nonce}`,
       "correction reached the original Pi run",
     );
   }
   return input.id;
 }
-export async function stage(origin, agent, signal, continuation = "automatic") {
+export async function stage(
+  origin,
+  agent,
+  signal,
+  continuation = "automatic",
+  view,
+) {
   const { session, conversation } = origin;
   const { nonce, call, peerId, project } = agent;
   const scope = { originSessionId: session, conversationId: conversation };
@@ -79,7 +88,7 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
     store.create({
       peerId,
       continuation,
-      assignment: `Check ${nonce}`,
+      assignment: `Run codec suite 5425334 · ${nonce}`,
       requestId: randomUUID(),
     }),
   );
@@ -139,7 +148,7 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
     ask(
       "new",
       "held",
-      `Check ${nonce} in one fresh offline Pi process. Completion: ${continuation}.`,
+      `Run codec suite 5425334 · ${nonce} in one fresh offline Pi process. Completion: ${continuation}.`,
       "Start once",
       async (current) => {
         assert.equal(await use((store) => store.claimDispatch(ref)), true);
@@ -160,7 +169,7 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
         );
         assert.equal(question.job_id, job.job_id);
         assert.equal(question.method, "confirm");
-        assert.equal(question.title, "Record marker?");
+        assert.equal(question.title, "Run pinned codec suite?");
         assert.equal(question.message, nonce);
         assert.equal(question.authority, "owner");
         assert.equal(question.answerable, true);
@@ -178,7 +187,7 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
     ask(
       "held",
       undefined,
-      `Pi is waiting for permission to record ${nonce}. Steer queues “Use green ${nonce}” without answering. Abort ends this run. Stop exits the job.`,
+      `Pi is waiting to run the offline suite ${nonce}. Steer queues “Include pass and skip counts · ${nonce}” without answering. Abort ends this run. Stop exits the job.`,
       ["Steer once", "Abort run", "Stop job"],
       async (current, selected) => {
         await pending();
@@ -211,7 +220,7 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
             const { disposition } = await call("session.enqueue", {
               job_id,
               mode: "steer",
-              message: `Use green ${nonce}`,
+              message: `Include pass and skip counts · ${nonce}`,
             });
             assert.equal(disposition, "queued", "not a new turn");
             return "queued";
@@ -247,14 +256,16 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
     ask(
       "queued",
       "verified",
-      `Allow the fixed check to write approved.txt with marker ${nonce}?`,
-      "Approve marker once",
+      `Run the pinned codec suite offline and save report.json in this disposable job? ${nonce}`,
+      "Run tests once",
       async (current) => {
         await pending();
         const { job_id } = job;
         const queue = await call("session.queue", { job_id });
         assert.equal(queue.busy, true);
-        assert.deepEqual(queue.steering, [`Use green ${nonce}`]);
+        assert.deepEqual(queue.steering, [
+          `Include pass and skip counts · ${nonce}`,
+        ]);
         assert.deepEqual(queue.followUp, []);
         assert.ok(current());
         const { receipt } = await call("session.decision.respond", {
@@ -299,15 +310,36 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
   async function run(published = () => {}) {
     if (started) return "spent";
     started = true;
-    for (const [offer, advance] of [
-      [start, "held"],
-      [control, "queued"],
-      [confirm, undefined],
-    ]) {
-      const { request, done } = await offer();
-      published(request);
-      const result = await done;
-      if (!advance || result !== advance) return result;
+    const report = (status) =>
+      view?.publish({ session, attempt: attemptId, status });
+    try {
+      for (const [offer, advance] of [
+        [start, "held"],
+        [control, "queued"],
+        [confirm, undefined],
+      ]) {
+        const { request, done } = await offer();
+        if (offer !== start) report(offer === control ? "held" : "queued");
+        published(request);
+        const result = await done;
+        if (!advance || result !== advance) {
+          report(
+            [
+              "denied",
+              "aborted",
+              "stopped",
+              "accepted",
+              "notification-only",
+            ].includes(result)
+              ? result
+              : "unknown",
+          );
+          return result;
+        }
+      }
+    } catch (error) {
+      report("unknown");
+      throw error;
     }
   }
   return {

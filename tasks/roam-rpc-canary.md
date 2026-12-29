@@ -1,0 +1,57 @@
+# Pi RPC canary — release decision and rollback
+
+**Hold production.** ADRs 0102–0105 are an operator-staged proof, not an
+installable release. `test-rpc.sh`, `mesh.fence-fixture`, the test owner
+login, trial listener and the full federation plugin are **not** canary
+packages. Never point them at a signed-in installation. The existing
+Artemis job limit, sessions, Roam worker and agent stay as they are.
+
+## Next human trial (separate approval)
+
+Proposed scope: one fresh attempt, one pinned offline check at `5425334`,
+no shell, provider grants or project access beyond the three reviewed
+inputs. Use a new private trial workspace, not a pre-existing conversation.
+Phobos is the only browser authority. Use the existing signed-in temporary
+M8 HTTPS origin for owner questions only after checking owner and deployment
+drift and independently testing a dedicated narrow adapter. No change to
+production, no new DNS, and no restart of the host holding the question.
+A separate disposable controller may own the attempt and trial conversation;
+it must not be presented as continuing a production conversation.
+
+1. Before arming, record current production PID, parent and creation time,
+   M8 build, active writers, open trial requests, owner, project and main.
+   Stop on drift or a competing writer. Stage fresh ephemeral identities,
+   isolated credentials, suite pins and a separately bounded agent. Refuse
+   any other caller. Never reuse the previous approval or marker files.
+2. Test an exact, single-use local bridge with a disposable signed-in server
+   first. Keep the existing sandbox. Only the controller has the paired
+   key. One specific job and attempt, explicit deadline under the Pi dialog
+   expiry; display the remaining window. Verify forged, stale, withdrawn,
+   lost, wrong-owner and changed-main cases before attaching an owner.
+3. Desktop Start → phone over WireGuard chooses one intervention. If steering,
+   separately authorize the pending tests. Observe desktop receipt without
+   refresh. Verify identity, report and continuation independently. A real
+   phone, an automated viewport and an operator action count separately.
+4. On expiry, error or cancellation close admissions first. No additional
+   dispatches, answer attempts or continuations. Shut down the dedicated
+   controller and its own isolated agent; match identities before teardown.
+   Preserve spent markers and redacted evidence. Withdraw only this adapter,
+   verify the previous plugin list and original workers, both HTTPS origins,
+   Pocket and dashboard. Confirm trial ports closed. Stop on drift. Never
+   force a production restart or issue a second uncertain stop.
+
+## What still blocks production
+
+- A separately reviewed, minimal origin adapter for the owner's actual
+  conversation, including membership, idle and one-use admission at the
+  point of placement. A test worker's startup guard is not a production
+  permission. Keep the deferred Roam-native worker recovery out of scope.
+- An operationally provisioned, revocable paired client with a narrow
+  execution grant and confidential route, not a temporary test CA, exported
+  key, swarm label or an implicit trust of a proxy. No unrestricted shell.
+- A stop-aware backend for any additional task. The held test dialog does
+  not guarantee general steering, recall of a queued action, or cancellation
+  of a child process after work begins. Lost outcomes must stay unknown.
+- Confirm rollback against a clone and get explicit owner authorization for
+  a named live change and its withdrawal. Do not select, stop or restart any
+  unrelated worker to free capacity. Apply the M8 promotion gates separately.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global AbortSignal,fetch */
+import { prepare, passing } from "./check.mjs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { env } from "node:process";
 import {
@@ -27,7 +28,8 @@ export async function freshAgent(t, fixture = {}) {
     binary = join(home, "pi");
   await mkdir(project);
   await mkdir(sessionsRoot);
-  const wrapper = `#!/bin/sh\nexport TRIAL_MARKER=${nonce}\nexec node "$TEST_PI_CLI" --no-extensions --no-skills --no-prompt-templates --no-context-files --tools check_marker -e "$TEST_EXTENSION" --provider mesh-offline --model offline "$@"\n`;
+  await prepare(join(env.M7_ROOT, "experiments/roam"), project);
+  const wrapper = `#!/bin/sh\nexport TRIAL_NONCE=${nonce}\nexec node "$TEST_PI_CLI" --no-extensions --no-skills --no-prompt-templates --no-context-files --tools run_codec -e "$TEST_EXTENSION" --provider mesh-offline --model offline "$@"\n`;
   env.TEST_EXTENSION = resolve("rpc-fixture/extension.mjs");
   await writeFile(binary, wrapper, { mode: 0o700, flag: "wx" });
   const events = [];
@@ -171,11 +173,11 @@ export async function auditDestination(agent) {
     () => agent.events.includes("agent_settled"),
     "Pi did not settle",
   );
-  assert.equal(
-    await readFile(join(agent.project, "approved.txt"), "utf8"),
-    agent.nonce,
-    "independent tool artifact",
+  const report = JSON.parse(
+    await readFile(join(agent.project, "report.json"), "utf8"),
   );
+  assert.equal(report.nonce, agent.nonce);
+  passing(report.tap);
   for (const event of [
     "agent_start",
     "agent_end",

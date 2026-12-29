@@ -5,7 +5,7 @@ import {
   fauxAssistantMessage,
   fauxToolCall,
 } from "@earendil-works/pi-ai";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { env } from "node:process";
 export default function extension(pi) {
   const nonce = env.TRIAL_MARKER;
@@ -66,6 +66,8 @@ export default function extension(pi) {
       const yes = await ctx.ui.confirm("Record marker?", nonce);
       if (!yes || signal?.aborted) throw Error("Declined");
       await writeFile("approved.txt", nonce, { flag: "wx", mode: 0o600 });
+      if ((await readFile("approved.txt", "utf8")) !== nonce)
+        throw Error("Marker mismatch");
       return {
         content: [{ type: "text", text: `Recorded ${nonce}` }],
         details: {},

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
 import { attemptsForOrigin } from "../mesh-plugin/attempts.ts";
 import { noticeFence } from "../fence-fixture/intent.mjs";
 import { askOnce } from "../fence-fixture/inbox.mjs";
@@ -10,18 +8,20 @@ import { verifyPrivateTarget } from "../fence-fixture/destination.mjs";
 import { continueOnce } from "../fence-fixture/continue.ts";
 import { observe } from "./agent.mjs";
 
-// Only this fixture owns the sessions directory. No production log lookup.
 async function evidence(agent, job, finished) {
-  const paths = (await readdir(agent.sessionsRoot, { recursive: true })).filter(
-    (p) => p.endsWith(".jsonl"),
-  );
-  assert.equal(paths.length, 1, "one private RPC log");
-  const rows = (await readFile(join(agent.sessionsRoot, paths[0]), "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.equal(rows[0].type, "session");
-  assert.equal(rows[0].id, job.session_id, "RPC session header");
+  const { entries } = await agent.call("session.read", { id: job.session_id });
+  const rows = entries.map((e) => {
+    assert.equal(e.entryId, e.data.id);
+    return e.data;
+  });
+  const ids = new Set();
+  let parent = null;
+  for (const row of rows) {
+    assert.ok(row.id && !ids.has(row.id));
+    assert.equal(row.parentId, parent, "linear private Pi history");
+    ids.add(row.id);
+    parent = row.id;
+  }
   const messages = rows.filter(
     (r) => r.type === "message" && r.message.role !== "system",
   );
@@ -59,27 +59,10 @@ async function evidence(agent, job, finished) {
       `Green ${nonce}`,
       "correction reached the original Pi run",
     );
-    assert.equal(
-      await readFile(join(agent.project, "approved.txt"), "utf8"),
-      nonce,
-      "independent tool artifact",
-    );
-    for (const event of [
-      "agent_start",
-      "agent_end",
-      "agent_settled",
-      "tool_execution_start",
-      "tool_execution_end",
-    ])
-      assert.equal(
-        agent.events.filter((e) => e === event).length,
-        1,
-        `exactly one ${event}`,
-      );
   }
   return input.id;
 }
-export async function stage(origin, agent, signal) {
+export async function stage(origin, agent, signal, continuation = "automatic") {
   const { session, conversation } = origin;
   const { nonce, call, peerId, project } = agent;
   const scope = { originSessionId: session, conversationId: conversation };
@@ -95,6 +78,7 @@ export async function stage(origin, agent, signal) {
   const { attempt } = await use((store) =>
     store.create({
       peerId,
+      continuation,
       assignment: `Check ${nonce}`,
       requestId: randomUUID(),
     }),
@@ -155,7 +139,7 @@ export async function stage(origin, agent, signal) {
     ask(
       "new",
       "held",
-      `Check ${nonce} in one fresh offline Pi process. One completion notice.`,
+      `Check ${nonce} in one fresh offline Pi process. Completion: ${continuation}.`,
       "Start once",
       async (current) => {
         assert.equal(await use((store) => store.claimDispatch(ref)), true);
@@ -213,7 +197,7 @@ export async function stage(origin, agent, signal) {
           assert.equal(response.command, "abort");
           assert.equal(response.success, true);
           await observe(
-            () => agent.events.includes("agent_settled"),
+            async () => !(await call("session.queue", { job_id })).busy,
             "aborted run must settle",
           );
           await live();
@@ -281,8 +265,8 @@ export async function stage(origin, agent, signal) {
         assert.equal(receipt.handle, question.handle);
         assert.equal(receipt.outcome, "answered");
         await observe(
-          () => agent.events.includes("agent_settled"),
-          "Pi did not settle",
+          async () => !(await call("session.queue", { job_id })).busy,
+          "Pi did not become idle",
         );
         const projection = await verified();
         await use((store) => store.reviseOutcome(projection));
@@ -294,6 +278,10 @@ export async function stage(origin, agent, signal) {
     const { eligible, place } = gate.delivery(active);
     return use(async (store) => {
       const notice = await store.currentNotification(ref);
+      if (continuation === "notification-only") {
+        assert.equal(notice.state, continuation);
+        return continuation;
+      }
       assert.equal(notice.state, "pending");
       return continueOnce(
         store,

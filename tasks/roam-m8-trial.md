@@ -449,3 +449,35 @@ This is a fixed offline provider and a fresh private Roam origin, not user
 work, cross-host control or general conversation delivery. The approved
 assignment is synthetic. The origin receives a completion notice, not the
 artifact or model text. No installation, live grant, limit or recovery change.
+
+### ADR 0103 — Phobos controls a real Artemis Pi process (29 December)
+
+The six ADR 0102 cases also passed on Artemis from an isolated checkout of
+`4efa210` (no live dist rebuild). Next, replace controller filesystem access
+with signed `session.read`, add linear parent checks, read back the tool
+artifact and use direct mutual TLS. Seven local cases including notification
+only. The positive TLS path also rejected the wrong server pin, a different
+CA-issued client leaf and a wrong paired key. The physical clients separately
+rejected a wrong server pin and a missing client certificate. No proxy.
+
+Physical automated trials, fresh agent, project, PKI and paired controller
+per row. Phobos desktop and phone-sized Chromium → Artemis Pi 1.12.0.
+
+| Action | Attempt | Job | Artemis session | Result |
+| --- | --- | --- | --- | --- |
+| Queue correction, answer native confirmation | `01a2c242-1b20-7562-a44f-a4ad7e4740b6` | `4f6475ee-839f-4dcc-82da-269e83fa57c8` | `01a2c242-25c9-74b9-ada9-ed56a5099844` | PID 79266; six signed entry reads, one audited notice at origin `01a2c242-1b0e-7562-a44f-a46978e54ad5` |
+| Abort pending run | `01a2c242-74d4-76f7-b6f5-5be083c71cec` | `7ae6a356-11f6-4a9d-9eeb-134c17bceae8` | `01a2c242-7dca-705d-9b53-9f8585bffa07` | PID 79947; idle, still running before cleanup, no artifact or notice |
+| Stop pending process | `01a2c242-95f7-7533-a8e3-cec5715eba59` | `ea4f3715-34c9-4623-9fd7-dabc1d1d3300` | `01a2c242-a169-7050-b901-497e4aaff48d` | PID 80442; exited, no artifact or notice |
+
+Each side independently matched the job, session and PID, one dispatch,
+one agent start and settlement, process exited after cleanup, harness exits
+0/0. A preliminary staging check rejected `/tmp` vs `/private/tmp` before
+Start; fixed the expected canonical path in the operator script. The
+pre-existing production worker retained PID, parent and creation time. A
+second production worker appeared separately; neither was targeted or read.
+Both original HTTPS sites returned 200. No change to production capacity.
+
+Still a scripted provider with fixed tool, transient credentials and operator
+setup. The worker's question is mapped to a second, exact Inbox question.
+Abort, stop and steer were separate preselected offers, not a simultaneous
+choice of live actions. This does not install a user-facing control surface.

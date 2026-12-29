@@ -159,7 +159,13 @@ describe("JobManager", () => {
     });
     try {
       const record = jobs.start(spec());
-      await running[0]!.rpc.ready;
+      // `ready` only observes spawn. The stub installs its SIGTERM handler
+      // before reading commands, so a response proves escalation is testable.
+      await withDeadline(
+        running[0]!.rpc.request({ type: "get_state" }),
+        1_500,
+        "ignore-term fixture handshake",
+      );
       await jobs.stop(record.id);
       expect(record.exit?.signal).toBe("SIGKILL");
       assertGone(record.pid!);

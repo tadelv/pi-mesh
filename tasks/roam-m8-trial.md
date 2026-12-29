@@ -1,6 +1,6 @@
 # M8 — Daily-driver trial record
 
-**Access preflight passed, 2026-12-29. No production trial or cutover authorized.**
+**Disposable viewers online, 2026-12-29. No production trial or cutover authorized.**
 Baseline: `feat/roam-m6` at `75e6893` on Phobos and Artemis. Both shared
 installations remain on their restored configuration. Use disposable data,
 identities, grants and isolated services only. Never install a fixture on
@@ -13,6 +13,27 @@ Vid confirmed both existing Roam sites worked from his phone over WireGuard:
 separate desktop check returned HTTP 200 on both. This verifies access to
 the restored sites only, not a disposable viewer route, an Inbox answer,
 steering or cross-host execution. No new routes or sessions were created.
+
+## Temporary viewer setup
+
+Vid approved temporary instances and private DNS/HTTPS routes. On 29 Dec
+both `m8-phobos.tadel.net` and `m8-artemis.tadel.net` resolved privately to
+Apollo. The existing LAN/WireGuard allowlist applies. Each separate Roam
+server listens only on loopback; the temporary TLS gateways required the
+trial client certificate (both rejected requests without it and returned
+200 with it). Chromium with empty storage showed Signed out on each trial
+origin. Both original HTTPS sites still returned 200. This is not a test of
+the new hostnames from the phone or from outside the allowed networks.
+
+These are fresh stock servers with distinct homes, not installations of the
+M7 execution fixture. No user sessions or credentials imported. Temporary
+backend certificates expire 2027-01-01 09:33 UTC; clean up before expiry.
+For withdrawal use the private Phobos operations copy of `route.py` (under
+`~/development/scratch/roam-m8-1229/ops/`) on Apollo, `withdraw-routes`
+then `withdraw-dns`. Stop if drift is detected. Unload only the temporary
+`net.tadel.m8trial.tls` and `net.tadel.m8trial.roam` jobs on both Macs;
+verify trial listeners and routes gone, original services healthy. Preserve
+trial evidence and confirm scope before disposing of trial data and keys.
 
 ## Entry assessment
 

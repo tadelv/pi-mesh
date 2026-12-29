@@ -11,6 +11,8 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import {
   createAssistantMessageEventStream,
+  hook,
+  ToolTask,
   defineExtension,
   type AssistantMessage,
 } from "@earendil-works/pi-roam/v1/worker";
@@ -32,7 +34,11 @@ export default defineFacet((host, facet) => {
   thingHarness(facet, Local);
   contribute(host, trial.id("only"), (self) => {
     let next: Phase | undefined =
-      mode === "declare" ? "declare" : mode === "text" ? "text" : undefined;
+      mode === "declare" || mode === "delegate"
+        ? "declare"
+        : mode === "text"
+          ? "text"
+          : undefined;
     let call: string | undefined,
       grant: ReturnType<typeof reporter> | undefined;
     const settings = self.registry(SessionSettings);
@@ -73,7 +79,10 @@ export default defineFacet((host, facet) => {
           context.messages[0]?.role === "system" ? 1 : 0,
         );
         const input = messages[0];
-        const expected = `Isolated ${mode} ${nonce}`;
+        const expected =
+          mode === "delegate"
+            ? "Report the isolated test decision."
+            : `Isolated ${mode} ${nonce}`;
         if (
           !phase ||
           selected.id !== model.id ||
@@ -204,6 +213,29 @@ export default defineFacet((host, facet) => {
     self.contribute(ModelProviderCode, [
       { kind: Local.name, load: async () => provider },
     ]);
+    if (mode === "delegate")
+      self.contribute(HarnessPlugins, [
+        defineExtension({
+          name: trial.id("only-report"),
+          hooks: [
+            hook(ToolTask, {
+              beforeTool: async (input, api) => {
+                if (
+                  input.name !== "report_attempt" ||
+                  input.arguments.kind !== "input-required" ||
+                  Object.keys(input.arguments).length !== 1 ||
+                  main() !== api.conversationId ||
+                  !grant?.consume(nonce, api.conversationId, input.id)
+                )
+                  return { block: "Not admitted" };
+                await mark("report");
+                next = "settle";
+                return;
+              },
+            }),
+          ],
+        }),
+      ]);
     if (mode === "declare")
       self.contribute(HarnessPlugins, [
         defineExtension({

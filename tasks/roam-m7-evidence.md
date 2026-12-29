@@ -882,3 +882,15 @@ also reject mismatched results, a missing success flag, wrong main and a
 consumed grant. An early offline plugin load used a registry outside its
 object scope; the corrected contribution loads and serves both scenarios.
 Strict standalone typecheck, scoped lint and formatting passed.
+
+## ADR 0090 — Delegated declaration and positive settlement
+
+After building the agent, run `bash experiments/roam/test-inference.sh delegate`
+with `ROAM_MODULES`. A fresh listener uses pinned mTLS; only inference is
+stubbed. Also run `delegate settlement` (valid declaration followed by an
+invalid final response) and `delegate witness` (positive transcript, missing
+publication witness). All three passed. A failed submission cannot be
+audited as if answered: verify the original successful tool result and final
+error from the authenticated conversation instead. Neither negative produced
+a readable outcome. The [real-model proof](roam-m7-physical.md#adr-0090--real-delegated-inference-phobos--artemis)
+used a separate isolated operator controller.

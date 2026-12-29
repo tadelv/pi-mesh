@@ -30,6 +30,12 @@ export async function makeDestination(
 ) {
   if (!destinationId || !peer || peer === destinationId)
     throw Error("Distinct pinned peers required");
+  const inference = probe.inference;
+  if (
+    inference &&
+    (script || recovery || probe.permission || probe.progress || probe.cost)
+  )
+    throw Error("Inference requires fresh isolated task");
   const requirePermission = probe.permission === true;
   let publication;
   let withdrawn = false,
@@ -93,6 +99,7 @@ export async function makeDestination(
           return true;
         },
         {
+          inference,
           progress: (target, phase) => {
             const current = progressGrant;
             if (
@@ -683,13 +690,17 @@ export async function makeDestination(
       consumed = true;
       await verifyTarget();
       const { promise, resolve, reject } = Promise.withResolvers();
-      const auditRoot = requirePermission
-        ? (fn) =>
-            host.server.host.root(
-              fn,
-              withAbortSignal(AbortSignal.timeout(65000), c),
-            )
-        : root;
+      const auditRoot =
+        requirePermission || inference
+          ? (fn) =>
+              host.server.host.root(
+                fn,
+                withAbortSignal(
+                  AbortSignal.timeout(inference ? 135000 : 65000),
+                  c,
+                ),
+              )
+          : root;
       observation = auditRoot(async (ctx) => {
         const fence = await ctx.get(Fence, {});
         if (withdrawn) return refuse();
@@ -815,6 +826,14 @@ export async function makeDestination(
             }
             return false;
           }
+          if (
+            inference &&
+            (evidence.outcome !== "input-required" ||
+              !evidence.modelSettled ||
+              evidence.queued !== "0" ||
+              (await inference.witnessed()) !== true)
+          )
+            return false;
           await probe.beforePublish?.();
           if (requirePermission) {
             if (evidence.outcome !== "completed" || !evidence.permission)
@@ -1029,7 +1048,7 @@ export async function verifyPrivateTarget(host) {
     if (
       current.main !== conversation ||
       current.model?.provider !== provider ||
-      current.model?.model !== "faux-1" ||
+      current.model?.model !== (host.inference ? "gemma4:12b" : "faux-1") ||
       current.model?.thinking !== "off" ||
       current.location?.machine !== machine ||
       current.location?.folder !== folder

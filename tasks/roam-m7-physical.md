@@ -366,3 +366,29 @@ the decoder now accepts only bounded valid metadata and never forwards the
 ID. No ambiguous send was repeated. This is a test-owner-authored local
 challenge, **not** a Mesh submission, live credential test or proof of task
 success. See [the boundary](../docs/research/roam-isolated-inference.md).
+
+## ADR 0090 — Real delegated inference, Phobos → Artemis
+
+A real stock Roam worker on Artemis received the fixed plugin-authored
+assignment under the exact disposable `roam.delegate` permit. It used the
+same isolated local weights and two model POSTs as ADR 0089. No substitute
+script. The Artemis trial agent additionally admitted multicast discovery
+and its private mTLS port, not a plaintext LAN endpoint. The separate
+Ollama process remained local. No production service or grant changes.
+
+1. Loopback on Artemis: offline fixture first, then `h90/real.log`, attempt
+   `bcc664b1-cfee-4baf-a9cf-e157f0489c3d`, submission 8, authenticated
+   `input-required`, decision `01a2c0bf-3350-7751-82e9-bb401023e30f`.
+2. Physical `h90lan/lan1.log`: Phobos attempt
+   `01a2c0c0-6acd-71da-99ea-77d748a413c9`, Artemis session
+   `01a2c0c0-6c3e-71c6-99ae-09aa29d5a957`, submission 8. The only
+   declaration was a native call. Exact model settlement, zero queued,
+   one original input, one tool call and one final assistant reply.
+3. After the controller witnessed settlement and separately authorized a
+   read, Phobos reconciled with three fresh reads. One fixed follow-up to
+   the scripted origin, accepted; the packaged owner panel and destination
+   agreed on decision `01a2c0c0-997d-71c6-99ae-0a6369d2acea`. Both servers
+   restarted, evidence retained, no second start. Both processes exited 0.
+
+This used an explicit read trigger after settlement, not an unattended
+wait. No model decision was answered, and no arbitrary tools were offered.

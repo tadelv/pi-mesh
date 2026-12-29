@@ -32,6 +32,7 @@ import {
 import { inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { Local, model } from "./inference-fixture/contract.ts";
 import { nonce, mode } from "./inference-fixture/scenario.ts";
+import { leaveOut } from "./inference-host.mjs";
 import { body } from "./inference-fixture/codec.ts";
 const ctx = () => withAbortSignal(AbortSignal.timeout(15000), c);
 const simulated = process.env.M7_INFERENCE === "mock";
@@ -39,10 +40,10 @@ const fault = process.env.M7_FAULT;
 const final = mode === "text" ? nonce.toUpperCase() : "RECORDED";
 const phases = mode === "text" ? ["text"] : ["declare", "settle"];
 test(
-  `ADR 0089 ${simulated ? "offline" : "local Ollama"} ${mode}`,
+  `ADR ${mode === "delegate" ? "0090" : "0089"} ${simulated ? "offline" : "local Ollama"} ${mode}`,
   { timeout: 150000 },
   async (t) => {
-    assert.ok(["text", "declare"].includes(mode));
+    assert.ok(["text", "declare", "delegate"].includes(mode));
     assert.match(nonce, /^[a-f0-9]{12}$/);
     const received = [];
     if (simulated) {
@@ -96,28 +97,104 @@ test(
       await once(stub, "listening");
       t.after(() => stub.close());
     } else assert.equal(process.env.M7_INFERENCE, "private-local");
+    if (mode === "delegate") {
+      const { inference } = await import("./inference-host.mjs");
+      const { makeDestination } =
+        await import("./fence-fixture/destination.mjs");
+      const { agent, connect, verifiedOutcome } =
+        await import("./fence-fixture/transport.mjs");
+      const caller = randomUUID(),
+        destinationId = randomUUID(),
+        tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
+      let audit;
+      const dest = await makeDestination(
+        t,
+        { peer: caller, destinationId, ...tuple },
+        undefined,
+        undefined,
+        {
+          inference:
+            fault === "witness"
+              ? { ...inference, witnessed: async () => false }
+              : inference,
+          audited: (e) => {
+            audit = e;
+          },
+        },
+      );
+      const { receipt, peer, options } = await connect(
+        t,
+        caller,
+        destinationId,
+        dest,
+        tuple,
+      );
+      const published = await dest.observed();
+      assert.deepEqual(received, simulated ? phases : []);
+      const { server, session, conversation } = dest.host;
+      const client = await server.client(await owner(server, ctx()), ctx());
+      const page = await client.root(
+        async (read) =>
+          withTicks(
+            await read.get(AgentConversation, { session, conversation }),
+            "read",
+          ).entries({ order: "ascending", limit: 20 }, read),
+        ctx(),
+      );
+      assert.equal(page.more, false);
+      const inputs = page.items.filter((e) => inputAuthor(e));
+      assert.equal(inputs.length, 1);
+      assert.equal(inputAuthor(inputs[0]).plugin, "mesh.fence-fixture");
+      const messages = page.items
+        .flatMap((e) => e.model ?? [])
+        .filter((m) => m.role !== "system");
+      assert.deepEqual(
+        messages.map((m) => m.role),
+        ["user", "assistant", "toolResult", "assistant"],
+      );
+      const call = messages[1].content[0];
+      assert.equal(call.name, "report_attempt");
+      assert.equal(call.arguments.kind, "input-required");
+      assert.equal(messages[2].toolCallId, call.id);
+      assert.equal(messages[2].isError, false);
+      assert.equal(
+        messages[3].stopReason,
+        fault === "settlement" ? "error" : "stop",
+      );
+      assert.equal(await inference.witnessed(), true);
+      if (fault !== "settlement") {
+        assert.equal(audit.submissionId, receipt.submission_id);
+        assert.equal(audit.plugin, "mesh.fence-fixture");
+        assert.equal(audit.inputs, "1");
+        assert.equal(audit.answers, "2");
+        assert.equal(audit.queued, "0");
+      }
+      assert.equal(
+        published,
+        !fault,
+        "an isolated declaration requires settlement and independent witnesses",
+      );
+      dest.allowRead(caller, receipt);
+      const read = () =>
+        agent.sendSkill(peer, "roam.outcome", receipt, options);
+      if (fault) await assert.rejects(read(), { code: -32004 });
+      else {
+        assert.equal(audit.modelSettled, true);
+        const report = verifiedOutcome(await read(), receipt);
+        assert.equal(report.outcome.kind, "input-required");
+        assert.equal(report.revision, 1);
+        t.diagnostic(
+          `Verified delegation ${tuple.attempt_id}, submission ${receipt.submission_id}, decision ${report.outcome.request_id}`,
+        );
+      }
+      assert.deepEqual(dest.host.starts, [dest.host.session]);
+      assert.deepEqual(dest.host.server.errors, []);
+      return;
+    }
     const server = await testServer(
       {
         plugins: [resolve("inference-fixture")],
-        leaveOut: [
-          "prompt",
-          "mcp",
-          "tools",
-          "terminals",
-          "model-tools",
-          "subagents",
-          "ssh",
-          "radius",
-          "backup",
-          "agent-to-agent",
-          "shell-env",
-          "ports",
-          "git",
-          "vcs",
-          "files",
-          "public-address",
-          "host-bridge",
-        ],
+        leaveOut,
         recording: "none",
       },
       ctx(),

@@ -588,6 +588,15 @@ export default defineFacet((host) => {
                 .join(",") === "assistant,user";
             return {
               outcome,
+              ...(outcome === "input-required" &&
+              answer?.role === "assistant" &&
+              answer.model === "gemma4:12b" &&
+              answer.stopReason === "stop" &&
+              answer.content.length === 1 &&
+              answer.content[0]?.type === "text" &&
+              answer.content[0].text === "RECORDED"
+                ? { modelSettled: true }
+                : {}),
               ...(reportFree ? { reportFree: true } : {}),
               // Test witness only. Match both successful calls to durable results;
               // never promote a sequence of declarations to a revision.

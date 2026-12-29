@@ -67,7 +67,7 @@ export async function makeHost(
   authority,
   script,
   seal,
-  { idleMs = 30000, packagedStore, review, progress, cost } = {},
+  { idleMs = 30000, packagedStore, review, progress, cost, inference } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "fence-"));
   let runtime;
@@ -106,7 +106,7 @@ export async function makeHost(
   );
   const storeDir = packagedStore ?? (await storeOnly(t));
   runtime = await openRuntime(
-    { dir, storeDir },
+    { dir, storeDir, inference },
     authority,
     seal,
     idleMs,
@@ -133,15 +133,17 @@ export async function makeHost(
       )
     ).workspace;
   });
-  const provider = await testModelProvider(
-    server,
-    {
-      workspace: project,
-      by: admin,
-      script: script ?? ["One verified answer", "Unexpected second answer"],
-    },
-    c,
-  );
+  const provider = inference
+    ? await inference.create(server, admin, project)
+    : await testModelProvider(
+        server,
+        {
+          workspace: project,
+          by: admin,
+          script: script ?? ["One verified answer", "Unexpected second answer"],
+        },
+        c,
+      );
   const machine = await root(async (ctx) =>
     until(
       (await ctx.get(OneThing, { kind: ThisDevice.name })).thing,
@@ -165,7 +167,7 @@ export async function makeHost(
               location: { kind: "folder", location: { machine, folder } },
               model: {
                 provider,
-                model: ids.model("faux-1"),
+                model: ids.model(inference ? "gemma4:12b" : "faux-1"),
                 thinking: "off",
               },
             },
@@ -188,6 +190,7 @@ export async function makeHost(
     machine,
     folder,
     provider,
+    inference: !!inference,
     inspect,
     paths: { dir, storeDir, dataDir: server.dataDir },
   };
@@ -297,7 +300,7 @@ function inspectSession(session) {
   return inspect;
 }
 async function openRuntime(
-  { dir, storeDir, dataDir },
+  { dir, storeDir, dataDir, inference },
   authority,
   seal,
   idleMs = 30000,
@@ -355,7 +358,8 @@ async function openRuntime(
     {
       ...(dataDir ? { dataDir } : {}),
       facets: [{ name: "test.fence-probe", facet }],
-      plugins: [TEST_MODEL_PROVIDER, dir, storeDir],
+      plugins: [inference?.plugin ?? TEST_MODEL_PROVIDER, dir, storeDir],
+      ...(inference ? { leaveOut: inference.leaveOut, recording: "none" } : {}),
       idleMs,
     },
     c,

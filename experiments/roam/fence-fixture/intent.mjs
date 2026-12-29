@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global AbortSignal */
+import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 import { attemptsForOrigin } from "../mesh-plugin/attempts.ts";
 import { Fence, Placement } from "./contract.ts";
 import { verifyPrivateTarget } from "./destination.mjs";
-import { watchContinuation } from "./reconcile.ts";
+import { reconcile, watchContinuation } from "./reconcile.ts";
 import {
   agent,
   delegationAcceptance,
@@ -25,9 +26,14 @@ export function stagedIntent(
   caller,
   link,
   permissions,
-  budgetMs = 15000,
+  budgetMs = permissions.scheduled === true ? 28000 : 15000,
 ) {
-  if (!Number.isSafeInteger(budgetMs) || budgetMs < 1 || budgetMs > 15000)
+  const scheduled = permissions.scheduled === true;
+  if (
+    !Number.isSafeInteger(budgetMs) ||
+    budgetMs < 1 ||
+    budgetMs > (scheduled ? 28000 : 15000)
+  )
     throw RangeError("Invalid intent deadline");
   const { session, conversation } = origin;
   const scope = { originSessionId: session, conversationId: conversation };
@@ -89,7 +95,7 @@ export function stagedIntent(
       if (!active() || remaining < 1) throw Error("Intent expired");
       return {
         ...options,
-        timeoutMs: Math.min(remaining, options.timeoutMs ?? 8000),
+        timeoutMs: Math.min(remaining, 8000, options.timeoutMs ?? 8000),
       };
     };
     if (!pinned() || !matches(attempt) || !execution()) return "denied";
@@ -142,15 +148,21 @@ export function stagedIntent(
         Object.entries(receipt).some(([k, v]) => target[k] !== v)
       )
         return;
-      const report = verifiedOutcome(
-        await agent.sendSkill(
-          peer,
-          "roam.outcome",
-          { ...receipt },
-          requestOptions(),
-        ),
-        receipt,
-      );
+      let report;
+      try {
+        report = verifiedOutcome(
+          await agent.sendSkill(
+            peer,
+            "roam.outcome",
+            { ...receipt },
+            requestOptions(),
+          ),
+          receipt,
+        );
+      } catch (error) {
+        if (!scheduled) throw error;
+        return;
+      }
       if (!observe()) return;
       const { kind } = report.outcome;
       return {
@@ -225,6 +237,30 @@ export function stagedIntent(
       });
     };
     if (!observe()) return "bound";
+    if (scheduled) {
+      // Never arm the remote wait in this profile, including when a sample misses.
+      const due = performance.now() + 18000;
+      try {
+        while (performance.now() < due)
+          await delay(Math.ceil(due - performance.now()), undefined, {
+            signal,
+          });
+      } catch {
+        return "closed";
+      }
+      if (!observe()) return "closed";
+      return use(async (store) => {
+        const page = await store.list();
+        if (
+          !observe() ||
+          page.next !== undefined ||
+          page.rows.length !== 1 ||
+          !matches(page.rows[0])
+        )
+          return "closed";
+        return reconcile(store, scope, read, eligible, place, observe, ref);
+      });
+    }
     return observeOnce(
       { peer, options: requestOptions() },
       binding,

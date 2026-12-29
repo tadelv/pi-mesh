@@ -79,9 +79,10 @@ snapshot agreed with the durable dispatcher after physical cold restarts for
 both accepted and unknown deliveries. Both preauthorized confirmation choices passed on the LAN.
 Exact held-confirmation evidence now has an isolated independent read grant
 (ADRs 0064–0065). A separately enabled one-shot mTLS wait now detects one
-committed outcome without polling in isolation (ADRs 0071–0072). No general
-scheduler, decision discovery or human approval
-acceptance yet.
+committed outcome without polling in isolation (ADRs 0071–0072). [A native owner Inbox start](roam-m7-physical.md#adr-0091--native-start-to-unattended-real-model-notice)
+also led to one real local-model decision and automatic notice across the
+LAN. A fixed scheduled read was selected instead of the short wait. No
+general scheduler, decision discovery or personal approval trial yet.
 
 ### Alongside M7 — Roam Overseer pane
 

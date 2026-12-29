@@ -9,7 +9,7 @@ fault=${2:-}
 case "$fault" in
   '') ;;
   settlement) [[ $mode == declare || $mode == delegate ]] ;;
-  witness) [[ $mode == delegate ]] ;;
+  scheduled|scheduled-passive|scheduled-late|scheduled-revoked|witness) [[ $mode == delegate ]] ;;
   input|other|extra|redirect|oversize) [[ $mode == declare ]] ;;
   *) exit 2 ;;
 esac
@@ -21,7 +21,7 @@ if [[ $mode = delegate ]];then
  cp experiments/roam/mesh-plugin/{attempts.ts,plugin.ts,plugin.json,package.json} "$scratch/mesh-plugin/"
  cp -R experiments/roam/fence-fixture "$scratch/"
 fi
-cp -R experiments/roam/{inference-fixture,inference-host.mjs,inference.test.mjs} "$scratch/"
+cp -R experiments/roam/{inference-fixture,inference-host.mjs,inference-scheduled.mjs,inference.test.mjs} "$scratch/"
 ln -s "$ROAM_MODULES" "$scratch/node_modules"
 cd "$scratch"; mkdir tmp home witness
 printf '{"type":"module"}\n' > package.json

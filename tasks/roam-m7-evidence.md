@@ -894,3 +894,14 @@ audited as if answered: verify the original successful tool result and final
 error from the authenticated conversation instead. Neither negative produced
 a readable outcome. The [real-model proof](roam-m7-physical.md#adr-0090--real-delegated-inference-phobos--artemis)
 used a separate isolated operator controller.
+
+## ADR 0091 — Scheduled sample
+
+`bash experiments/roam/test-inference.sh delegate scheduled` and the variants
+`scheduled-late`, `scheduled-passive`, `scheduled-revoked` each ran a real
+18-second window with a stub only for inference. One delivery vs none for
+all three controls. First read no earlier than 18 seconds; 3/1/1/0 reads,
+no waits, one dispatch each. Release late publication after the sample;
+confirm the real declaration ultimately published. Reopening the intent
+cannot recover it or repeat dispatch. The ordinary stock delegation suite
+passed 132/132 before the scheduled option was introduced.

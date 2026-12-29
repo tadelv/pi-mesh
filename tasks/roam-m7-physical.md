@@ -392,3 +392,21 @@ Ollama process remained local. No production service or grant changes.
 
 This used an explicit read trigger after settlement, not an unattended
 wait. No model decision was answered, and no arbitrary tools were offered.
+
+## ADR 0091 — Native start to unattended real-model notice
+
+`h91/unattended.log`: Phobos Chromium answered synthetic owner start question
+`01a2c0c3-eaf0-7307-b903-36e78a7d2772`. The controller then waited for the
+origin result, **without** asking Artemis about readiness, reading a log,
+forwarding an outcome or issuing another start. Authenticated placement for
+attempt `01a2c0c3-e220-7307-b903-36a4fc00eda2` admitted one plugin input on
+Artemis, submission 8. Two private local model POSTs and one successful
+`report_attempt` call with exact final settlement. No queued inputs.
+
+First read 18,070.96 ms after destination acceptance. One dispatch, zero
+`roam.awaitOutcome`, three fresh reads in one reconciliation. The original
+Phobos scripted conversation accepted one fixed follow-up. Packaged owner
+snapshot and subsequent independent destination audit agreed on decision
+`01a2c0c4-1244-7270-ad9a-a95d38a40442`. Both restarted; destination asleep,
+then fenced; exits 0/0. Neither a real human approval nor a decision answer.
+SSH staged the disposable fixtures and collected assertions, not Mesh traffic.

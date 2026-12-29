@@ -47,7 +47,9 @@ export async function inboxIntent(
   )
     throw Error("Invalid staged intent");
   const live = () => origin.server === server && !cancel.aborted;
+  const scheduled = permissions.scheduled === true;
   const coordinator = stagedIntent(origin, { ...attempt }, caller, link, {
+    scheduled,
     execute: () => live() && permissions.execute() === true,
     observe: () => live() && permissions.observe() === true,
     continue: () => live() && permissions.continue() === true,
@@ -56,7 +58,7 @@ export async function inboxIntent(
     origin,
     cancel,
     lasts,
-    `${assignment} From ${caller}, session ${session}, main ${conversation}, to ${peerId}. Delegation ${delegationId}, attempt ${attemptId}. Follow-up: ${continuation}.`,
+    `${assignment} From ${caller}, session ${session}, main ${conversation}, to ${peerId}. Delegation ${delegationId}, attempt ${attemptId}. Follow-up: ${continuation}.${scheduled ? " One observation scheduled after 18 seconds." : ""}`,
     startChoice,
     refuseChoice,
     () => coordinator.start(cancel),

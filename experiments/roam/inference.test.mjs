@@ -97,6 +97,14 @@ test(
       await once(stub, "listening");
       t.after(() => stub.close());
     } else assert.equal(process.env.M7_INFERENCE, "private-local");
+    if (fault?.startsWith("scheduled")) {
+      assert.equal(simulated, true);
+      await (
+        await import("./inference-scheduled.mjs")
+      ).scheduledTrial(t, fault);
+      assert.deepEqual(received, phases);
+      return;
+    }
     if (mode === "delegate") {
       const { inference } = await import("./inference-host.mjs");
       const { makeDestination } =

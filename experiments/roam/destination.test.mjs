@@ -160,13 +160,26 @@ for (const mode of ["allowed", "revoked", "withdrawn"])
 
 const declare = (kind) =>
   `\u0001call report_attempt ${JSON.stringify({ kind })}`;
-for (const [label, script, expected] of [
+for (const [label, script, expected, competing] of [
   ["text-only decision", ["input-required"], null],
   ["false success", ["Work completed"], null],
   [
     "contradictory claims",
     [declare("failed"), declare("completed"), "done"],
     null,
+    "failed,completed",
+  ],
+  [
+    "repeated decision",
+    [declare("input-required"), declare("input-required"), "done"],
+    null,
+    "input-required,input-required",
+  ],
+  [
+    "decision then terminal claim",
+    [declare("input-required"), declare("completed"), "done"],
+    null,
+    "input-required,completed",
   ],
   [
     "reported completion",
@@ -181,13 +194,39 @@ for (const [label, script, expected] of [
       t,
       { peer, destinationId, ...tuple },
       script,
+      undefined,
+      {
+        audited: (value) => {
+          audit = value;
+        },
+      },
     );
+    let audit;
     const receipt = await destination.place(peer, tuple, () => {});
     assert.equal(
       await destination.observed(),
       expected !== null,
       "only a single explicit report is actionable",
     );
+    if (competing) {
+      assert.equal(
+        audit?.submissionId,
+        receipt.submission_id,
+        "both declarations settled on the accepted input",
+      );
+      assert.equal(
+        audit?.competingReports,
+        competing,
+        "both scripted reports ran successfully with distinct durable results",
+      );
+      assert.equal(audit.inputs, "1");
+      assert.equal(audit.answers, "3");
+      assert.equal(
+        audit.outcome,
+        "unknown",
+        "competing claims cannot establish revisions",
+      );
+    }
     const result = await destination.read(
       peer,
       tuple,

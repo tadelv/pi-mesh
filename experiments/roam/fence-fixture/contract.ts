@@ -55,7 +55,7 @@ const turn = {
   conversation: ConversationKey,
 };
 export const Placement = fixture.remote("placement", {
-  version: 3,
+  version: 4,
   state: { held: nullable(obj(turn)) },
   ticks: { read: { gives: ["held"] } },
   params: { session: SessionId },
@@ -99,6 +99,7 @@ export const Placement = fixture.remote("placement", {
       obj({ conversation: ConversationKey }),
       obj({
         outcome: str(),
+        competingReports: opt(str()),
         confirmed: opt(str()),
         marker: opt(str()),
         queued: str(),

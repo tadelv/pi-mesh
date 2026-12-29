@@ -551,3 +551,14 @@ The attempted Artemis implementation assignment was refused with `-32104`
 (maximum concurrent jobs). No retry, job termination or capacity change. The
 implementation and tests ran locally on Phobos. An empty visible inventory
 was not evidence of unused execution capacity.
+
+## ADR 0051 — competing decisions in one settled submission
+
+The original worker now witnesses two distinct successful report tool results
+on the exact settled submission. Two input requests, an input request followed
+by completion, and failure followed by completion all yield **no projection**.
+The witness stays in the test fixture; it is not an outcome or a remote API.
+A scratch last-declaration-wins mutation failed both new cases at `only a
+single explicit report is actionable`; a single valid completion still passed.
+All 72 isolated cases passed. Positive repeated revisions still require
+independently authorized, independently settled evidence under a new ADR.

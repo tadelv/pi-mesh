@@ -419,6 +419,21 @@ export default defineFacet((host) => {
                 : undefined;
             return {
               outcome,
+              // Test witness only. Match both successful calls to durable results;
+              // never promote a sequence of declarations to a revision.
+              ...(reports.length === 2 &&
+              new Set(reports.map((r) => r.id)).size === 2 &&
+              result.length === 2 &&
+              reports.every(({ id }) =>
+                result.some(
+                  (m) =>
+                    m.toolCallId === id &&
+                    m.toolName === "report_attempt" &&
+                    !m.isError,
+                ),
+              )
+                ? { competingReports: reports.map((r) => r.kind).join(",") }
+                : {}),
               ...(confirmed && confirmation
                 ? {
                     confirmed: confirmation.handle,

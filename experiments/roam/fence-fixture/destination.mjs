@@ -595,6 +595,7 @@ export async function makeDestination(
           resolve({ ...accepted });
           // Retain original demand only; no status read can start a worker.
           const evidence = await placement.audit({ conversation }, ctx);
+          probe.audited?.({ ...evidence });
           if (
             confirmationReceipt &&
             evidence.text === "Report the isolated test decision." &&

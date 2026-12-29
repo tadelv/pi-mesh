@@ -2,6 +2,7 @@
 import type { Context } from "@earendil-works/pi-roam/v1";
 import {
   uuidv7,
+  type RequestId,
   untilAborted,
   allow,
   contribute,
@@ -26,11 +27,16 @@ import {
 import { SessionSpend } from "@earendil-works/pi-roam/v1/sessions";
 import {
   WorkerRuntime,
+  hook,
+  ToolTask,
+  RequestSettled,
+  raiseAsAgents,
+  withRequestInvocation,
   defineExtension,
   InboxDoc,
 } from "@earendil-works/pi-roam/v1/worker";
 import { sessionTotal } from "./cost.ts";
-import { Claim, Placement, fixture } from "./contract.ts";
+import { Claim, Placement, fixture, PublishApproval } from "./contract.ts";
 
 // Disposable single-start worker only. Failed or uncertain placement consumes
 // the right to try; the stock harness is never called to recover the result.
@@ -142,11 +148,84 @@ export default defineFacet((host) => {
   let applySteer: ((turn: Turn, ctx: Context) => Promise<string>) | undefined;
   let admitted: number | undefined;
   let busyOrigin: number | undefined;
+  let permissionTask: string | undefined;
+  let raising = false;
+  let approval:
+    | { request: RequestId; call: string; ready: boolean; used: boolean }
+    | undefined;
   const reports: { id: string; kind: string }[] = [];
   contribute(host, fixture.id("reporter"), (part) => {
     part.contribute(HarnessPlugins, [
       defineExtension({
         name: fixture.id("report"),
+        hooks: [
+          hook(ToolTask, {
+            beforeTool: async (call, api, context) => {
+              if (!permissionTask || call.name !== "report_attempt") return;
+              const block = { block: "Isolated completion not approved" };
+              if (
+                api.conversationId !== admitted ||
+                call.arguments.kind !== "completed" ||
+                approval?.used
+              )
+                return block;
+              const memo = fixture.id("permission");
+              const known = await api.memo<{ request: RequestId }>(
+                memo,
+                context,
+              );
+              if (known) {
+                if (
+                  !approval ||
+                  approval.request !== known.request ||
+                  approval.call !== call.id
+                )
+                  return block;
+                const settled = await api.readSignal(
+                  RequestSettled,
+                  known.request,
+                  context,
+                );
+                if (settled?.kind !== "value")
+                  return {
+                    sleep: { signals: [RequestSettled.key(known.request)] },
+                  };
+                const { status, result } = settled.value;
+                if (
+                  status !== "resolved" ||
+                  !result ||
+                  typeof result !== "object" ||
+                  !("allow" in result) ||
+                  result.allow !== true
+                )
+                  return block;
+                approval.ready = true;
+                return;
+              }
+              if (approval || raising) return block;
+              raising = true;
+              const { request, status } = await raiseAsAgents(
+                PublishApproval,
+                {
+                  input: { attempt: permissionTask },
+                  why: "No external action. Allow this completion declaration only.",
+                },
+                withRequestInvocation(
+                  {
+                    conversationId: api.conversationId,
+                    callId: call.id,
+                    taskId: api.taskId,
+                  },
+                  context,
+                ),
+              );
+              if (status !== "open") return block;
+              approval = { request, call: call.id, ready: false, used: false };
+              await api.memo(memo, { request }, context);
+              return { sleep: { signals: [RequestSettled.key(request)] } };
+            },
+          }),
+        ],
         tools: [
           {
             ...{ direct: true, scope: "main" },
@@ -266,6 +345,16 @@ export default defineFacet((host) => {
                 api.caller !== "model"
               )
                 throw forbidden("Not this task");
+              if (permissionTask) {
+                if (
+                  !approval?.ready ||
+                  approval.used ||
+                  approval.call !== api.callId ||
+                  kind !== "completed"
+                )
+                  throw forbidden("Not approved");
+                approval.used = true;
+              }
               reports.push({ id: api.callId, kind });
               return {
                 output: [{ type: "text", text: "Recorded declaration" }],
@@ -515,6 +604,12 @@ export default defineFacet((host) => {
               )
                 ? { competingReports: reports.map((r) => r.kind).join(",") }
                 : {}),
+              ...(approval?.used
+                ? {
+                    permission: approval.request,
+                    permissionCall: approval.call,
+                  }
+                : {}),
               ...(confirmed && confirmation
                 ? {
                     confirmed: confirmation.handle,
@@ -548,7 +643,11 @@ export default defineFacet((host) => {
             throw forbidden("No current conversation");
           const claim = await ctx.get(Claim, { session });
           const admission = await claim.consume({ conversation, attempt }, ctx);
-          const grant = admission === "cost-task" ? "task" : admission;
+          if (admission === "permission-task") permissionTask = attempt;
+          const grant =
+            admission === "cost-task" || admission === "permission-task"
+              ? "task"
+              : admission;
           if (grant === "denied") throw forbidden("Attempt not permitted");
 
           sendCost = admission === "cost-task";

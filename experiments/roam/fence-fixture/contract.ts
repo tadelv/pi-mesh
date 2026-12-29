@@ -2,6 +2,7 @@
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   type Static,
+  participant,
   bool,
   num,
   nullable,
@@ -29,13 +30,15 @@ type StopGrant = (request: Static<typeof stopRequest>) => boolean;
 export const Seal = fixture.registry<StopGrant, StopGrant | undefined>("seal", {
   version: 1,
 });
+const publicationRef = obj({ ...bound, kind: str() });
 type ReviewCheck = {
+  publication?: (ref: Static<typeof publicationRef>) => boolean;
   check: (request: Static<typeof stopRequest>) => boolean;
   invalidate: () => void;
 };
 export const Review = fixture.registry<ReviewCheck, ReviewCheck | undefined>(
   "review",
-  { version: 1 },
+  { version: 2 },
 );
 const predecessor = { ...bound, decision: str(), requestId: str() };
 const progress = obj(predecessor);
@@ -85,7 +88,7 @@ const turn = {
   conversation: ConversationKey,
 };
 export const Placement = fixture.remote("placement", {
-  version: 8,
+  version: 9,
   state: { held: nullable(obj(turn)) },
   ticks: { read: { gives: ["held"] } },
   params: { session: SessionId },
@@ -142,6 +145,8 @@ export const Placement = fixture.remote("placement", {
         outcome: str(),
         reportFree: opt(bool()),
         competingReports: opt(str()),
+        permission: opt(str()),
+        permissionCall: opt(str()),
         confirmed: opt(str()),
         marker: opt(str()),
         queued: str(),
@@ -175,9 +180,10 @@ const Assignment = oneOf(
   "decision-origin",
   "progress-task",
   "cost-task",
+  "permission-task",
 );
 export const Claim = fixture.remote("claim", {
-  version: 5,
+  version: 6,
   params: { session: SessionId },
   hostAddress: () => Server(),
   admission: obj({}),
@@ -201,7 +207,22 @@ export const Claim = fixture.remote("claim", {
 
 // The isolated operator fixture supplies this server-local authority.
 export const Authority = fixture.local("authority", {
-  version: 4,
+  version: 5,
   params: {},
   members: { check: method(obj(reference), Assignment) },
+});
+
+export const PublishApproval = fixture.request("publish", {
+  version: 1,
+  input: obj({ attempt: reference.attempt }),
+  answer: obj({ allow: bool() }),
+  answeredBy: { atLeast: participant },
+  raisedBy: "agents",
+  workerRaise: true,
+  notice: false,
+  lasts: 45000,
+  title: "Isolated completion",
+  describe: ({ attempt }) =>
+    `Allow the isolated worker to declare completion for attempt ${attempt}?`,
+  waiting: "Waiting for publication approval",
 });

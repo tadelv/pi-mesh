@@ -78,7 +78,13 @@ export async function makeHost(
       await rm(dir, { recursive: true, force: true });
     }
   });
-  for (const name of ["server.ts", "contract.ts", "worker.ts", "cost.ts"])
+  for (const name of [
+    "server.ts",
+    "contract.ts",
+    "worker.ts",
+    "cost.ts",
+    "web.ts",
+  ])
     await copyFile(new URL(`./${name}`, import.meta.url), join(dir, name));
   await writeFile(
     join(dir, "plugin.json"),

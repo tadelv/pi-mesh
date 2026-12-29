@@ -20,6 +20,7 @@ import {
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   WorkerRunnerWraps,
+  serveRequestTypes,
   ServerRuntime,
 } from "@earendil-works/pi-roam/v1/server";
 import {
@@ -28,6 +29,7 @@ import {
   Review,
   Seal,
   Authority,
+  PublishApproval,
   Claim,
   Fence,
   fixture,
@@ -93,7 +95,8 @@ const validId = (value: string) =>
 const key = { slot: "only" };
 export default defineFacet((host) => {
   let permit: { session: SessionId; deadline: number } | undefined;
-  let sealed = false;
+  let sealed = false,
+    permissionRequired = false;
   let progressWorker: unknown, costWorker: unknown;
   let claim:
     | {
@@ -208,6 +211,7 @@ export default defineFacet((host) => {
             return "cost-task";
           }
           if (allowed === "cost-task") return "denied";
+          if (allowed === "permission-task") permissionRequired = true;
           if (allowed === "progress-task") progressWorker = ctx.incarnation;
           if (allowed === "busy-origin" || allowed === "decision-origin")
             original = { ...current, worker: ctx.incarnation };
@@ -225,6 +229,7 @@ export default defineFacet((host) => {
     },
   );
   contribute(host, fixture.id("worker-fence"), (self) => {
+    serveRequestTypes(self, [PublishApproval]);
     self.contribute(WorkerRunnerWraps, (inner) => ({
       start: async (address, context) => {
         if (
@@ -556,6 +561,9 @@ export default defineFacet((host) => {
             target?.conversation !== ref.conversation ||
             (await tx.get(reports, key))
           )
+            return false;
+          const authorize = review.value?.publication;
+          if ((permissionRequired || authorize) && authorize?.(ref) !== true)
             return false;
           // Any in-flight review must fail closed even if commit later fails.
           review.value?.invalidate();

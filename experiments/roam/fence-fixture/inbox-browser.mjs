@@ -50,16 +50,27 @@ export async function choose(
       `document.querySelector('[data-coding-inbox-detail="${request}"]')?.textContent.includes('${attempt}')`,
     );
     const detail = `[data-coding-inbox-detail="${request}"]`;
-    const radio = await page.evaluate(
-      `(()=>{const radios=Array.from(document.querySelector('${detail}').querySelectorAll('input[type=radio]'));return radios.map(n=>[n.value, ...Array.from(n.labels,l=>l.textContent.trim())]);})()`,
-    );
-    assert.equal(radio.length, 2);
-    const choice = radio.findIndex((values) => values.includes(affirmative));
-    assert.notEqual(choice, -1, JSON.stringify(radio));
-    await page.evaluate(
-      `document.querySelector('${detail}').querySelectorAll('input[type=radio]')[${choice}].click()`,
-    );
-    await page.click(`${detail} button[type=submit]`);
+    if (typeof affirmative === "boolean") {
+      const answer = affirmative ? "Yes" : "No";
+      assert.equal(
+        await page.evaluate(
+          `(()=>{const buttons=Array.from(document.querySelectorAll('${detail} button')).filter(n=>n.textContent.trim()==='${answer}'&&!n.disabled);if(buttons.length===1)buttons[0].click();return buttons.length})()`,
+        ),
+        1,
+        "exact stock boolean choice",
+      );
+    } else {
+      const radio = await page.evaluate(
+        `(()=>{const radios=Array.from(document.querySelector('${detail}').querySelectorAll('input[type=radio]'));return radios.map(n=>[n.value, ...Array.from(n.labels,l=>l.textContent.trim())]);})()`,
+      );
+      assert.equal(radio.length, 2);
+      const choice = radio.findIndex((values) => values.includes(affirmative));
+      assert.notEqual(choice, -1, JSON.stringify(radio));
+      await page.evaluate(
+        `document.querySelector('${detail}').querySelectorAll('input[type=radio]')[${choice}].click()`,
+      );
+      await page.click(`${detail} button[type=submit]`);
+    }
     await page.wait(
       `!document.querySelector('[data-coding-inbox-row="${request}"]')`,
     );

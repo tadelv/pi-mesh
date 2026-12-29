@@ -3,12 +3,20 @@
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { until, Workspace, withAbortSignal } from "@earendil-works/pi-roam/v1";
+import { owner } from "@earendil-works/pi-roam/v1/testing";
+import { RequestOutcomeOf } from "@earendil-works/pi-roam/v1/server";
+import {
+  BACKGROUND_CONTEXT as c,
+  Request,
+  until,
+  Workspace,
+  withAbortSignal,
+} from "@earendil-works/pi-roam/v1";
 import {
   SessionWorkspace,
   SessionControl,
 } from "@earendil-works/pi-roam/v1/sessions";
-import { Fence, Placement, fixture } from "./contract.ts";
+import { Fence, Placement, fixture, PublishApproval } from "./contract.ts";
 import { makeHost, reopenHost, sessionAgent } from "./host.mjs";
 
 // ADR 0050. One immutable approval in one disposable installation, never a
@@ -22,6 +30,8 @@ export async function makeDestination(
 ) {
   if (!destinationId || !peer || peer === destinationId)
     throw Error("Distinct pinned peers required");
+  const requirePermission = probe.permission === true;
+  let publication;
   let withdrawn = false,
     consumed = false,
     check;
@@ -49,7 +59,11 @@ export async function makeDestination(
           await verifyTarget();
           if (withdrawn) return "denied";
           recheck();
-          return probe.progress ? "progress-task" : "task";
+          return requirePermission
+            ? "permission-task"
+            : probe.progress
+              ? "progress-task"
+              : "task";
         },
         script ?? [
           '\u0001call report_attempt {"kind":"input-required"}',
@@ -106,6 +120,28 @@ export async function makeDestination(
             return true;
           },
           review: {
+            ...(requirePermission
+              ? {
+                  publication: (target) => {
+                    const grant = publication;
+                    publication = undefined;
+                    if (
+                      !grant ||
+                      withdrawn ||
+                      consumedControl ||
+                      !grant.worker ||
+                      host.currentWorker(session) !== grant.worker ||
+                      target.kind !== "completed" ||
+                      target.delegation !== delegation_id ||
+                      target.submission !== accepted?.submission_id ||
+                      Object.entries(ref).some(([k, v]) => target[k] !== v)
+                    )
+                      return false;
+                    grant.recheck();
+                    return !withdrawn && !grant.signal.aborted;
+                  },
+                }
+              : {}),
             invalidate: () => {
               reviewGrant = undefined;
             },
@@ -135,6 +171,9 @@ export async function makeDestination(
         },
       );
   const { root, session, conversation } = host;
+  const approver = requirePermission
+    ? (await owner(host.server, c)).person
+    : undefined;
   const ref = { peer, session, conversation, attempt: attempt_id };
   const refuse = () => {
     throw Error("Destination approval unavailable");
@@ -644,7 +683,14 @@ export async function makeDestination(
       consumed = true;
       await verifyTarget();
       const { promise, resolve, reject } = Promise.withResolvers();
-      observation = root(async (ctx) => {
+      const auditRoot = requirePermission
+        ? (fn) =>
+            host.server.host.root(
+              fn,
+              withAbortSignal(AbortSignal.timeout(65000), c),
+            )
+        : root;
+      observation = auditRoot(async (ctx) => {
         const fence = await ctx.get(Fence, {});
         if (withdrawn) return refuse();
         recheck();
@@ -657,7 +703,7 @@ export async function makeDestination(
         try {
           const placement = await ctx.get(Placement, { session });
           const worker = host.currentWorker(session),
-            until = performance.now() + 4000;
+            routeDeadline = performance.now() + 4000;
           const receipt = await placement.place(
             { conversation, attempt: attempt_id },
             ctx,
@@ -687,7 +733,14 @@ export async function makeDestination(
             submission_id: receipt.submissionId,
           };
           const control = await ctx.get(SessionControl, { session });
-          route = { control, placement, ctx, recheck, worker, until };
+          route = {
+            control,
+            placement,
+            ctx,
+            recheck,
+            worker,
+            until: routeDeadline,
+          };
           resolve({ ...accepted });
           // Retain original demand only; no status read can start a worker.
           const evidence = await placement.audit({ conversation }, ctx);
@@ -763,6 +816,40 @@ export async function makeDestination(
             return false;
           }
           await probe.beforePublish?.();
+          if (requirePermission) {
+            if (evidence.outcome !== "completed" || !evidence.permission)
+              return false;
+            const admin = await owner(host.server, ctx);
+            if (admin.person !== approver) return false;
+            const client = await host.server.client(admin, ctx);
+            const view = await client.root(
+              async (read) =>
+                (
+                  await read.get(Request, { request: evidence.permission })
+                ).read({}, read),
+              ctx,
+            );
+            const auth = await until(
+              (
+                await ctx.get(RequestOutcomeOf, {
+                  request: evidence.permission,
+                })
+              ).outcome,
+              () => true,
+              ctx,
+            );
+            if (
+              !verifiedPublication(
+                { session, conversation, attempt: attempt_id, approver },
+                evidence,
+                view,
+                auth,
+              )
+            )
+              return false;
+            await verifyTarget();
+            publication = { worker, recheck, signal: ctx.abortSignal };
+          }
           if (withdrawn) return false;
           recheck();
           const published = await fence.publish(
@@ -877,6 +964,7 @@ export async function makeDestination(
           progressGrant.phase = "publish";
           return await fence.advance({ ...step, ...next }, bounded);
         } finally {
+          publication = undefined;
           progressGrant = undefined;
           progressWindow?.abort();
           route = undefined;
@@ -948,4 +1036,31 @@ export async function verifyPrivateTarget(host) {
     )
       return refuse();
   });
+}
+
+// ADR 0088: one authenticated request read plus the stored server resolution.
+export function verifiedPublication(
+  { session, conversation, attempt, approver },
+  evidence,
+  view,
+  auth,
+) {
+  return (
+    !!approver &&
+    !!evidence.permissionCall &&
+    !!evidence.permission &&
+    view?.request === evidence.permission &&
+    view.type === PublishApproval.name &&
+    view.workspace === session &&
+    view.input?.attempt === attempt &&
+    view.conversation?.session === session &&
+    view.conversation.key === conversation &&
+    view.conversation.toolCall === evidence.permissionCall &&
+    auth?.kind === "resolved" &&
+    auth.request === evidence.permission &&
+    auth.answers.length === 1 &&
+    auth.answers[0].person === approver &&
+    auth.answers[0].answer?.allow === true &&
+    auth.result?.allow === true
+  );
 }

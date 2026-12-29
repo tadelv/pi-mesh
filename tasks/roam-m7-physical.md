@@ -318,3 +318,24 @@ Artemis counted one stop, no remaining worker and a terminal fence before
 and after restart. Phobos retained the same completion history. Both exited
 0. This was an automated owner lifecycle on disposable hosts, not attended
 human approval, a live deployment or an answer to a held tool call.
+
+## ADR 0088 — Native worker permission on the destination
+
+Artemis delegated once per trial to a new disposable Phobos main. Its
+scripted model called `report_attempt` and the real Roam tool task parked.
+The request appeared only in the Phobos owner Inbox. Before answering,
+Artemis's authorized outcome read returned unavailable. Chromium answered
+on Phobos, not through Mesh. A separately initiated post-answer read found:
+
+- Yes (`h88/bound.log`), request `01a2c0ad-4e27-7713-aa2e-ab5b5531bfcb`:
+  the audited invocation matched the original main and stored owner answer;
+  Artemis recorded completion and one notification-only notice.
+- No (`h88/refused.log`), request `01a2c0ad-8cfd-77f5-bfc4-73f01c0e34bb`:
+  no authorized outcome, no notification. The refused tool did not turn
+  the scripted final text into success or failure.
+
+Each had one original input, one assistant tool call and one final answer,
+zero queued, one destination worker and no origin start. Both servers
+restarted; unchanged origin evidence, no second worker or dispatch. Both
+pairs exited 0. Earlier `allow.log` and `deny.log` predated the independent
+invocation check. No remote answer grant or unattended rearming demonstrated.

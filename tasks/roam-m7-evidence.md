@@ -845,3 +845,25 @@ even though the independent destination observed exit. No second stop.
 Removing the revision check, removing the final local permission check or
 inverting the stop choice each failed the dedicated stop assertion with
 `exit-confirmed` rather than `denied`.
+
+## ADR 0088 — Destination worker raises a stock permission
+
+`permission.test.mjs`: six focused cases passed including expiry after
+45 seconds. Both native boolean answers also passed in the `--inbox`
+Chromium run alongside start → stop. No extra input. The original owner
+must approve the invocation **and** the destination must still permit
+publication. No, decline, withdrawal, changed privacy at the publication
+barrier and actual expiry left the exact accepted slot without a report.
+
+The first positive exposed a duration variable shadowing Roam's `until`;
+rename restored the owner read. Independent review added the authenticated
+request/attempt/main/tool-call join and final synchronous guard. Removing
+the responder or tool-call comparison failed the wrong-person or substituted
+invocation clause. With the hook disabled, the executor independently
+refused; disabling that check too failed “unhooked executor cannot declare
+completion”. The initial expiry test hit the 30 s simulated discovery TTL.
+The corrected test separately requires stock `expired`, durable `absent`,
+and rejection of stale discovery, without extending either deadline.
+
+[Physical evidence](roam-m7-physical.md#adr-0088--native-worker-permission-on-the-destination).
+Final gate: 132 ordinary cases, 3 Chromium Inbox cases and workspace build, typecheck, lint, formatting, unit and browser gates all passed after the fixture readiness fix. Four credential-dependent Pi cases skipped in the isolated workspace.

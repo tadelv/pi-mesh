@@ -373,3 +373,14 @@ and Artemis (2/2 each, stock 1.12.0, separate disposable installations).
   retention, unattended deployment or M8 promotion. Native Coding's worker
   dependency on navigation is distinct from the owner-deferred ADR 0082
   recovery-after-Apply issue; neither gate has been relaxed.
+
+## ADR 0100 — snapshot lifetime, 29 Dec 2026
+
+The isolated reader now distinguishes stopping publication from retiring
+storage. `test-reading.sh` exercises both feature disablement and permanent
+removal of a newly created disposable session through stock Roam after
+restart. Each retired the pin, removed both the saved file (mode 0600) and
+a staged replacement, rejected another read and refused rearming. A second
+cleanup was harmless. Removing the stock `SessionRemoved` callback in a
+scratch run failed `retirement revokes even the in-memory pin`. This does
+not erase copies already delivered to a browser or enable live retention.

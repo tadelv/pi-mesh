@@ -28,7 +28,7 @@ import {
   SessionWorkspace,
 } from "@earendil-works/pi-roam/v1/sessions";
 import { Feed, History, type Page } from "./contract.ts";
-interface Pin {
+export interface Pin {
   path: string;
   digest: string;
   project: WorkspaceId;

@@ -475,3 +475,30 @@ and echoing the wrong prompt each failed its own clause. No runtime change.
 Recursive build, typecheck, lint, formatting, 914 workspace tests and all
 33 browser cases passed together in the isolated gate run (four real-Pi
 cases skipped). The separate 56-case stock run included the cancellation fix.
+
+## ADR 0070 — event-driven busy-to-idle handoff
+
+The ADR 0068 cases now bind a real `roam.delegate` receipt from a second
+scripted server over loopback mTLS. The destination commits an explicit
+completion and restarts. A separately granted observation verifies the
+binding and outcome while the original local worker holds its tool. The
+first reconciliation leaves a pending notice outside the inbox. A new
+passive `AgentKind.conversations` watch must attach at busy before the
+operator finishes the tool. There is no periodic reconciliation during the
+wait. A stock idle frame **and** independent original settlement permit
+one new pass, including fresh outcome, eligibility and release checks.
+
+- One origin worker, two distinct verified input/answer pairs, one accepted
+  notice. No destination wake or second delivery after restart.
+- Refusing the final one-use notice grant still leaves one original input,
+  an empty inbox and `unknown`. A lost read grant instead yields `-32004`
+  before reservation. Cancellation and lost read permission both preserve
+  the pending notice with zero handoffs, including across restart.
+- Suppressing the actual idle frame in a scratch copy left one pass, zero
+  handoffs and the same pending notice despite real settlement, then failed
+  the named stock-frame clause. Frame-level controls cover idle at attach,
+  unrelated changes, closure, failure, retirement and a lost main.
+
+This reacts to **local readiness for a known result**. It does not discover
+new remote outcomes. The initial trigger and grants remain explicit, and the
+one-writer fixture still excludes other inputs and changes of policy.

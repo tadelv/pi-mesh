@@ -129,6 +129,7 @@ async function drain(
   place: Parameters<typeof reconcile>[4],
   signal: AbortSignal,
   event?: AttemptRef,
+  readiness?: (scope: AttemptOrigin, signal: AbortSignal) => Promise<boolean>,
 ) {
   // Pin identifiers across the busy delay; the caller may reuse its event object.
   const scope = {
@@ -138,6 +139,7 @@ async function drain(
   const selected = event
     ? { delegationId: event.delegationId, attemptId: event.attemptId }
     : undefined;
+  if (readiness && !selected) return "unavailable";
   const deadline = performance.now() + 30_000;
   const active = () => !signal.aborted && performance.now() < deadline;
   for (let pass = 0; pass < 8; pass++) {
@@ -146,6 +148,36 @@ async function drain(
       reconcile(store, scope, read, eligible, place, active, selected),
     );
     if (result !== "busy") return result;
+    if (readiness) {
+      if (pass !== 0 || !active()) return "deferred";
+      const bound = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(
+          Math.max(1, Math.ceil(deadline - performance.now())),
+        ),
+      ]);
+      // Even if the independent settlement witness never replies, the
+      // origin-wide lock must not outlive this observation window.
+      let close!: () => void;
+      const closed = new Promise<false>((resolve) => {
+        close = () => resolve(false);
+      });
+      bound.addEventListener("abort", close, { once: true });
+      try {
+        if (
+          bound.aborted ||
+          !(await Promise.race([readiness({ ...scope }, bound), closed])) ||
+          bound.aborted
+        )
+          return signal.aborted ? "closed" : "deferred";
+      } catch (error) {
+        if (!bound.aborted) throw error;
+        return "closed";
+      } finally {
+        bound.removeEventListener("abort", close);
+      }
+      continue;
+    }
     if (pass === 7) break;
     try {
       await delay(Math.min(100 * 2 ** pass, 2000), undefined, { signal });

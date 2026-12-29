@@ -196,23 +196,71 @@ export async function reopenHost(
     inspect: inspectSession(session),
   };
 }
+async function sessionAgent(session, ctx) {
+  const things = await ctx.get(ThingsList, {
+    workspace: session,
+    kind: AgentKind.name,
+    from: "",
+  });
+  const { rows } = await until(
+    things.list,
+    (list) => list.rows.length > 0,
+    ctx,
+  );
+  assert.equal(rows.length, 1);
+  return ctx.get(AgentKind.contract, {
+    workspace: session,
+    thing: idOf(AgentKind, rows[0]),
+  });
+}
+
+// ADR 0070. Folded state changes, not a journal. Only an observed busy
+// main followed by that same main idle can release the bounded waiter.
+export async function busyEdge(watch, main, attached) {
+  const state = (value) =>
+    value.rows.find((r) => r.conversation === main)?.run.kind;
+  try {
+    if (state(watch.value) !== "busy") return false;
+    const edge = Promise.withResolvers();
+    watch.start(async (frame) => {
+      if (frame.kind !== "value" || frame.retired) return edge.resolve(false);
+      const current = state(frame.value);
+      if (current !== "busy") edge.resolve(current === "idle");
+    });
+    attached?.();
+    return await Promise.race([edge.promise, watch.closed.then(() => false)]);
+  } finally {
+    await watch.stop();
+  }
+}
+
+export async function waitForIdle(host, scope, worker, signal, attached) {
+  const { originSessionId: session, conversationId: main } = scope;
+  const current = () =>
+    !signal.aborted && worker && host.currentWorker(session) === worker;
+  if (session !== host.session || main !== host.conversation || !current())
+    return false;
+  return host.server.host.root(
+    async (ctx) => {
+      const agent = await sessionAgent(session, ctx);
+      if ((await until(agent.main, () => true, ctx)) !== main || !current())
+        return false;
+      const idle = await busyEdge(
+        await agent.conversations.watch(ctx),
+        main,
+        attached,
+      );
+      return (
+        idle && current() && (await until(agent.main, () => true, ctx)) === main
+      );
+    },
+    withAbortSignal(signal, c),
+  );
+}
+
 function inspectSession(session) {
   const inspect = async (ctx) => {
-    const things = await ctx.get(ThingsList, {
-      workspace: session,
-      kind: AgentKind.name,
-      from: "",
-    });
-    const { rows } = await until(
-      things.list,
-      (list) => list.rows.length > 0,
-      ctx,
-    );
-    assert.equal(rows.length, 1);
-    const agent = await ctx.get(AgentKind.contract, {
-      workspace: session,
-      thing: idOf(AgentKind, rows[0]),
-    });
+    const agent = await sessionAgent(session, ctx);
     const main = await until(agent.main, (value) => value !== null, ctx);
     const location = await until(agent.location, () => true, ctx);
     const model = await until(agent.model, () => true, ctx);

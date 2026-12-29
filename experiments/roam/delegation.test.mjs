@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/* global AbortController */
+/* global AbortController, AbortSignal */
 import { setTimeout as wait } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { makeHost } from "./fence-fixture/host.mjs";
+import { makeHost, busyEdge, waitForIdle } from "./fence-fixture/host.mjs";
 import { makeDestination } from "./fence-fixture/destination.mjs";
 import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
 import { reconcile, watchContinuation } from "./fence-fixture/reconcile.ts";
@@ -923,9 +923,14 @@ test(
   },
 );
 
-for (const permitted of [true, false])
+for (const [mode, permitted] of [
+  ["one verified notice", true],
+  ["notice grant denied", false],
+  ["cancelled subscription", false],
+  ["outcome withdrawn", false],
+])
   test(
-    `ADR 0068 real busy to ready: ${permitted ? "one verified notice" : "notice grant denied"}`,
+    `ADR 0068 real busy to ready: ${mode}`,
     { timeout: 20000 },
     async (t) => {
       const peer = randomUUID(),
@@ -961,18 +966,65 @@ for (const permitted of [true, false])
         });
         return { delegationId: row.delegationId, attemptId: row.attemptId };
       });
+      const caller = randomUUID();
+      const tuple = {
+        delegation_id: ref.delegationId,
+        attempt_id: ref.attemptId,
+      };
+      const destination = await makeDestination(
+        t,
+        { peer: caller, destinationId: peer, ...tuple },
+        [
+          '\u0001call report_attempt {"kind":"completed"}',
+          "Destination settled",
+        ],
+      );
+      const link = await connect(t, caller, peer, destination, tuple);
       const binding = {
         ...ref,
         peerId: peer,
-        sessionId: randomUUID(),
-        submissionId: "3",
+        sessionId: link.receipt.session_id,
+        submissionId: link.receipt.submission_id,
       };
-      await use((store) => store.bind(binding));
-      const read = async () => ({
-        ...binding,
-        revision: 1,
-        outcome: { kind: "completed" },
-      });
+      assert.equal(await use((store) => store.bind(binding)), "bound");
+      assert.equal(
+        await destination.observed(),
+        true,
+        "explicit report persisted before the origin watch",
+      );
+      await destination.host.restart();
+      destination.allowRead(caller, link.receipt);
+      let withdrawn = false,
+        refusals = 0,
+        reads = 0;
+      const read = async ({ peerId, ...target }) => {
+        assert.equal(peerId, peer);
+        assert.deepEqual(
+          target,
+          link.receipt,
+          "every observation uses the selected durable binding",
+        );
+        reads++;
+        let response;
+        try {
+          response = await agent.sendSkill(
+            link.peer,
+            "roam.outcome",
+            target,
+            link.options,
+          );
+        } catch (error) {
+          if (error.code !== -32004) throw error;
+          refusals++;
+          return undefined;
+        }
+        const report = verifiedOutcome(response, target);
+        return {
+          ...binding,
+          revision: report.revision,
+          outcome: report.outcome,
+        };
+      };
       const notice = () => use((store) => store.currentNotification(ref));
       let proof,
         pending,
@@ -989,7 +1041,16 @@ for (const permitted of [true, false])
         assert.ok(worker);
         const turn = { attempt, conversation, submission: ack.submissionId };
         const active = () => placement.active(turn, ctx);
-        const reported = async () => (await host.root(host.inspect)).turn;
+        const reported = async () => {
+          const status = await host.root(host.inspect);
+          assert.equal(status.main, conversation, "origin main remains pinned");
+          assert.equal(
+            host.currentWorker(session),
+            worker,
+            "original worker remains pinned",
+          );
+          return status.turn;
+        };
         for (
           let i = 0;
           i < 60 && (!(await active()) || (await reported()) !== "busy");
@@ -1003,40 +1064,15 @@ for (const permitted of [true, false])
           "busy origin has no steering grant",
         );
         const states = [];
-        const result = await watchContinuation(
+        const cancel = new AbortController();
+        const attached = Promise.withResolvers();
+        const settled = Promise.withResolvers();
+        let passes = 0,
+          signals = 0;
+        const running = watchContinuation(
           async (pass) => {
-            const value = await use(pass);
-            if (states.length === 1) {
-              assert.equal(
-                value,
-                "busy",
-                "defer the fixed notice until the actual held turn finishes",
-              );
-              pending = await notice();
-              assert.equal(pending.state, "pending");
-              assert.equal(calls, 0, "no call to the original busy worker");
-              assert.equal(
-                await placement.finishBusy(
-                  { ...turn, submission: "999999" },
-                  ctx,
-                ),
-                false,
-                "wrong original submission cannot release held turn",
-              );
-              assert.equal(
-                await placement.finishBusy(turn, ctx),
-                true,
-                "original settled with no queued input",
-              );
-              for (let i = 0; i < 60 && (await reported()) !== "idle"; i++)
-                await wait(25);
-              assert.equal(
-                await reported(),
-                "idle",
-                "real original main now idle",
-              );
-            }
-            return value;
+            passes++;
+            return use(pass);
           },
           scope,
           read,
@@ -1068,8 +1104,103 @@ for (const permitted of [true, false])
               submissionId: proof.submissionId,
             };
           },
-          new AbortController().signal,
+          AbortSignal.any([cancel.signal, AbortSignal.timeout(4000)]),
           ref,
+          async (origin, signal) => {
+            const idle = await waitForIdle(
+              host,
+              origin,
+              worker,
+              signal,
+              attached.resolve,
+            );
+            if (!idle) return false;
+            signals++;
+            return settled.promise;
+          },
+        );
+        await Promise.race([
+          attached.promise,
+          running.then((result) =>
+            assert.fail(`watch ended before attachment: ${result}`),
+          ),
+        ]);
+        assert.deepEqual(
+          states,
+          ["busy"],
+          "stock watch attaches after a verified busy pass",
+        );
+        pending = await notice();
+        assert.equal(pending.state, "pending");
+        assert.equal(calls, 0, "no call to the original busy worker");
+        assert.equal(
+          await placement.finishBusy({ ...turn, submission: "999999" }, ctx),
+          false,
+          "wrong original submission cannot release held turn",
+        );
+        if (mode === "cancelled subscription") cancel.abort();
+        if (mode === "outcome withdrawn") {
+          withdrawn = true;
+          destination.revokeRead();
+        }
+        const finished = await placement.finishBusy(turn, ctx);
+        settled.resolve(finished);
+        assert.equal(finished, true, "original settled with no queued input");
+        const result = await running;
+        if (signals === 0) {
+          assert.equal(
+            passes,
+            1,
+            "without an observed idle frame no second reconciliation may run",
+          );
+          assert.equal(
+            calls,
+            0,
+            "settlement without idle evidence cannot place a notice",
+          );
+          assert.deepEqual(await notice(), pending);
+        }
+        assert.equal(
+          refusals,
+          withdrawn ? 1 : 0,
+          "withdrawal refuses the fresh authenticated outcome read",
+        );
+        if (cancel.signal.aborted || withdrawn) {
+          assert.equal(
+            reads,
+            withdrawn ? 3 : 2,
+            "no remote poll while waiting or after refusal",
+          );
+          assert.equal(result, withdrawn ? "unverified" : "closed");
+          assert.equal(
+            signals,
+            withdrawn ? 1 : 0,
+            "cancellation cannot manufacture an idle frame",
+          );
+          assert.equal(
+            passes,
+            withdrawn ? 2 : 1,
+            "no timer fallback or repeated pass after withdrawal",
+          );
+          assert.equal(
+            calls,
+            0,
+            "lost authority or cancellation forbids handoff despite settlement",
+          );
+          assert.equal(claims, 0);
+          assert.deepEqual(await notice(), pending);
+          return;
+        }
+        assert.equal(
+          signals,
+          1,
+          "only a stock main idle frame releases the settled turn",
+        );
+        assert.equal(passes, 2, "one fresh pass after the passive edge");
+        assert.equal(
+          reads,
+          5,
+          "busy verifies twice; idle verifies again before reserve and release",
         );
         assert.deepEqual(
           states,
@@ -1121,6 +1252,20 @@ for (const permitted of [true, false])
         );
       });
       await host.restart();
+      assert.deepEqual(
+        destination.host.starts,
+        [destination.host.session],
+        "passive verification did not restart destination",
+      );
+      if (mode === "cancelled subscription" || withdrawn) {
+        assert.deepEqual(
+          await notice(),
+          pending,
+          "no silent retry or reservation after a missed signal",
+        );
+        assert.deepEqual(host.starts, [session]);
+        return;
+      }
       assert.equal(
         await watchContinuation(
           use,
@@ -1237,3 +1382,49 @@ test(
     assert.equal(calls, 0, "no retry after cancelled reservation");
   },
 );
+
+test("ADR 0070 only a non-retired busy to idle main edge releases the waiter", async () => {
+  const rows = (kind) => ({
+    rows: [
+      { conversation: "other", run: { kind: "idle" } },
+      ...(kind ? [{ conversation: "main", run: { kind } }] : []),
+    ],
+  });
+  const value = (kind) => ({
+    kind: "value",
+    retired: false,
+    value: rows(kind),
+  });
+  for (const [label, initial, frames, expected] of [
+    ["already idle", "idle", [value("idle")], false],
+    ["unrelated idle", "busy", [value("busy")], false],
+    ["ended", "busy", [], false],
+    ["failed frame", "busy", [{ kind: "failed" }, value("idle")], false],
+    ["retired", "busy", [{ ...value("idle"), retired: true }], false],
+    ["missing main", "busy", [value(), value("idle")], false],
+    ["failed turn", "busy", [value("failed"), value("idle")], false],
+    ["stopped turn", "busy", [value("stopped"), value("idle")], false],
+    ["busy then idle", "busy", [value("busy"), value("idle")], true],
+  ]) {
+    const end = Promise.withResolvers();
+    let stops = 0;
+    const result = await busyEdge(
+      {
+        value: rows(initial),
+        closed: end.promise,
+        start(listener) {
+          void (async () => {
+            for (const frame of frames) await listener(frame);
+            end.resolve({ kind: "ended" });
+          })();
+        },
+        async stop() {
+          stops++;
+        },
+      },
+      "main",
+    );
+    assert.equal(result, expected, label);
+    assert.equal(stops, 1, `${label} releases the passive subscription`);
+  }
+});

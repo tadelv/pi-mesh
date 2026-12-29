@@ -795,3 +795,22 @@ re-export failed. A fresh window ended at 12 publications. Removing the
 main check and token consumption failed the corresponding named assertions.
 This tests count and cancellation, not minute-long delivery or background
 publication. Both packaged tests and plugin typecheck passed.
+
+## ADR 0085 — Unattended single intent
+
+`intent.test.mjs` stages both ends before calling `start`. Real test servers,
+packaged owner evidence and a pinned mTLS listener verify all three outcome
+kinds, opt-out, same-instance and independent coordinator races, lost receipt,
+cancellation during placement, denied reads, permission loss and restart.
+An in-flight cancellation retained the binding without observing it. Lost
+acceptance retained uncertainty, never launching a second placement.
+
+Review found that recording uncertainty alone could admit a superseded
+original. Private store v6 now checks branch activity inside the dispatch
+claim transaction. Staging a retry before the original starts leaves the
+original recorded, with zero requests. Removing this check or the execution
+check violated the ineligible-intent assertion. Removing observation or
+continuation permission checks yielded `accepted` instead of `bound` or
+`not-reserved`. The 111-case ordinary suite passed before the additional
+short-budget case. See also the [two physical runs](roam-m7-physical.md#adr-0085--one-start-on-each-mac).
+The 16 focused cases passed including a 3 s budget with the real destination withholding its receipt for 4 s: uncertain, no observation and no replay.

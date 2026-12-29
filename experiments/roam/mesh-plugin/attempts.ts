@@ -129,7 +129,7 @@ export type VerifiedContinuationAcceptance = Static<typeof Acceptance>;
 
 // The local object is never served as a remote or imported by the web facet.
 const Store = meshPlugin.local("attempt-store", {
-  version: 5,
+  version: 6,
   params: {},
   members: {
     create: method(
@@ -160,6 +160,7 @@ const Store = meshPlugin.local("attempt-store", {
       obj({ origin: Origin, receipt: Receipt }),
       oneOf("bound", "duplicate"),
     ),
+    claimDispatch: method(obj({ origin: Origin, ref: Ref }), bool()),
     markDispatchUncertain: method(
       obj({ origin: Origin, ref: Ref }),
       oneOf("marked", "duplicate", "bound"),
@@ -736,6 +737,21 @@ export function serveAttemptStore(host: RoamFacetHost): void {
           tx.update(rows, at, { bindingKey, binding, dispatch: "bound" });
           return "bound";
         }, ctx),
+      // ADR 0085: unlike recording an uncertain past send, prospective
+      // dispatch must reject a superseded or ambiguous branch atomically.
+      claimDispatch: ({ origin, ref }, ctx) =>
+        self.tx(async (tx) => {
+          const at = key(origin, ref);
+          const row = await tx.get(rows, at);
+          if (
+            !row ||
+            row.dispatch !== "recorded" ||
+            !(await isActive(tx, origin, ref))
+          )
+            return false;
+          tx.update(rows, at, { dispatch: "uncertain" });
+          return true;
+        }, ctx),
       markDispatchUncertain: ({ origin, ref }, ctx) =>
         self.tx(async (tx) => {
           const at = key(origin, ref);
@@ -965,6 +981,8 @@ export function attemptsForOrigin<C extends Ctx>(
     /** Only an already verified ADR 0074 release. Never infer from an empty read. */
     recordReview: (observation: Static<typeof ReviewObservation>) =>
       run((store, origin) => store.recordReview({ origin, observation }, ctx)),
+    claimDispatch: (ref: AttemptRef) =>
+      run((store, origin) => store.claimDispatch({ origin, ref }, ctx)),
     markDispatchUncertain: (ref: AttemptRef) =>
       run((store, origin) => store.markDispatchUncertain({ origin, ref }, ctx)),
     /** Pass only an explicit projection already verified and authorized by trusted server code. */

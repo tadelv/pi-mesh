@@ -267,3 +267,24 @@ handoff on reconciliation, stop and exits 0/0. Neither is counted as a
 second delivery. No widening the two-second window, resending an uncertain
 operation or retrying any attempt. These are explicitly triggered watches,
 not autonomous scheduling, a latency guarantee or actual human approval.
+
+## ADR 0085 — One start on each Mac
+
+Fresh private hosts, real multicast discovery, pinned delegation mTLS and
+scripted stock workers. After both sides staged the exact assignment and
+independent observation grant, the controller sent only `start` to the
+origin until its result. No intermediate placement, grant, poll or wake
+command. The destination independently counted one dispatch, one wait and
+three fresh reads in **each** trial:
+
+- Phobos → Artemis, attempt `01a2c093-7060-7050-8b98-e4673470c0e5`:
+  `input-required`, destination submission `8`, accepted informational notice.
+- Artemis → Phobos, attempt `01a2c093-a108-729c-a6c1-ed6cbe5593c2`:
+  `completed`, destination submission `8`, accepted completion notice.
+
+Each origin audited one exact input, one answer, zero queued, and the
+packaged owner snapshot. Both servers restarted; invoking the spent intent
+could not send again. No additional worker start, destination asleep,
+explicit terminal cleanup, both process pairs exited 0. Logs `h85/decision.log`
+and `h85/complete.log`. No decision was answered, no real model inference,
+no general scheduler. These runs precede the optional shorter test deadline.

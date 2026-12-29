@@ -714,3 +714,16 @@ decision stamped new evidence without a second notification. A timestamp
 from a different revision was hidden. Removing the revision match failed
 that exact assertion. Packaged Chromium checked UTC time on the original,
 retry and review card, not on uncertain dispatch. No remote refresh.
+
+### ADR 0079 independent review follow-up
+
+The worker now reports attempted publication independently of acceptance.
+Opt-out made zero attempts. A synthetic challenge during a blocked sink and
+after a throwing sink was refused without another observed-data send. The
+blocked retirement test captured the exact stock child, saw it live, then
+observed the idle grace, exit 0 without signal and no failed runner state.
+The task behavior is identical after decoding opt-in. Distinct nonzero
+synthetic amounts test only arithmetic, including a non-main conversation;
+unknown main answer, invalid amount and overflow fail closed. Removing
+one-use consumption failed the blocked challenge. Dropping a conversation
+failed the summation assertion. The actual provider still charges zero.

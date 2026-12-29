@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { performance } from "node:perf_hooks";
+import { channel } from "node:diagnostics_channel";
+import { sessionTotal } from "./fence-fixture/cost.ts";
 import { makeHost } from "./fence-fixture/host.mjs";
 import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
 import { continueOnce } from "./fence-fixture/continue.ts";
@@ -420,14 +423,17 @@ test(
   { timeout: 30000 },
   async (t) => {
     const samples = [];
-    for (const optIn of [false, true]) {
+    for (const mode of ["watch", "deliver", "failure"]) {
+      const optIn = mode !== "watch";
       const entered = Promise.withResolvers(),
         release = Promise.withResolvers();
       const received = [];
       const cost = async (total) => {
         received.push(total);
+        if (total === 77) return;
         entered.resolve();
         await release.promise;
+        if (mode === "failure") throw Error("simulated sink failure");
       };
       const host = await makeHost(
         t,
@@ -480,15 +486,37 @@ test(
             "the opted-in server alone receives the actual faux zero total",
           );
           samples.push({ before: before.activity, during: during.activity });
+          if (mode === "deliver")
+            assert.equal(
+              await placement.challengeSpentCost({}, ctx),
+              false,
+              "one-shot cost permission consumed before the blocked sink",
+            );
         } finally {
           release.resolve();
         }
         let after = await sample();
-        for (let i = 0; optIn && !after.delivered && i < 30; i++) {
+        for (let i = 0; !after.finished && i < 30; i++) {
           await wait(20);
           after = await sample();
         }
-        assert.equal(after.delivered, optIn, "the reverse call settled");
+        assert.ok(after.finished, "the worker finished the probe");
+        assert.equal(
+          after.attempts,
+          optIn ? 1 : 0,
+          "opt-out must make no reverse send attempt",
+        );
+        assert.equal(
+          after.delivered,
+          mode === "deliver",
+          "only successful sink delivery is acknowledged",
+        );
+        if (mode === "failure")
+          assert.equal(
+            await placement.challengeSpentCost({}, ctx),
+            false,
+            "sink failure never rearms cost authority",
+          );
         assert.equal(
           after.activity,
           before.activity,
@@ -527,6 +555,12 @@ test(
   async (t) => {
     const entered = Promise.withResolvers(),
       release = Promise.withResolvers();
+    const children = [];
+    const capture = (message) => children.push(message.process);
+    const events = channel("child_process");
+    events.subscribe(capture);
+    t.after(() => events.unsubscribe(capture));
+    let worker;
     const received = [];
     const host = await makeHost(
       t,
@@ -571,14 +605,36 @@ test(
             assert.fail("blocked sink must receive the spend report"),
           ),
         ]);
-        assert.equal((await host.runner()).pids().length, 1);
+        const [pid] = (await host.runner()).pids();
+        worker = children.find(
+          (child) =>
+            child.pid === pid &&
+            child.spawnargs?.at(-1)?.endsWith("/pi-roam/dist/worker.js"),
+        );
+        assert.ok(worker, "capture the exact live stock worker");
+        assert.equal(worker.exitCode, null);
       });
+      const released = performance.now();
       for (let i = 0; i < 60 && (await host.runner()).pids().length; i++)
         await wait(50);
       assert.deepEqual(
         (await host.runner()).pids(),
         [],
         "retire naturally while reverse publication is still blocked",
+      );
+      assert.deepEqual(
+        [worker.exitCode, worker.signalCode],
+        [0, null],
+        "blocked worker exited cleanly without a signal",
+      );
+      assert.ok(
+        performance.now() - released >= 400,
+        "worker observed the configured idle grace",
+      );
+      assert.equal(
+        (await host.runner()).state()[session],
+        undefined,
+        "runner reports no crashed worker",
       );
     } finally {
       release.resolve();
@@ -589,3 +645,45 @@ test(
     assert.deepEqual(host.server.errors, []);
   },
 );
+
+test("ADR 0079 worker sums all session costs only with a real main answer", () => {
+  const sample = (last, main = 1.25, other = 2.5) => ({
+    main: "m",
+    conversations: [
+      {
+        conversation: "other",
+        costs: { total: other },
+        last: { entry: 9, cost: 1 },
+      },
+      { conversation: "m", costs: { total: main }, last },
+    ],
+  });
+  const answer = { entry: 3, cost: 0.25 };
+  assert.equal(
+    sessionTotal(sample(answer)),
+    3.75,
+    "include all conversations, not just the latest answer or main",
+  );
+  for (const absent of [
+    null,
+    "unknown",
+    {},
+    { entry: 0, cost: 0 },
+    { entry: 1, cost: -1 },
+  ])
+    assert.equal(
+      sessionTotal(sample(absent)),
+      undefined,
+      "a known main answer is required",
+    );
+  for (const bad of [-1, NaN, Infinity])
+    assert.equal(
+      sessionTotal(sample(answer, 3, bad)),
+      undefined,
+      "reject each invalid conversation amount",
+    );
+  assert.equal(
+    sessionTotal(sample(answer, Number.MAX_VALUE, Number.MAX_VALUE)),
+    undefined,
+  );
+});

@@ -29,6 +29,7 @@ import {
   defineExtension,
   InboxDoc,
 } from "@earendil-works/pi-roam/v1/worker";
+import { sessionTotal } from "./cost.ts";
 import { Claim, Placement, fixture } from "./contract.ts";
 
 // Disposable single-start worker only. Failed or uncertain placement consumes
@@ -47,6 +48,8 @@ export default defineFacet((host) => {
     measured = latch();
   let requested = false,
     sendCost = false,
+    attempts = 0,
+    finished = false,
     delivered = false;
   contribute(host, fixture.id("spend-demand"), (self) => {
     const runtime = self.registry(WorkerRuntime);
@@ -73,13 +76,7 @@ export default defineFacet((host) => {
             hold.spend,
             (value) =>
               value !== null &&
-              (!sendCost ||
-                value.conversations.some(
-                  (r) =>
-                    r.conversation === value.main &&
-                    typeof r.last === "object" &&
-                    r.last !== null,
-                )),
+              (!sendCost || sessionTotal(value) !== undefined),
             inner,
           );
           measured.resolve(
@@ -94,15 +91,13 @@ export default defineFacet((host) => {
             snapshot &&
             conversationId(snapshot.main) === admitted
           ) {
-            const total = snapshot.conversations.reduce(
-              (sum, row) => sum + row.costs.total,
-              0,
-            );
-            if (!Number.isFinite(total) || total < 0)
-              throw forbidden("Invalid session cost");
+            const total = sessionTotal(snapshot);
+            if (total === undefined) throw forbidden("Invalid session cost");
             const receiver = await inner.get(Claim, { session });
+            attempts++;
             delivered = await receiver.cost({ total }, inner);
           }
+          finished = true;
           await untilAborted(inner);
         } finally {
           await watch.stop();
@@ -362,12 +357,20 @@ export default defineFacet((host) => {
           if (!aborted) throw forbidden("Not admitted");
           return aborted(turn, ctx);
         },
+        // Adversarial fixture only: never resend observed data. The test
+        // controller knows the sink has already consumed its permission.
+        challengeSpentCost: async (_, ctx) => {
+          if (attempts !== 1) throw forbidden("Missing delivery");
+          return (await ctx.get(Claim, { session })).cost({ total: 77 }, ctx);
+        },
         sampleActivity: async () => {
           const { references, calls, jobs, lingering } =
             runtime.value.host.activity.value;
           return {
             activity: JSON.stringify({ references, calls, jobs, lingering }),
             delivered,
+            attempts,
+            finished,
           };
         },
         probeDemand: async ({ subscribe }) => {
@@ -544,11 +547,12 @@ export default defineFacet((host) => {
           )
             throw forbidden("No current conversation");
           const claim = await ctx.get(Claim, { session });
-          const grant = await claim.consume({ conversation, attempt }, ctx);
+          const admission = await claim.consume({ conversation, attempt }, ctx);
+          const grant = admission === "cost-task" ? "task" : admission;
           if (grant === "denied") throw forbidden("Attempt not permitted");
 
-          sendCost = grant === "cost-task";
-          if (sendCost || grant === "task" || grant === "progress-task")
+          sendCost = admission === "cost-task";
+          if (grant === "task" || grant === "progress-task")
             admitted = conversationId(conversation);
           if (grant === "busy-origin")
             busyOrigin = conversationId(conversation);
@@ -562,7 +566,6 @@ export default defineFacet((host) => {
                 completed: "A delegated attempt completed.",
                 failed: "A delegated attempt failed.",
                 task: "Report the isolated test decision.",
-                "cost-task": "Report the isolated test decision.",
                 "progress-task": "Report the isolated test decision.",
                 "busy-origin": "Hold the original local turn.",
               }[grant],

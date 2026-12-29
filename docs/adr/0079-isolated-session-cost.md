@@ -24,3 +24,12 @@ Require retirement in a separate case with the inbound instrumentation
 released but the reverse sink still blocked. Only the original task grant
 with an explicitly installed receiver arms this one-shot probe. The worker
 must not discover authority by trying to send and observing refusal.
+
+Review clarification: normalize the opt-in designation to ordinary task
+behavior before submission. Count worker sends separately from sink success.
+Challenge the consumed permission using a synthetic constant, never a second
+observation, while the callback is blocked and after explicit sink failure.
+Validate the stock main `last.entry` and `last.cost` and each total. Synthetic
+multi-conversation arithmetic is separate from the real zero-price delivery.
+Require clean process exit, the idle grace and no failed runner state, not
+just an absent PID. These are lifecycle observations, not an idle reason code.

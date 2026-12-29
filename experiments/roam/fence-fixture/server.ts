@@ -133,7 +133,11 @@ export default defineFacet((host) => {
           )
             return false;
           costWorker = undefined;
-          await sink(total);
+          try {
+            await sink(total);
+          } catch {
+            return false;
+          }
           return true;
         },
         progress: async (ref, ctx) => {

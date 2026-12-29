@@ -85,7 +85,7 @@ const turn = {
   conversation: ConversationKey,
 };
 export const Placement = fixture.remote("placement", {
-  version: 7,
+  version: 8,
   state: { held: nullable(obj(turn)) },
   ticks: { read: { gives: ["held"] } },
   params: { session: SessionId },
@@ -121,9 +121,15 @@ export const Placement = fixture.remote("placement", {
       obj({ attempt: str(), submission: str(), conversation: ConversationKey }),
       str(),
     ),
+    challengeSpentCost: method(obj({}), bool()),
     sampleActivity: method(
       obj({}),
-      obj({ activity: str(), delivered: bool() }),
+      obj({
+        activity: str(),
+        delivered: bool(),
+        attempts: num(),
+        finished: bool(),
+      }),
     ),
     probeDemand: method(
       obj({ subscribe: bool() }),

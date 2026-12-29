@@ -18,7 +18,7 @@ export async function choose(
   attempt,
   affirmative = startChoice,
   expected = [],
-  { viewport = DESKTOP, afterAnswer } = {},
+  { viewport = DESKTOP, afterAnswer, choices } = {},
 ) {
   const source = {
     roam: host.server,
@@ -97,7 +97,14 @@ export async function choose(
       const radio = await page.evaluate(
         `(()=>{const radios=Array.from(document.querySelector('${detail}').querySelectorAll('input[type=radio]'));return radios.map(n=>[n.value, ...Array.from(n.labels,l=>l.textContent.trim())]);})()`,
       );
-      assert.equal(radio.length, 2);
+      assert.equal(radio.length, choices?.length ?? 2);
+      if (choices)
+        for (const label of choices)
+          assert.equal(
+            radio.filter((values) => values.includes(label)).length,
+            1,
+            `exactly one ${label} option`,
+          );
       const choice = radio.findIndex((values) => values.includes(affirmative));
       assert.notEqual(choice, -1, JSON.stringify(radio));
       await page.evaluate(

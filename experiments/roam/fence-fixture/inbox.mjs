@@ -67,7 +67,27 @@ export async function inboxIntent(
 }
 
 // No callable answer or retry surface: exactly one observer owns the action.
-export async function askOnce(origin, cancel, lasts, question, yes, no, act) {
+export function askOnce(origin, cancel, lasts, question, yes, no, act) {
+  return askChoice(origin, cancel, lasts, question, [yes], no, (current) =>
+    act(current),
+  );
+}
+export async function askChoice(
+  origin,
+  cancel,
+  lasts,
+  question,
+  actions,
+  no,
+  act,
+) {
+  const choices = [...actions, no];
+  if (
+    !actions.length ||
+    new Set(choices).size !== choices.length ||
+    choices.some((c) => typeof c !== "string" || !c.trim())
+  )
+    throw Error("Invalid Inbox choices");
   const { server, session } = origin;
   const live = () => origin.server === server && !cancel.aborted;
   await verifyPrivateTarget(origin);
@@ -91,7 +111,7 @@ export async function askOnce(origin, cancel, lasts, question, yes, no, act) {
         lasts,
         to: [person],
         why: "One isolated test only; no external actions.",
-        input: { question, choices: [yes, no] },
+        input: { question, choices },
       },
       ctx,
     );
@@ -115,8 +135,9 @@ export async function askOnce(origin, cancel, lasts, question, yes, no, act) {
         outcome.request !== request ||
         outcome.answers.length !== 1 ||
         outcome.answers[0].person !== person ||
-        outcome.answers[0].answer?.text !== yes ||
-        outcome.result?.text !== yes
+        !choices.includes(outcome.result?.text) ||
+        outcome.result.text === no ||
+        outcome.answers[0].answer?.text !== outcome.result.text
       )
         return "denied";
       await verifyPrivateTarget(origin);
@@ -130,7 +151,7 @@ export async function askOnce(origin, cancel, lasts, question, yes, no, act) {
     } catch {
       return "denied";
     }
-    return act(current);
+    return act(current, outcome.result.text);
   })();
   return { request, done };
 }

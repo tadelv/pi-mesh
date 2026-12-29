@@ -481,3 +481,32 @@ Still a scripted provider with fixed tool, transient credentials and operator
 setup. The worker's question is mapped to a second, exact Inbox question.
 Abort, stop and steer were separate preselected offers, not a simultaneous
 choice of live actions. This does not install a user-facing control surface.
+
+### ADR 0104 — Owner chooses the intervention, same held job
+
+The operator no longer advances the workflow. One owner Inbox question
+shows Steer once, Abort run, Stop job and Do not authorize. The queued
+correction alone progresses to the separate marker permission. Eight local
+Chromium cases passed, including leaving the control unanswered by Mesh,
+plus eight prior Inbox browser regressions. Real packaged Mesh Overseer
+owner snapshot reads before and after the chosen action retained the
+original entry, job and session and caused no additional worker starts.
+This tests the read facet, not the interactive Coding panel. A stopped or
+aborted run has no completion notice, not a durable stop receipt.
+
+Physical repeat with Phobos desktop still open, separately signed-in
+phone-sized Chromium on Phobos, direct mTLS to a disposable agent and
+actual Pi 1.12.0 on Artemis. One dispatch each, independent exact PID,
+session and job matches at teardown, all harnesses exited 0/0:
+
+- Correct + approve `55fa724b-f6be-4fb0-a521-783646702062`: accepted once
+  in `01a2c246-d333-7636-83dd-0321882f939b`, six signed transcript reads.
+- Abort `4093a36f-2074-4b3a-bf89-5e9293d21dd4`: no write or continuation.
+- Stop `973a04e5-d2e4-4a2d-8e29-01f7ddbe0246`: no write or continuation.
+
+The original production worker retained PID, parent and creation time.
+The additional production worker seen earlier was no longer present before
+this repeat. Neither worker's conversation or job was accessed. The seven
+ADR 0103 cases also passed on Artemis at `4e93319` from an isolated build;
+Phobos workspace build, typecheck, lint, formatting, unit and dashboard
+browser gates (33 passed) succeeded on that implementation.

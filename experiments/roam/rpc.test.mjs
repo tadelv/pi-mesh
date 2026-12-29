@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global AbortSignal */
+import { inspect, packagedStore } from "./rpc-fixture/overseer.mjs";
 import { env } from "node:process";
 import { randomBytes } from "node:crypto";
 import { attachTrial, pairedExchange } from "./rpc-fixture/paired.mjs";
@@ -79,6 +80,7 @@ for (const mode of [
   "abort",
   "stop",
   "withdraw",
+  "leave",
   "decline",
   "lost",
 ])
@@ -88,9 +90,13 @@ for (const mode of [
     async (t) => {
       const agent = mode === "complete" ? await paired(t) : await freshAgent(t);
       let flow;
-      const origin = await makeHost(t, (target) => flow.authority(target), [
-        "One response",
-      ]);
+      const origin = await makeHost(
+        t,
+        (target) => flow.authority(target),
+        ["One response"],
+        undefined,
+        { packagedStore },
+      );
       const call = async (skill, args) => {
         const response = await agent.call(skill, args);
         if (mode === "lost" && skill === "session.decision.respond")
@@ -103,58 +109,86 @@ for (const mode of [
         AbortSignal.timeout(48000),
         mode === "notify" ? "notification-only" : "automatic",
       );
-      const act = async (action, choice) => {
-        const offer = await flow[action]();
-        assert.throws(() => flow[action](), /spent/);
-        const job = flow.job();
-        const done = offer.done.then(
+      const steps = Array.from({ length: 3 }, () => Promise.withResolvers());
+      let offered = 0;
+      const finished = flow
+        .run((id) => steps[offered++].resolve(id))
+        .then(
           (value) => ({ value }),
           (error) => ({ error }),
         );
+      assert.equal(await flow.run(), "spent");
+      let submission;
+      async function act(index, choice, choices) {
+        const request = await Promise.race([
+          steps[index].promise,
+          finished.then((outcome) => {
+            throw (
+              outcome.error ??
+              Error(`Ended before question ${index}: ${outcome.value}`)
+            );
+          }),
+        ]);
+        if (index === 2 && mode === "withdraw") agent.withdraw();
+        const job = flow.job();
+        if (index === 1) submission = await inspect(origin, flow);
         await choose(
           origin,
-          offer.request,
+          request,
           flow.attemptId,
           choice,
-          job ? [job.job_id, job.session_id] : [agent.nonce],
-          { viewport: job ? PHONE : DESKTOP },
+          job ? [job.job_id, job.session_id, agent.nonce] : [agent.nonce],
+          { viewport: job ? PHONE : DESKTOP, choices },
         );
-        const outcome = await done;
-        if (outcome.error) throw outcome.error;
-        return outcome.value;
-      };
-      assert.equal(await act("start", "Start once"), "held");
+      }
+      await act(0, "Start once");
+      await act(
+        1,
+        { abort: "Abort run", stop: "Stop job", leave: "Do not authorize" }[
+          mode
+        ] ?? "Steer once",
+        ["Steer once", "Abort run", "Stop job", "Do not authorize"],
+      );
       const { job_id, pid } = flow.job();
       assert.equal(agent.starts(), 1);
       assert.deepEqual(origin.starts, []);
-      if (mode === "abort" || mode === "stop") {
-        assert.equal(
-          await act(mode, mode === "stop" ? "Stop job" : "Abort run"),
-          mode === "stop" ? "stopped" : "aborted",
+      const intervened = ["abort", "stop", "leave"].includes(mode);
+      if (!intervened) {
+        await act(
+          2,
+          mode === "decline" ? "Do not authorize" : "Approve marker once",
         );
-      } else {
-        assert.equal(await act("steer", "Steer once"), "queued");
-        if (mode === "withdraw") {
-          agent.withdraw();
-          await assert.rejects(
-            act("confirm", "Approve marker once"),
-            /session.decisions refused -32102/,
-          );
-        } else if (mode === "decline")
-          assert.equal(await act("confirm", "Do not authorize"), "denied");
-        else if (mode === "lost")
-          await assert.rejects(
-            act("confirm", "Approve marker once"),
-            /Receipt lost after write/,
-          );
-        else
-          assert.equal(
-            await act("confirm", "Approve marker once"),
-            mode === "notify" ? "notification-only" : "accepted",
-            "verified answer automatically continued origin",
-          );
       }
-      assert.equal(await flow.follow(), "closed");
+      const { value, error } = await finished;
+      if (mode === "withdraw")
+        assert.match(error.message, /session.decisions refused -32102/);
+      else if (mode === "lost")
+        assert.match(error.message, /Receipt lost after write/);
+      else {
+        if (error) throw error;
+        assert.equal(
+          value,
+          {
+            abort: "aborted",
+            stop: "stopped",
+            leave: "denied",
+            decline: "denied",
+            notify: "notification-only",
+          }[mode] ?? "accepted",
+        );
+      }
+      assert.equal(offered, intervened ? 2 : 3);
+      assert.equal(await flow.run(), "spent");
+      for (const [skill, expected] of [
+        ["session.enqueue", !intervened],
+        ["session.abort", mode === "abort"],
+        ["process.stop", mode === "stop"],
+      ])
+        assert.equal(
+          agent.calls.filter((s) => s === skill).length,
+          Number(expected),
+          `only selected control: ${skill}`,
+        );
       if (["complete", "notify", "lost"].includes(mode))
         await auditDestination(agent);
       if (mode === "notify") {
@@ -167,6 +201,19 @@ for (const mode of [
         assert.deepEqual(origin.starts, []);
         assert.ok(!(await flow.notice()), "no unverified notice");
       }
+      assert.equal(
+        await inspect(
+          origin,
+          flow,
+          mode === "complete"
+            ? "accepted"
+            : mode === "notify"
+              ? "notification-only"
+              : undefined,
+        ),
+        submission,
+        "stable RPC input entry",
+      );
       if (mode !== "stop")
         assert.deepEqual(await agent.call("process.stop", { job_id }), {
           job_id,

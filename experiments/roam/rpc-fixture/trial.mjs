@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { attemptsForOrigin } from "../mesh-plugin/attempts.ts";
 import { noticeFence } from "../fence-fixture/intent.mjs";
-import { askOnce } from "../fence-fixture/inbox.mjs";
+import { askChoice } from "../fence-fixture/inbox.mjs";
 import { verifyPrivateTarget } from "../fence-fixture/destination.mjs";
 import { continueOnce } from "../fence-fixture/continue.ts";
 import { observe } from "./agent.mjs";
@@ -119,19 +119,19 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
   const ask = (expected, next, prompt, yes, act) => {
     if (phase !== expected || !active()) throw Error("Offer spent or closed");
     phase = "offered";
-    return askOnce(
+    return askChoice(
       origin,
       signal,
       30000,
       `${prompt} Origin ${session}, main ${conversation}, peer ${peerId}, delegation ${delegationId}, attempt ${attemptId}. ${job ? `Job ${job.job_id}, session ${job.session_id}, decision ${question.handle}.` : ""}`,
-      yes,
+      Array.isArray(yes) ? yes : [yes],
       "Do not authorize",
-      async (current) => {
+      async (current, selected) => {
         if (phase !== "offered" || !current()) return "closed";
         phase = "spent";
-        await act(current);
-        phase = next;
-        return next === "verified" ? follow() : phase;
+        const result = await act(current, selected);
+        phase = next ?? result;
+        return phase === "verified" ? follow() : phase;
       },
     );
   };
@@ -174,51 +174,51 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
         assert.equal(await use((store) => store.bind(binding)), "bound");
       },
     );
-  const interrupt = (stop) =>
+  const control = () =>
     ask(
       "held",
-      stop ? "stopped" : "aborted",
-      stop
-        ? "Stop this exact isolated Pi job permanently."
-        : "Abort this pending run only.",
-      stop ? "Stop job" : "Abort run",
-      async (current) => {
+      undefined,
+      `Pi is waiting for permission to record ${nonce}. Steer queues “Use green ${nonce}” without answering. Abort ends this run. Stop exits the job.`,
+      ["Steer once", "Abort run", "Stop job"],
+      async (current, selected) => {
         await pending();
-        assert.ok(current());
         const { job_id, pid } = job;
-        if (stop) {
-          assert.deepEqual(await call("process.stop", { job_id }), {
-            job_id,
-            pid,
-            state: "exited",
-          });
-        } else {
-          const response = await call("session.abort", { job_id });
-          assert.equal(response.command, "abort");
-          assert.equal(response.success, true);
-          await observe(
-            async () => !(await call("session.queue", { job_id })).busy,
-            "aborted run must settle",
-          );
-          await live();
-        }
-      },
-    );
-  const steer = () =>
-    ask(
-      "held",
-      "queued",
-      `Queue only “Use green ${nonce}” while held.`,
-      "Steer once",
-      async (current) => {
-        await pending();
+        const queue = await call("session.queue", { job_id });
+        assert.equal(queue.busy, true);
+        assert.deepEqual(queue.steering, []);
+        assert.deepEqual(queue.followUp, []);
         assert.ok(current());
-        const { disposition } = await call("session.enqueue", {
-          job_id: job.job_id,
-          mode: "steer",
-          message: `Use green ${nonce}`,
-        });
-        assert.equal(disposition, "queued", "not a new turn");
+        switch (selected) {
+          case "Stop job":
+            assert.deepEqual(await call("process.stop", { job_id }), {
+              job_id,
+              pid,
+              state: "exited",
+            });
+            return "stopped";
+          case "Abort run": {
+            const response = await call("session.abort", { job_id });
+            assert.equal(response.command, "abort");
+            assert.equal(response.success, true);
+            await observe(
+              async () => !(await call("session.queue", { job_id })).busy,
+              "aborted run must settle",
+            );
+            await live();
+            return "aborted";
+          }
+          case "Steer once": {
+            const { disposition } = await call("session.enqueue", {
+              job_id,
+              mode: "steer",
+              message: `Use green ${nonce}`,
+            });
+            assert.equal(disposition, "queued", "not a new turn");
+            return "queued";
+          }
+          default:
+            throw Error("Unexpected control");
+        }
       },
     );
   async function verified() {
@@ -295,13 +295,23 @@ export async function stage(origin, agent, signal, continuation = "automatic") {
       );
     });
   };
+  let started = false;
+  async function run(published = () => {}) {
+    if (started) return "spent";
+    started = true;
+    for (const [offer, advance] of [
+      [start, "held"],
+      [control, "queued"],
+      [confirm, undefined],
+    ]) {
+      const { request, done } = await offer();
+      published(request);
+      const result = await done;
+      if (!advance || result !== advance) return result;
+    }
+  }
   return {
-    start,
-    abort: () => interrupt(false),
-    stop: () => interrupt(true),
-    steer,
-    confirm,
-    follow,
+    run,
     authority: gate.authority,
     attemptId,
     job: () => job && { ...job },

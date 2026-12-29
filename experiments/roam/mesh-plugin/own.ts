@@ -45,7 +45,7 @@ export const MeshPanel = meshPlugin.remote("panel", {
 
 // Separate owner-only read contract. Navigation never exposes these reports.
 export const MeshOverseer = meshPlugin.remote("overseer", {
-  version: 9,
+  version: 10,
   hostAddress: () => Server(),
   params: { session: SessionId },
   admission: obj({}),
@@ -120,6 +120,7 @@ export const MeshOverseer = meshPlugin.remote("overseer", {
             continuation: str(),
             dispatch: str(),
             review: opt(bool()),
+            recordedAt: opt(int()),
             session: opt(str()),
             submission: opt(str()),
             job: opt(str()),

@@ -540,6 +540,8 @@ async function browserLink(source, remote, history) {
       const original=find(${JSON.stringify(history.original)}),retry=find(${JSON.stringify(history.retry)});
       const review=find(${JSON.stringify(history.review)});
       if(!original||!retry||!review||!review.querySelector('summary')?.textContent.includes('Previously observed: needs review')||review.textContent.includes('Follow-up:')||rows.filter(row=>row.textContent.includes('Previously observed: needs review')).length!==1)return false;
+      if(![original,retry,review].every(row=>{const time=row.querySelector('time');return time&&time.parentElement.textContent.includes('Last recorded locally:')&&time.dateTime===new Date(time.textContent).toISOString()}))return false;
+      if(rows.some(row=>row.textContent.includes('Dispatch: uncertain')&&row.querySelector('time')))return false;
       const attention=${recorded}.querySelector('[aria-label="Recorded attention"]');
       if(!attention?.innerText.includes('This attempt page · recorded, not live')||!attention.innerText.includes('Input requests: 5 · Review markers: 1 · Unconfirmed deliveries: 3')||!attention.innerText.includes('does not mean a decision was answered')||attention.scrollWidth>attention.clientWidth+1)return false;
       if(!original.querySelector('summary').innerText.includes('Follow-up: suppressed')||!original.querySelector('summary').innerText.includes(${JSON.stringify(history.decision)}))return false;

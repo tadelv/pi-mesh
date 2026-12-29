@@ -703,3 +703,14 @@ then did the fixture release the callback. Injecting an amount and forcing
 worker busy during delivery each failed the corresponding named assertion.
 This does not authorize exporting totals from live sessions, allocating them
 to an attempt or drawing a budget conclusion. The pane still reports no data.
+
+## ADR 0080 — local recording time
+
+Stock store tests edited only the separate time table in a disposable
+SQLite database, reopening between fixtures. A future review time survived
+a duplicate but yielded to an outcome despite apparent clock rollback. A
+missing time stayed absent on a duplicate; a higher revision of the same
+decision stamped new evidence without a second notification. A timestamp
+from a different revision was hidden. Removing the revision match failed
+that exact assertion. Packaged Chromium checked UTC time on the original,
+retry and review card, not on uncertain dispatch. No remote refresh.

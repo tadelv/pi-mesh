@@ -270,10 +270,16 @@ if (!paths) {
       [],
       "no premature result during refusal",
     );
+  const recordedAt = view.attempts[0].recordedAt;
+  assert.ok(
+    Number.isSafeInteger(recordedAt),
+    "owner sees the local outcome recording time",
+  );
   assert.deepEqual(
     view.attempts,
     [
       {
+        recordedAt,
         delegation: tuple.delegation_id,
         attempt: tuple.attempt_id,
         peer: destinationId,

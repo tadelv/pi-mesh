@@ -88,3 +88,9 @@ can include superseded attempts. Unconfirmed delivery covers uncertain
 dispatch and reserved or unknown follow-ups. A row can contribute to more
 than one count. Decision IDs and recorded follow-up dispositions are visible
 without expanding the assignment. An accepted follow-up is not an answer.
+
+**Last recorded locally** shows when the originating server recorded the
+review or latest outcome revision (UTC). Repeated reads do not refresh it.
+It is not the time of remote activity, delivery or contact. Older records
+can show **Time not recorded**. Use revision, not clock order, to distinguish
+successive reports.

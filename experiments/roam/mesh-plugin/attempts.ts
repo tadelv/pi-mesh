@@ -129,7 +129,7 @@ export type VerifiedContinuationAcceptance = Static<typeof Acceptance>;
 
 // The local object is never served as a remote or imported by the web facet.
 const Store = meshPlugin.local("attempt-store", {
-  version: 4,
+  version: 5,
   params: {},
   members: {
     create: method(
@@ -146,6 +146,7 @@ const Store = meshPlugin.local("attempt-store", {
             attempt: Attempt,
             delivery: opt(DeliveryState),
             review: opt(bool()),
+            recordedAt: opt(int()),
           }),
         ),
         next: opt(str()),
@@ -204,6 +205,19 @@ const Store = meshPlugin.local("attempt-store", {
   },
 });
 
+// ADR 0080. Revision zero is reserved for a historical review.
+const EvidenceTimes = meshPlugin.table("evidence-times", {
+  version: 1,
+  columns: {
+    originSessionId: str(),
+    conversationId: str(),
+    delegationId: str(),
+    attemptId: str(),
+    revision: int(),
+    recordedAt: int(),
+  },
+  key: ["originSessionId", "conversationId", "delegationId", "attemptId"],
+});
 // ADR 0075. Presence means historical evidence only. Never read by dispatch.
 const ReviewHistory = meshPlugin.table("review-history", {
   version: 1,
@@ -408,6 +422,7 @@ export function serveAttemptStore(host: RoamFacetHost): void {
   const epoch = uuidv7();
   host.serve(Store, (_params, self) => {
     const rows = self.table(Attempts);
+    const times = self.table(EvidenceTimes);
     const reviews = self.table(ReviewHistory);
     const outbox = self.table(Outbox);
 
@@ -646,10 +661,16 @@ export function serveAttemptStore(host: RoamFacetHost): void {
               !row.outcome && row.dispatch === "bound"
                 ? await tx.get(reviews, key(origin, row))
                 : undefined;
+            const reviewed = history && exactBinding(row, history);
+            const stamp =
+              row.outcome || reviewed
+                ? await tx.get(times, key(origin, row))
+                : undefined;
             items.push({
               attempt: project(row),
-              ...(history && exactBinding(row, history)
-                ? { review: true }
+              ...(reviewed ? { review: true } : {}),
+              ...(stamp && stamp.revision === (row.outcome?.revision ?? 0)
+                ? { recordedAt: stamp.recordedAt }
                 : {}),
               ...(notice ? { delivery: notice.state } : {}),
             });
@@ -678,6 +699,7 @@ export function serveAttemptStore(host: RoamFacetHost): void {
             return "duplicate";
           }
           const { peerId, sessionId, submissionId } = observation;
+          tx.put(times, { ...at, revision: 0, recordedAt: Date.now() });
           tx.put(reviews, { ...at, peerId, sessionId, submissionId });
           return "recorded";
         }, ctx),
@@ -760,6 +782,7 @@ export function serveAttemptStore(host: RoamFacetHost): void {
               throw invalid("args", "Projection reopens a recorded decision");
             await suppressPrevious(tx, origin, row, true);
           }
+          tx.put(times, { ...at, revision, recordedAt: Date.now() });
           tx.update(rows, at, { outcome: { revision, outcome } });
           if (changed) {
             const state =

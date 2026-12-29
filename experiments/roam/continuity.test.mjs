@@ -639,8 +639,14 @@ async function proveContinuity(t, authenticated = false) {
   });
   assert.ok(requestId);
   const completed = await snapshot();
+  const recordedAt = completed.attempts[0].recordedAt;
+  assert.ok(
+    Number.isSafeInteger(recordedAt),
+    "owner sees the local outcome recording time",
+  );
   assert.deepEqual(completed.attempts, [
     {
+      recordedAt,
       ...expected,
       continuation: "notification-only",
       delivery: "notification-only",

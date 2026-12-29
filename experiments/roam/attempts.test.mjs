@@ -1344,3 +1344,110 @@ test(
     });
   },
 );
+
+test(
+  "ADR 0080 only newly recorded evidence stamps the exact attempt, even across clock rollback",
+  { timeout: 30000 },
+  async (t) => {
+    const fixture = await start(t),
+      origin = scope();
+    const time = async (api) => (await api.evidence()).rows[0].recordedAt;
+    const future = Date.UTC(2100, 0, 1);
+    const binding = await fixture.at(origin, async (api) => {
+      const { attempt } = await api.create(intent());
+      const first = receipt(attempt);
+      await api.bind(first);
+      assert.equal(
+        await time(api),
+        undefined,
+        "no observation time from binding alone",
+      );
+      const before = Date.now();
+      await api.recordReview({ ...first, state: "needs-review" });
+      const recorded = await time(api);
+      assert.ok(
+        recorded >= before && recorded <= Date.now(),
+        "review time sampled during the local write",
+      );
+      return first;
+    });
+    // Model old databases and clock rollback by changing only the disposable
+    // metadata table. Reopen before exercising the real server API each time.
+    async function seed(sql) {
+      const db = new DatabaseSync(
+        join(fixture.server.dataDir, "server", "store.sqlite"),
+      );
+      try {
+        const { name } = db
+          .prepare("SELECT name FROM chord_tables WHERE name LIKE ?")
+          .get("%:mesh.federation.evidence-times");
+        assert.equal(
+          db
+            .prepare(sql.replace("TABLE", `"${name.replaceAll('"', '""')}"`))
+            .run().changes,
+          1,
+          "seed exactly one existing local timestamp",
+        );
+      } finally {
+        db.close();
+      }
+      await restart(fixture);
+    }
+    const one = observe(binding, decision("same"));
+    await seed(`UPDATE TABLE SET recordedAt=${future}`);
+    await fixture.at(origin, async (api) => {
+      assert.equal(
+        await api.recordReview({ ...binding, state: "needs-review" }),
+        "duplicate",
+      );
+      assert.equal(
+        await time(api),
+        future,
+        "duplicate review cannot refresh its own time",
+      );
+      const before = Date.now();
+      await notification(api, one);
+      const stamp = await time(api);
+      assert.ok(
+        stamp >= before && stamp <= Date.now() && stamp < future,
+        "outcome replaces review time despite clock rollback",
+      );
+    });
+    await seed("DELETE FROM TABLE");
+    const two = { ...one, revision: 2 };
+    await fixture.at(origin, async (api) => {
+      assert.equal(await api.reviseOutcome(one), "duplicate");
+      assert.equal(
+        await time(api),
+        undefined,
+        "duplicate cannot backfill a legacy outcome",
+      );
+      const before = Date.now();
+      assert.equal(await api.reviseOutcome(two), "applied");
+      const stamp = await time(api);
+      assert.ok(
+        stamp >= before && stamp <= Date.now(),
+        "a newer same-decision revision records its own time",
+      );
+      assert.equal((await api.listNotifications()).rows.length, 1);
+    });
+    await seed(`UPDATE TABLE SET recordedAt=${future}`);
+    await fixture.at(origin, async (api) => {
+      assert.equal(await api.reviseOutcome(one), "stale");
+      assert.equal(await api.reviseOutcome(two), "duplicate");
+      assert.equal(
+        await time(api),
+        future,
+        "stale and duplicate outcomes leave the recording time alone",
+      );
+    });
+    await seed("UPDATE TABLE SET revision=1");
+    await fixture.at(origin, async (api) =>
+      assert.equal(
+        await time(api),
+        undefined,
+        "a stamp for another revision must never be shown",
+      ),
+    );
+  },
+);

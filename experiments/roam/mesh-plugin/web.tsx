@@ -291,6 +291,7 @@ type Report = {
     continuation: string;
     dispatch: string;
     review?: boolean;
+    recordedAt?: number;
     session?: string;
     submission?: string;
     job?: string;
@@ -640,6 +641,20 @@ function OverseerView({ session }: { session: SessionId }) {
                 <p>
                   Assignment: <bdi>{row.assignment}</bdi>
                 </p>
+                {(row.outcome || row.review) && (
+                  <p>
+                    {row.recordedAt === undefined ? (
+                      "Time not recorded"
+                    ) : (
+                      <>
+                        Last recorded locally:{" "}
+                        <time dateTime={new Date(row.recordedAt).toISOString()}>
+                          {new Date(row.recordedAt).toISOString()}
+                        </time>
+                      </>
+                    )}
+                  </p>
+                )}
                 <p>
                   Policy: {row.continuation} · Dispatch: {row.dispatch}
                 </p>

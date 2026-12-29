@@ -230,3 +230,15 @@ agreed on decision `01a2c16c-a451-72d4-b2a3-76a4c5d5f6aa`, origin submission
 8. No repeated Start. Desktop visibility still needs human confirmation.
 This was a supervised restart with a fresh reader, not automatic restoration
 of authority or a restart of the host holding the pending request.
+
+**Desktop reopen failed.** Vid saw only a shimmer. At 10:59:50 UTC, 313 s
+after acceptance, the same origin had three `resolve_failed` events in
+`mesh.restart`'s `start` wrapper. No worker remained. The closed worker
+store last changed at 10:59:37. Read-only inspection of main 1 confirmed
+one submission (8, done), fixed input 7 and matching fixed answer 11.
+Artemis recorded three reads, two model POSTs and listener closure.
+The ADR 0093 early-open defect also affects late reads after worker exit:
+the stock conversation view needs a worker, but the single-use admission
+was consumed. Do not retry delivery or restore execution authority to read
+history. Test a passive owner-visible receipt with no worker next. The
+native conversation reopening requirement remains failed independently.

@@ -1,10 +1,18 @@
 # M8 — Daily-driver trial record
 
-**Planning only, 2026-12-29. No production trial or cutover authorized.**
+**Access preflight passed, 2026-12-29. No production trial or cutover authorized.**
 Baseline: `feat/roam-m6` at `75e6893` on Phobos and Artemis. Both shared
 installations remain on their restored configuration. Use disposable data,
 identities, grants and isolated services only. Never install a fixture on
 an existing server or expose either test harness to the LAN over HTTP.
+
+## Attended access preflight
+
+Vid confirmed both existing Roam sites worked from his phone over WireGuard:
+`https://roam-phobos.tadel.net` and `https://roam-artemis.tadel.net`. The
+separate desktop check returned HTTP 200 on both. This verifies access to
+the restored sites only, not a disposable viewer route, an Inbox answer,
+steering or cross-host execution. No new routes or sessions were created.
 
 ## Entry assessment
 

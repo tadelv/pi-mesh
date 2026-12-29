@@ -268,3 +268,10 @@ spent. Applied the server and web update; same PID 51627, no workers,
 original row still accepted submission 8, HTTPS 200. No new execution or
 owner sign-in. Signed-in display on this specific installation is not
 verified by those health checks. Native Coding late reopen remains failed.
+
+Vid confirmed the signed-in temporary Phobos app displayed “Read-only
+receipt · Phobos” and “Verified exchange”. At 12:00 UTC, the same server
+PID reported no workers and the attempt still had one accepted row for
+submission 8. This passes attended receipt visibility, not native Coding
+reopen. The no-start-request assertion comes from the headless test, not
+from the point-in-time worker count.

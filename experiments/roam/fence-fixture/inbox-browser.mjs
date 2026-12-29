@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import assert from "node:assert/strict";
 import { startChoice } from "./inbox.mjs";
-import { Browser, DESKTOP, owner } from "@earendil-works/pi-roam/v1/testing";
+import {
+  Browser,
+  DESKTOP,
+  PHONE,
+  owner,
+} from "@earendil-works/pi-roam/v1/testing";
 import {
   BACKGROUND_CONTEXT as c,
   SIGN_IN_STORAGE,
@@ -13,16 +18,16 @@ export async function choose(
   attempt,
   affirmative = startChoice,
   expected = [],
+  { viewport = DESKTOP, afterAnswer } = {},
 ) {
   const source = {
     roam: host.server,
     admin: await owner(host.server, c),
     port: host.server.port,
-    session: host.session,
   };
   const page = await Browser.start();
   try {
-    await page.size(DESKTOP);
+    await page.size(viewport);
     const origin = `http://127.0.0.1:${source.port}`;
     const issued = await source.roam.host.root(
       async (ctx) =>
@@ -43,9 +48,30 @@ export async function choose(
     await page.evaluate(
       `localStorage.setItem(${JSON.stringify(SIGN_IN_STORAGE)},${JSON.stringify(issued.token)})`,
     );
-    await page.open(`${origin}/at/w/${source.session}?app=pi.coding.app`);
+    await page.open(`${origin}/?app=pi.coding.app`);
 
-    await page.click("[data-coding-inbox-entry]");
+    if (viewport === PHONE) {
+      await page.wait(`!!document.querySelector('[data-coding-app="phone"]')`);
+      const shared = await page.evaluate(
+        `!!document.querySelector('[data-phone-menu]')`,
+      );
+      await page.click(
+        shared ? "[data-phone-menu]" : "[data-coding-rail-open]",
+      );
+      const panel = shared ? "[data-phone-navigation]" : "[data-coding-drawer]";
+      await page.wait(
+        // The rail can be hit-testable while still moving between press and release.
+        `(() => {
+          const drawer = document.querySelector('${panel}');
+          if (!drawer || drawer.getAnimations().some(a => a.playState === 'running')) return false;
+          const button = drawer.querySelector('[data-coding-inbox-entry]');
+          if (!button) return false;
+          const r = button.getBoundingClientRect();
+          return button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        })()`,
+      );
+      await page.click(`${panel} [data-coding-inbox-entry]`);
+    } else await page.click("[data-coding-inbox-entry]");
     await page.click(`[data-coding-inbox-row="${request}"]`);
     await page.wait(
       `document.querySelector('[data-coding-inbox-detail="${request}"]')?.textContent.includes('${attempt}')`,
@@ -82,6 +108,7 @@ export async function choose(
     await page.wait(
       `!document.querySelector('[data-coding-inbox-row="${request}"]')`,
     );
+    await afterAnswer?.(page, origin);
   } finally {
     await page.close();
   }

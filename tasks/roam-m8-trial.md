@@ -299,3 +299,30 @@ regressions passed. Withdrawing local permission before the answer sent
 nothing; revoking destination permission preserved the held turn. A lost
 receipt stayed unknown without another send. Removing the last local
 permission check in scratch failed the named withdrawal assertion.
+
+### Two-browser correction (ADR 0097, 29 Dec 2026)
+
+- `bash experiments/roam/test-delegation.sh --inbox` (same stock install
+  and headless shell as ADR 0096): two independently issued owner sign-ins,
+  separate storage, desktop native Start, then an open passive result view,
+  then phone-sized native Inbox steer. The test checks the same desktop
+  document before and after the phone answer. Decline leaves the tool held;
+  losing the receipt **after** the verified correction shows unconfirmed,
+  not GREEN. Neither sends again. Mutating the offline provider to require
+  a different correction failed `verified correction receipt only` with
+  `unknown` instead of `steered`. Eight Inbox browser cases passed.
+- Physical fresh-swarm discovery/mTLS run (`h97/lan.log`, exits 0/0):
+  Phobos `01a2c1d5-7ce9-70bc-b375-e02705fcb3c9`, Start
+  `01a2c1d5-840f-70bc-b375-e0962c3960a0`, attempt
+  `01a2c1d5-7cfd-70bc-b375-e054f218ed89` → Artemis
+  `01a2c1d5-7f38-7223-accc-ec0dc9d9c67d`, submission 8. Separate question
+  `01a2c1d5-915a-70bc-b375-e17794f842d9` after confirmed hold. One dispatch,
+  one steer, same worker (PID 50835), one start, two inputs sharing one
+  answer, zero queued. The destination checked the actual final answer
+  `Corrected marker: GREEN` before returning `steered`; the already-open
+  Phobos view displayed GREEN without reload. Zero Phobos worker starts.
+- Disposable stock servers only, both browsers on Phobos. The test harness
+  navigates to the result once after Start. This is a fixed control receipt
+  with a deterministic conditional provider, not a general transcript,
+  real-model steer, automatic continuation, physical iPhone test or change
+  to either signed-in M8 installation. Native reopening remains blocked.

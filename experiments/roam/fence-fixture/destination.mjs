@@ -36,6 +36,16 @@ export async function makeDestination(
     (script || recovery || probe.permission || probe.progress || probe.cost)
   )
     throw Error("Inference requires fresh isolated task");
+  if (
+    probe.correctionModel &&
+    (script ||
+      recovery ||
+      inference ||
+      probe.permission ||
+      probe.progress ||
+      probe.cost)
+  )
+    throw Error("Correction needs its own disposable provider");
   const requirePermission = probe.permission === true;
   let publication;
   let withdrawn = false,
@@ -100,6 +110,7 @@ export async function makeDestination(
         },
         {
           inference,
+          correctionModel: probe.correctionModel,
           ...(inference ? { idleMs: 120000 } : {}),
           progress: (target, phase) => {
             const current = progressGrant;
@@ -697,7 +708,9 @@ export async function makeDestination(
               host.server.host.root(
                 fn,
                 withAbortSignal(
-                  AbortSignal.timeout(inference ? 135000 : 65000),
+                  AbortSignal.timeout(
+                    inference ? 135000 : probe.correctionModel ? 30000 : 65000,
+                  ),
                   c,
                 ),
               )

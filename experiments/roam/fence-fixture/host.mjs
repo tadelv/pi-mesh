@@ -67,7 +67,16 @@ export async function makeHost(
   authority,
   script,
   seal,
-  { idleMs = 30000, packagedStore, review, progress, cost, inference } = {},
+  {
+    idleMs = 30000,
+    packagedStore,
+    review,
+    progress,
+    cost,
+    inference,
+    correctionModel,
+    receiptView,
+  } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "fence-"));
   let runtime;
@@ -106,7 +115,7 @@ export async function makeHost(
   );
   const storeDir = packagedStore ?? (await storeOnly(t));
   runtime = await openRuntime(
-    { dir, storeDir, inference },
+    { dir, storeDir, inference, correctionModel, receiptView },
     authority,
     seal,
     idleMs,
@@ -133,8 +142,9 @@ export async function makeHost(
       )
     ).workspace;
   });
-  const provider = inference
-    ? await inference.create(server, admin, project)
+  const custom = inference ?? correctionModel;
+  const provider = custom
+    ? await custom.create(server, admin, project)
     : await testModelProvider(
         server,
         {
@@ -300,7 +310,7 @@ function inspectSession(session) {
   return inspect;
 }
 async function openRuntime(
-  { dir, storeDir, dataDir, inference },
+  { dir, storeDir, dataDir, inference, correctionModel, receiptView },
   authority,
   seal,
   idleMs = 30000,
@@ -357,8 +367,16 @@ async function openRuntime(
   server = await testServer(
     {
       ...(dataDir ? { dataDir } : {}),
-      facets: [{ name: "test.fence-probe", facet }],
-      plugins: [inference?.plugin ?? TEST_MODEL_PROVIDER, dir, storeDir],
+      facets: [
+        { name: "test.fence-probe", facet },
+        ...(receiptView ? [receiptView.facet] : []),
+      ],
+      plugins: [
+        inference?.plugin ?? correctionModel?.plugin ?? TEST_MODEL_PROVIDER,
+        dir,
+        storeDir,
+        ...(receiptView ? [receiptView.dir] : []),
+      ],
       ...(inference ? { leaveOut: inference.leaveOut, recording: "none" } : {}),
       idleMs,
     },

@@ -95,7 +95,7 @@ status and control capabilities rather than building a parallel monitoring syste
 
 ## M8 — Daily-driver trial and cutover decision
 
-**[Trial planning started](roam-m8-trial.md); attended workflow not run.**
+**[Trial underway](roam-m8-trial.md); isolated and supervised proofs only. No cutover.**
 M7 demonstrated the long cold interval and the live-worker disconnection
 separately. Do not count those as an overnight two-host run or a release gate.
 

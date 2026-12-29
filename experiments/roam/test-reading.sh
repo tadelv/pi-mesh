@@ -3,7 +3,8 @@
 # Disposable stock server only. Never pass an existing data directory.
 set -euo pipefail
 umask 077
-: "${ROAM_MODULES:?Absolute path to Roam 1.12.0 dependencies}" "${CHROMIUM_BIN:?Absolute path to headless Chromium}"
+: "${ROAM_MODULES:?Absolute path to Roam 1.12.0 dependencies}"
+if [[ ${1:-} != --server-only ]]; then : "${CHROMIUM_BIN:?Absolute path to headless Chromium}"; fi
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/reading.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/home" "$scratch/tmp" "$scratch/view"
@@ -16,6 +17,12 @@ echo '{"name":"mesh.reading","version":"0.0.1","type":"module","peerDependencies
 node_modules/.bin/tsc --jsx react-jsx --noEmit --target es2022 --module nodenext --strict \
   --exactOptionalPropertyTypes --noUncheckedIndexedAccess --noUnusedLocals \
   --allowImportingTsExtensions --skipLibCheck --types node "$scratch/reading/"*.ts*
+if [[ ${1:-} == --server-only ]]; then
+  cd "$scratch"
+  env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH="$PATH" MESH_READING_SERVER_ONLY=1 \
+    node --test reading.test.mjs
+  exit
+fi
 if [[ ${1:-} == --navigation ]]; then
   repo=$PWD
   intercom=${INTERCOM_MODULES:-$HOME/.pi/agent/npm/node_modules}

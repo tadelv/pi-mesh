@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global AbortSignal */
+import { env } from "node:process";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { access, writeFile, stat, appendFile } from "node:fs/promises";
@@ -93,9 +94,10 @@ test("ADR 0098 only owner words and stopped assistant text survive", () => {
   for (const reason of ["toolUse", "aborted", "error"])
     assert.equal(projectText(answer(reason), "owner"), undefined);
 });
+const serverOnly = env.MESH_READING_SERVER_ONLY === "1";
 for (const retirement of ["disable", "remove"])
   test(
-    `ADR 0099 automatically captured ordinary conversation; ADR 0100 ${retirement}`,
+    `ADR 0099 automatically captured ordinary conversation; ADR 0100 ${retirement} (${serverOnly ? "server only" : "Chromium"})`,
     { timeout: 60000 },
     async (t) => {
       let allowed, firstDigest, stale, override;
@@ -311,7 +313,8 @@ for (const retirement of ["disable", "remove"])
           c,
         );
         await assert.rejects(read(stranger), /denied|forbidden|owner|access/i);
-        await display(server, admin, viewport, expected, session);
+        if (!serverOnly)
+          await display(server, admin, viewport, expected, session);
         assert.deepEqual(
           attempts,
           [session],

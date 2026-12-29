@@ -384,3 +384,49 @@ a staged replacement, rejected another read and refused rearming. A second
 cleanup was harmless. Removing the stock `SessionRemoved` callback in a
 scratch run failed `retirement revokes even the in-memory pin`. This does
 not erase copies already delivered to a browser or enable live retention.
+
+## M8 checkpoint — 29 Dec 2026, do not promote
+
+**Reader:** `1d7683a` (retirement), `cce5f19` (MeshNavigation consumer).
+Run `bash experiments/roam/test-reading.sh`, then `bash experiments/roam/test-reading.sh --navigation`
+with the stock modules and Chromium paths. The latter requires a built
+agent and pi-intercom/tsx (`INTERCOM_MODULES`, default `~/.pi/agent/npm/node_modules`).
+
+| Host | Evidence | Limitation |
+| --- | --- | --- |
+| Phobos, macOS 27.2.1 arm64 | Three capture/retention cases and separate navigation test passed | Disposable loopback pair |
+| Artemis, macOS 26.6.2 arm64 | Same three cases and navigation passed; repeated navigation from an isolated rebuilt checkout without warnings | Existing agent dist lacked newer observer exports; not rebuilt in place |
+| Linux arm64, Docker on Phobos | Three `--server-only` cases passed with no external network, unprivileged user, read-only root and temporary test directory | Not a Pi, no Linux browser or Mesh pair |
+
+All used Node 26.15.1, stock Roam 1.12.0 and synthetic turns. Linux used
+`node:26.15.1-bookworm-slim` (digest `sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214`),
+stock dependencies with lock-verified esbuild Linux arm64 0.28.2, and the
+repository TypeScript compiler. `--server-only` omits Chromium, not the
+worker admission, committed text, lifecycle or access assertions.
+
+Each Mac independently ran two stock servers, real brokers and authenticated
+Mesh agents. Desktop and phone-sized Chromium followed the exact saved-text
+link from the independent consumer. Source login alone landed signed out on
+the destination. Separate destination login revealed the exact saved input
+and answer. An incorrect selector failed without falling back to Coding.
+Withdrawal removed both links from a fresh roster. No source worker request,
+only the original destination start. These are not cross-Mac browser runs.
+
+**Decision:** retain the current services. The supervised trials required
+operator provisioning, SSH and separate restart coordination. The physical
+phone, correction and passive reopen proofs remain separate; no single
+no-terminal M4 workflow, native late reopen, direct TUI attachment, actual
+Pi compatibility or host-enforced recovery proof. The two Macs' production
+HTTPS endpoints returned 200; both reported stock 1.12.0, no Mesh plugin
+and no active `roam-mesh.json`. No production rollout or trial withdrawal
+performed. The earlier rollback rehearsal is not a rollback of the current
+temporary sites. Preserve the withdrawal deadline above.
+
+**Maintenance:** since `75e6893` through `cce5f19`, 64 changed files,
+5,681 added and 38 removed lines including documentation. The trial adds
+local snapshot storage/cleanup, two UI surfaces, worker observation,
+pinned bindings, transient services and verification harnesses. No existing
+service retired. No evidence yet of a net reduction. The isolated execution
+fixtures are not deliverable plugins. The current federation bundle includes
+chat and a worker runner wrapper, not just the passive Overseer. A passive
+production canary needs a constrained artifact and separate approval.

@@ -555,3 +555,30 @@ Chromium and a separate Artemis Pi passed the physical rehearsal. Attempt
 `01a2c26f-031d-733e-ac28-fac89c3145b9`, job
 `214b1f27-fa8e-4277-b2d2-bd6152a8b98a`, one dispatch, six reads, one
 accepted follow-up, exits 0/0. This is not a physical phone result.
+
+### ADR 0106 — Attended run and withdrawal, 29 December 2026
+
+Vid confirmed the dedicated desktop receipt: **27 passed, 0 skipped**, one
+accepted follow-up. The displayed origin `01a2c270-f8fa-73cf-8bf8-635d7814b7ff`
+(main 1) and attempt `01a2c270-f90e-73cf-8bf8-63a13393c569` match both
+controller evidence and the signed-in temporary Phobos Inbox. UTC answers:
+
+| Request | Action | Time |
+| --- | --- | --- |
+| `01a2c271-0165-74d8-ab18-ec311327b404` | Start once | 15:37:17 |
+| `01a2c272-e0ae-74d8-ab18-ecbd512d8df1` | Steer once | 15:38:14 |
+| `01a2c273-bcda-74d8-ab18-ecfe1360fba4` | Run tests once | 15:38:19 |
+
+One dispatch, six authenticated reads, one settled Pi run, one origin start.
+Artemis job `0789c29b-b42a-4da3-97ed-3c25958898b8`, session
+`01a2c272-df77-73eb-baeb-611a9fb676f8`, PID 97614; independent TAP check
+found 27 passing entries and zero failures, cancellations, skips or todo.
+Both controllers exited 0. No pending question. Removed only `mesh.phone`;
+the plugin list matched the pretrial list byte for byte. Temporary Phobos
+PID unchanged, no workers; Artemis trial listener closed, trial Pi exited,
+production worker retained its pretrial PID, parent and creation time.
+Both production HTTPS origins and temporary Phobos returned 200.
+
+The answers establish the owner actions, not the device, network path or
+absence of a manual refresh. The continuation was in a separate disposable
+conversation, not an ordinary signed-in session. No production promotion.

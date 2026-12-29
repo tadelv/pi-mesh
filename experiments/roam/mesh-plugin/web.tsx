@@ -338,6 +338,7 @@ function RecordedAttention({ rows }: { rows: Report["attempts"] }) {
 }
 
 type RemoteStatus = {
+  expired?: string[];
   peer: string;
   available: boolean;
   rows: {
@@ -362,7 +363,10 @@ function remoteState(
   const host = hosts?.find((h) => h.peer === peer);
   if (!host?.available) return "observer unavailable";
   const report = host.rows.find((row) => row.session === session);
-  if (!report) return "run state not shared";
+  if (!report)
+    return host.expired?.includes(session)
+      ? "snapshot expired · current state unknown"
+      : "run state not shared";
   return (
     <>
       <p>Worker: {report.worker} · last report</p>
@@ -454,32 +458,53 @@ function OverseerView({ session }: { session: SessionId }) {
         const elapsed = performance.now() - started;
         const lifetime = 15000 - elapsed;
         if (lifetime <= 0) throw Error("Expired observation");
-        let remaining = lifetime;
-        const fresh = remote?.map((h) => ({
-          ...h,
-          rows: h.rows.filter((r) => r.remaining > elapsed),
-        }));
-        for (const h of fresh ?? []) {
-          for (const row of h.rows)
-            remaining = Math.min(remaining, row.remaining - elapsed);
-        }
+        clearTimeout(stale);
+        clearTimeout(expiry);
+        // ADR 0083: compare every deadline to the original request start.
+        // An early row never invalidates another peer or the local roster.
+        const prune = (reports: RemoteStatus[], age: number) =>
+          reports.map((h) => {
+            const expired = [...(h.expired ?? [])];
+            const rows = h.rows.filter((row) => {
+              if (row.remaining > age) return true;
+              expired.push(row.session);
+              return false;
+            });
+            return { ...h, rows, expired };
+          });
+        const schedule = (current: RemoteStatus[]) => {
+          let next = 15000;
+          for (const host of current)
+            for (const row of host.rows) next = Math.min(next, row.remaining);
+          if (next >= 15000) return;
+          expiry = setTimeout(
+            () => {
+              if (controller.signal.aborted || disposed) return;
+              const age = performance.now() - started;
+              if (age >= 15000) {
+                setSnapshot(undefined);
+                setMessage("Observation expired.");
+                return;
+              }
+              const fresh = prune(current, age);
+              setSnapshot((previous) =>
+                previous?.remote === current
+                  ? { ...previous, remote: fresh }
+                  : previous,
+              );
+              schedule(fresh);
+            },
+            Math.max(1, Math.ceil(next - (performance.now() - started))),
+          );
+        };
+        const fresh = remote && prune(remote, elapsed);
         setSnapshot({
           local,
           ...(fresh ? { remote: fresh, checked: Date.now() } : {}),
           ...(pending === undefined ? {} : { pending }),
           ...(hosts ? { hosts } : {}),
         });
-        clearTimeout(stale);
-        clearTimeout(expiry);
-        if (remaining < lifetime)
-          expiry = setTimeout(() => {
-            if (controller.signal.aborted || disposed) return;
-            setSnapshot((previous) =>
-              previous?.remote === fresh && previous
-                ? { ...previous, remote: [] }
-                : previous,
-            );
-          }, remaining);
+        if (fresh) schedule(fresh);
         stale = setTimeout(() => {
           setSnapshot(undefined);
           setMessage("Observation expired.");

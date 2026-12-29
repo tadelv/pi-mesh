@@ -595,6 +595,43 @@ async function browserLink(source, remote, history) {
           `(()=>{const history=${recorded};if(!history)return false;const row=Array.from(history.querySelectorAll('details')).find(d=>d.textContent.includes(${JSON.stringify(history.marker)}));if(!row)return false;row.open=true;return row.clientWidth>0&&row.scrollWidth<=row.clientWidth+1&&row.querySelector('bdi')?.getBoundingClientRect().height>20})()`,
         ),
     );
+    await history.stagger(async (ids) => {
+      const rows = () =>
+        page.evaluate(`(()=>{
+        const list=Array.from(document.querySelectorAll('[aria-label="Current observations"] li'));
+        return ${JSON.stringify(ids)}.map(id=>list.find(x=>x.textContent.includes(id))?.textContent??'');
+      })()`);
+      await page.evaluate(
+        `Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Refresh status').click()`,
+      );
+      await untilClause(
+        "both independently timed sleeping reports are visible",
+        async () =>
+          (await rows()).every((x) => x.includes("Worker: not running")),
+      );
+      await untilClause(
+        "shorter snapshot expires without dropping its still-fresh sibling",
+        async () => {
+          const [first, second] = await rows();
+          return (
+            first.includes("snapshot expired") &&
+            !first.includes("Worker:") &&
+            !first.includes("Main ·") &&
+            second.includes("Worker: not running")
+          );
+        },
+      );
+      await untilClause(
+        "second deadline prunes the remaining worker without reviving the earlier report",
+        async () =>
+          (await rows()).every(
+            (x) =>
+              x.includes("snapshot expired") &&
+              !x.includes("Worker:") &&
+              !x.includes("Main ·"),
+          ),
+      );
+    });
     await page.evaluate(
       `Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));true`,
     );
@@ -654,10 +691,11 @@ test(
         });
       const source = await fixture(closers);
       const destination = await fixture(closers);
+      const expectedSessions = [destination.session];
       const assertSameSessions = async (clause) =>
         assert.deepEqual(
           [await source.sessions(), await destination.sessions()],
-          [[source.session], [destination.session]],
+          [[source.session], [...expectedSessions].sort()],
           clause,
         );
       await assertSameSessions(
@@ -1081,6 +1119,53 @@ test(
           "a recorded notification has no corresponding visible attempt",
         );
         await browserLink(source, remote, {
+          async stagger(check) {
+            const { RunReports } = await import(
+              new URL("./roam-observer.js", pathToFileURL(M6_AGENT_MODULE))
+            );
+            const original = RunReports.prototype.read;
+            const panels = [];
+            const ids = [];
+            try {
+              for (let i = 0; i < 2; i++) {
+                const session = await destination.anotherSession();
+                expectedSessions.push(session);
+                ids.push(session);
+                const side = { ...destination, session };
+                const panel = await as(side);
+                panels.push(panel);
+                assert.equal(
+                  await panel((p, ctx) =>
+                    p.participate({ enabled: true }, ctx),
+                  ),
+                  true,
+                );
+                assert.equal(await overseer(side, side.admin, "share"), true);
+              }
+              // Shorten both real reports to different lifetimes; never extend either.
+              RunReports.prototype.read = function (epoch, v) {
+                return original
+                  .call(this, epoch, v)
+                  .map((row) =>
+                    row.session === ids[0]
+                      ? { ...row, ageMs: Math.max(row.ageMs, 13000) }
+                      : row.session === ids[1]
+                        ? { ...row, ageMs: Math.max(row.ageMs, 11300) }
+                        : row,
+                  );
+              };
+              await check(ids);
+              assert.deepEqual(
+                destination.starts,
+                [],
+                "seeing both real shares never demanded a worker",
+              );
+            } finally {
+              RunReports.prototype.read = original;
+              for (const panel of panels)
+                await panel((p, ctx) => p.participate({ enabled: false }, ctx));
+            }
+          },
           marker,
           decision,
           original: original.attemptId,

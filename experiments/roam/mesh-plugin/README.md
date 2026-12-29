@@ -94,3 +94,9 @@ review or latest outcome revision (UTC). Repeated reads do not refresh it.
 It is not the time of remote activity, delivery or contact. Older records
 can show **Time not recorded**. Use revision, not clock order, to distinguish
 successive reports.
+
+Remote reports expire independently. **Snapshot expired** means the pane
+removed that session's worker and run information while the rest of the
+same authorized roster is still valid. It does not mean stopped, failed or
+idle. A fresh roster has no memory of expired entries. Existing navigation
+is not an attempt binding or an observation grant.

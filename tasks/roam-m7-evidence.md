@@ -766,3 +766,15 @@ forcing both inert failed the second-refusal assertion. This is a new
 start-pass observation, not proof of a repeated tool effect. Only the
 simulated operator's disposable test code changed, not a locked owner
 preference, system policy or live plugin. No change to production authority.
+
+## ADR 0083 — staggered expiry on the phone-width pane
+
+Before the fix, expiration of the earliest report discarded the whole
+remote list. Packaged Chromium reproduced the failure at “shorter snapshot
+expires without dropping its still-fresh sibling”. Two additional actual
+disposable sessions on one host each opted in and shared; the test only
+increased their reported ages to exercise two separate deadlines before the
+next refresh. Both sleeping worker states were initially visible. First one,
+then both, showed expiry without worker or run details. Neither started a
+worker. The inventory check accounts for exactly the sessions the setup
+created. No new remote visibility or automatic publication.

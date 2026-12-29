@@ -158,11 +158,17 @@ export function confirmationRequest(value: unknown): RoamConfirmation {
 export const controls = ["roam.stop", "roam.abort", "roam.steer"] as const;
 export type Control = (typeof controls)[number];
 export type DedicatedSkill =
-  Control | "roam.confirm" | "roam.delegate" | "roam.outcome" | "roam.pending";
+  | Control
+  | "roam.confirm"
+  | "roam.delegate"
+  | "roam.awaitOutcome"
+  | "roam.outcome"
+  | "roam.pending";
 export function dedicatedSkill(skill: string): skill is DedicatedSkill {
   return (
     skill === "roam.confirm" ||
     skill === "roam.delegate" ||
+    skill === "roam.awaitOutcome" ||
     skill === "roam.outcome" ||
     skill === "roam.pending" ||
     controls.some((k) => k === skill)

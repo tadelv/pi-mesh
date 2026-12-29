@@ -172,6 +172,13 @@ export interface AgentServerOptions extends SkillRegistryOptions {
       request: RoamDelegationAcceptance,
       recheck: DelegationCheck,
     ) => Promise<{ projection: unknown; authorizeRelease: () => boolean }>;
+    /** ADR 0072: separate bounded observer. Abort must release all demand. */
+    awaitOutcome?: (
+      peerId: string,
+      request: RoamDelegationAcceptance,
+      recheck: DelegationCheck,
+      signal: AbortSignal,
+    ) => Promise<{ projection: unknown; authorizeRelease: () => boolean }>;
     /** ADR 0065. Not implied by outcome access. */
     readPending?: (
       peerId: string,
@@ -412,6 +419,7 @@ export class HttpAgentServer implements AgentServer {
   private readonly tlsServers: HttpsServer[] = [];
   private readonly delegation?: { tls: RoamTlsConfig; skills: SkillRegistry };
   private delegationBinding: RoamTlsBinding | undefined;
+  private outcomeWait: AbortController | undefined;
   private readonly tlsSockets = new Set<Socket>();
   private swarmKey: Uint8Array | undefined;
   /**
@@ -547,6 +555,22 @@ export class HttpAgentServer implements AgentServer {
             }
           });
       }
+      const observe = options.roamDelegation.awaitOutcome;
+      if (observe)
+        skills.register("roam.awaitOutcome", async (args) => {
+          const { peerId, request, recheck, socket } = args as {
+            peerId: string;
+            request: RoamDelegationAcceptance;
+            recheck: DelegationCheck;
+            socket: Socket;
+          };
+          return this.waitForOutcome(
+            socket,
+            recheck,
+            request,
+            (check, signal) => observe(peerId, { ...request }, check, signal),
+          );
+        });
       const confirm = options.roamDelegation.confirm;
       if (confirm)
         skills.registerExecution("roam.confirm", async (args) => {
@@ -759,6 +783,7 @@ export class HttpAgentServer implements AgentServer {
 
   private closeTls() {
     this.delegationBinding = undefined;
+    this.outcomeWait?.abort();
     const pending = this.tlsServers
       .splice(0)
       .map((server) => closeListener(server));
@@ -1253,7 +1278,14 @@ export class HttpAgentServer implements AgentServer {
       const remoteTls = caller !== undefined;
       if (caller?.binding.profile === "delegation") {
         if (!dedicatedSkill(call.skill)) throw restrictedTls();
-        return this.delegate(params, call.input, principal, caller, call.skill);
+        return this.delegate(
+          params,
+          call.input,
+          principal,
+          caller,
+          call.skill,
+          incoming.socket,
+        );
       }
       if (dedicatedSkill(call.skill)) throw restrictedTls();
       const observer = caller?.binding.profile === "observer";
@@ -1458,6 +1490,7 @@ export class HttpAgentServer implements AgentServer {
     principal: Principal,
     caller: RoamTlsCaller,
     skill: DedicatedSkill,
+    socket: Socket,
   ): Promise<unknown> {
     const skills = this.delegation?.skills;
     const peerId = caller.peerId;
@@ -1512,9 +1545,68 @@ export class HttpAgentServer implements AgentServer {
           recheck: Object.assign(recheck, {
             generation: caller.binding.generation,
           }),
+          ...(skill === "roam.awaitOutcome" ? { socket } : {}),
         }),
       ),
     };
+  }
+
+  private async waitForOutcome(
+    socket: Socket,
+    recheck: DelegationCheck,
+    request: RoamDelegationAcceptance,
+    observe: (
+      check: DelegationCheck,
+      signal: AbortSignal,
+    ) => Promise<{ projection: unknown; authorizeRelease: () => boolean }>,
+  ) {
+    // ADR 0072: timing out the caller does not free capacity. A broken
+    // adapter ignoring cancellation must not accumulate abandoned waits.
+    const unavailable = () =>
+      new PiMeshError(-32004, "Roam outcome unavailable");
+    if (this.outcomeWait || socket.destroyed) throw unavailable();
+    const controller = new AbortController();
+    this.outcomeWait = controller;
+    const { signal } = controller;
+    const deadline = performance.now() + 2500;
+    const cancel = () => controller.abort();
+    const timer = setTimeout(cancel, 2500);
+    socket.once("close", cancel);
+    const stopped = new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(unavailable()), {
+        once: true,
+      }),
+    );
+    const check = () => {
+      recheck();
+      if (signal.aborted || socket.destroyed || performance.now() >= deadline)
+        throw unavailable();
+    };
+    try {
+      const result = Promise.resolve()
+        .then(() => {
+          check();
+          return observe(
+            Object.assign(check, { generation: recheck.generation }),
+            signal,
+          );
+        })
+        .finally(() => {
+          this.outcomeWait = undefined;
+        });
+      const observed = await Promise.race([result, stopped]);
+      const report = verifiedOutcome(observed.projection, request);
+      check();
+      if (observed.authorizeRelease() !== true) throw unavailable();
+      // A synchronous grant callback can itself cross the deadline.
+      check();
+      return report;
+    } catch {
+      throw unavailable();
+    } finally {
+      clearTimeout(timer);
+      socket.off("close", cancel);
+    }
   }
 
   private async streamMessage(

@@ -198,6 +198,11 @@ export const SKILL_CLASSIFICATION: Record<Skill, SkillClassification> = {
   "roam.stop": { exposure: "peer", requires: "none", delegationOnly: true },
   "roam.abort": { exposure: "peer", requires: "none", delegationOnly: true },
   "roam.pending": { exposure: "peer", requires: "none", delegationOnly: true },
+  "roam.awaitOutcome": {
+    exposure: "peer",
+    requires: "none",
+    delegationOnly: true,
+  },
   "roam.outcome": { exposure: "peer", requires: "none", delegationOnly: true },
   "roam.delegate": {
     exposure: "gated",

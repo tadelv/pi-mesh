@@ -41,6 +41,7 @@ export function tlsJson(
   path: string,
   value?: unknown,
   headers: Record<string, string> = {},
+  timeoutMs = 1500,
 ) {
   const body = value === undefined ? undefined : JSON.stringify(value);
   return new Promise<{
@@ -81,7 +82,7 @@ export function tlsJson(
       },
     );
     req.on("error", reject);
-    req.setTimeout(1500, () =>
+    req.setTimeout(timeoutMs, () =>
       req.destroy(new Error("fixture request timed out")),
     );
     req.end(body);

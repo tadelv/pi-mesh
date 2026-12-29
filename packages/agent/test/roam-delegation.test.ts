@@ -32,6 +32,9 @@ import {
   writeRoamConfig,
 } from "./roam-tls-fixture.js";
 
+type Observe = NonNullable<
+  NonNullable<AgentServerOptions["roamDelegation"]>["awaitOutcome"]
+>;
 type Place = NonNullable<AgentServerOptions["roamDelegation"]>["place"];
 const identity = {
   peerId: "aaaaaaaa-1111-4111-8111-111111111111",
@@ -115,6 +118,7 @@ async function start(
   readPending?: NonNullable<
     AgentServerOptions["roamDelegation"]
   >["readPending"],
+  awaitOutcome?: Observe,
 ) {
   // Hold all three ports concurrently so fixture configs cannot collide.
   const held = await Promise.all(
@@ -171,6 +175,7 @@ async function start(
         ...(controls ? { controls } : {}),
         ...(confirm ? { confirm } : {}),
         ...(readPending ? { readPending } : {}),
+        ...(awaitOutcome ? { awaitOutcome } : {}),
       },
     }),
   });
@@ -1107,4 +1112,230 @@ it("ADR 0065 independent held observation is passive, redacted and reauthorized 
     "withdrawn before release",
   ).toMatchObject(unavailable);
   expect(place).not.toHaveBeenCalled();
+});
+
+const waitRefusal = {
+  error: { code: -32004, message: "Roam outcome unavailable" },
+};
+const waitPorts = (
+  observe: Observe,
+  place: Place = async () => {
+    throw Error("no placement");
+  },
+) =>
+  start(
+    place,
+    { spawnPolicy: parseSpawnPolicy("", "") },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    observe,
+  );
+it("ADR 0072 exact wait is independent, passive, profile-only and verifies release", async () => {
+  const input = accepted(newAttempt()),
+    body = wire(input, "roam.awaitOutcome"),
+    projection = { ...input, revision: 1, outcome: { kind: "completed" } };
+  const place = vi.fn<Place>(async (_, request) => accepted(request));
+  const positive = async () => ({ projection, authorizeRelease: () => true });
+  const absent = await start(place, {}, positive);
+  expect(
+    (await rpc(absent.delegation, body)).body,
+    "ordinary read does not install wait",
+  ).toMatchObject(unauthorized);
+  const observe = vi.fn<Observe>(positive);
+  const ports = await waitPorts(observe, place);
+  expect(
+    (await plain(ports.ordinary, "/", body, headers(body))).body,
+  ).toMatchObject(unauthorized);
+  for (const port of [ports.observer, ports.relay])
+    expect((await rpc(port, body)).body).toMatchObject(unauthorized);
+  for (const method of ["message/stream", "tasks/get", "roam.awaitOutcome"])
+    expect(
+      (await rpc(ports.delegation, wire(input, "roam.awaitOutcome", method)))
+        .body,
+    ).toMatchObject(unauthorized);
+  expect(
+    (await rpc(ports.delegation, wire(input, "roam.outcome"))).body,
+    "wait cannot install snapshot",
+  ).toMatchObject(unauthorized);
+  for (const bad of [
+    newAttempt(),
+    { ...input, timeout: 9999 },
+    { ...input, submission_id: "03" },
+  ])
+    expect(
+      (await rpc(ports.delegation, wire(bad, "roam.awaitOutcome"))).body,
+    ).toMatchObject({ error: { code: -32602 } });
+  expect(observe).not.toHaveBeenCalled();
+  const proof = headers(body);
+  expect((await rpc(ports.delegation, body, proof)).body).toMatchObject({
+    result: { message: { parts: [{ data: { result: projection } }] } },
+  });
+  expect(observe).toHaveBeenCalledWith(
+    peer.peerId,
+    input,
+    expect.any(Function),
+    expect.any(AbortSignal),
+  );
+  expect((await rpc(ports.delegation, body, proof)).body).toMatchObject(
+    unauthorized,
+  );
+  for (const bad of [
+    { ...projection, text: "private" },
+    { ...projection, attempt_id: randomUUID() },
+    { ...projection, revision: 0 },
+  ]) {
+    observe.mockResolvedValueOnce({
+      projection: bad,
+      authorizeRelease: () => true,
+    });
+    expect(
+      (await rpc(ports.delegation, body)).body,
+      "reject mismatched wait result",
+    ).toMatchObject(waitRefusal);
+  }
+  observe.mockResolvedValueOnce({ projection, authorizeRelease: () => false });
+  expect(
+    (await rpc(ports.delegation, body)).body,
+    "lost wait grant at release",
+  ).toMatchObject(waitRefusal);
+  expect(place).not.toHaveBeenCalled();
+});
+
+for (const mode of ["disconnect", "shutdown", "deadline"] as const)
+  it(`ADR 0072 ${mode} aborts the observer and bounds abandoned work`, async () => {
+    let entered!: (signal: AbortSignal) => void, finish!: () => void;
+    const begun = new Promise<AbortSignal>((resolve) => {
+      entered = resolve;
+    });
+    const paused = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const input = accepted(newAttempt()),
+      body = wire(input, "roam.awaitOutcome");
+    const projection = {
+      ...input,
+      revision: 1,
+      outcome: { kind: "completed" },
+    };
+    const observe = vi.fn<Observe>(async (_peer, _request, _check, signal) => {
+      entered(signal);
+      await paused;
+      return { projection, authorizeRelease: () => true };
+    });
+    const { delegation, server } = await waitPorts(observe);
+    const client = new AbortController();
+    const began = performance.now();
+    const result = tlsJson(
+      delegation,
+      { ...credentials(), signal: client.signal },
+      "/",
+      body,
+      headers(body),
+      4500,
+    ).catch(() => null);
+    const signal = await Promise.race([
+      begun,
+      result.then(() => {
+        throw Error("wait not admitted");
+      }),
+    ]);
+    expect(signal.aborted).toBe(false);
+    expect(
+      (await rpc(delegation, body)).body,
+      "only one outstanding observation",
+    ).toMatchObject(waitRefusal);
+    if (mode === "disconnect") client.abort();
+    if (mode === "shutdown") await server.stop();
+    if (mode === "deadline") {
+      expect(
+        (await result)?.body,
+        "server must time out without the adapter",
+      ).toMatchObject(waitRefusal);
+      const elapsed = performance.now() - began;
+      expect(
+        elapsed,
+        "2500ms observer deadline must not expire early",
+      ).toBeGreaterThanOrEqual(2450);
+      expect(
+        elapsed,
+        "2500ms observer deadline plus loopback scheduling margin",
+      ).toBeLessThan(3250);
+    } else expect(await result).toBeNull();
+    await vi.waitFor(
+      () => expect(signal.aborted, `${mode} must abort the adapter`).toBe(true),
+      { timeout: 800 },
+    );
+    if (mode !== "shutdown")
+      expect(
+        (await rpc(delegation, body)).body,
+        "unsettled adapter keeps its slot after cancellation",
+      ).toMatchObject(waitRefusal);
+    expect(observe).toHaveBeenCalledTimes(1);
+    finish();
+    if (mode !== "shutdown")
+      expect(
+        (await rpc(delegation, body)).body,
+        "settled adapter frees capacity",
+      ).toHaveProperty("result");
+  }, 7500);
+
+it("ADR 0072 denies a grant callback crossing the monotonic deadline", async () => {
+  const input = accepted(newAttempt()),
+    body = wire(input, "roam.awaitOutcome");
+  const now = performance.now.bind(performance);
+  let offset = 0;
+  const clock = vi
+    .spyOn(performance, "now")
+    .mockImplementation(() => now() + offset);
+  try {
+    const { delegation } = await waitPorts(async () => ({
+      projection: { ...input, revision: 1, outcome: { kind: "completed" } },
+      authorizeRelease: () => {
+        offset = 2501;
+        return true;
+      },
+    }));
+    const result = await rpc(delegation, body);
+    expect(offset, "positive grant reached the deadline boundary").toBe(2501);
+    expect(result.body, "late grant success must not escape").toMatchObject(
+      waitRefusal,
+    );
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("ADR 0072 rechecks transport credentials after observing a real pairing change", async () => {
+  const input = accepted(newAttempt()),
+    body = wire(input, "roam.awaitOutcome"),
+    path = join(dir, `wait-${randomUUID()}.json`);
+  let changed = false;
+  const { delegation } = await start(
+    async (_, request) => accepted(request),
+    { controlCredentialsPath: path },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_peer, _request, recheck) => {
+      recheck();
+      await saveControlCredential(
+        { ...controlCredential, controlId: peer.peerId },
+        { path },
+      );
+      changed = true;
+      return {
+        projection: { ...input, revision: 1, outcome: { kind: "completed" } },
+        authorizeRelease: () => true,
+      };
+    },
+  );
+  const result = await rpc(delegation, body);
+  expect(changed, "observer initially authorized before pairing").toBe(true);
+  expect(
+    result.body,
+    "pairing during a wait invalidates the prior peer",
+  ).toMatchObject(waitRefusal);
 });

@@ -143,3 +143,41 @@ and a subsequent 43.84 s request. The latter is endpoint timing, not a
 correlated Mesh receipt. It exceeds ADR 0091's 18 s sample and 28 s overall
 budget. Do not rely on that schedule for interactive work, classify a missed
 sample as failure, or resend. No cross-host execution was tested here.
+
+## ADR 0093 — Attended delegation staged
+
+Vid approved one isolated cross-host delegation. The owner on Phobos
+starts one fixed missing-value task; the Artemis owner may release only
+its verified status and decision ID. The destination uses a separate
+fenced worker, not the existing user conversation or its provider account.
+The phone decision authorizes disclosure, not the supply of a missing value.
+The private planning conversation on Phobos has a deterministic, tool-free
+notice provider, not a second inference model. No live steering, restart
+while pending or production recovery is claimed. See [ADR 0093](../docs/adr/0093-attended-delegation.md).
+
+Before arming: scoped lint, strict stock typecheck, packaged plugin checks
+on both Macs and ten focused tests passed. From the repo root, copy
+`experiments/roam/attended.test.mjs` and the sibling `attended`,
+`fence-fixture` and `mesh-plugin` directories into a short private scratch
+path beside stock 1.12.0 `node_modules`. Use a disposable HOME and TMPDIR,
+ESM package and Node 26.15.1; run `node --test attended.test.mjs` there.
+The client tests shorten the sample in scratch copies only. A real failure
+caught a busy snapshot after Durable settlement: recording the verified
+receipt rechecks identity but does not require the previous turn's idle
+snapshot. The pre-submit claim still needs idle and an empty history.
+
+A separate two-Mac rehearsal used disposable stock servers, automated
+owners, fresh pinned mTLS discovery, a 25 s sample and the isolated Gemma
+model (two real POSTs). One dispatch, three reads and an accepted notice
+for decision `01a2c155-b85c-733f-ad6d-3bbef2566fad`. Both operators exited,
+private model listener closed. The initial sandbox profile failed before
+any dispatch because macOS only permits localhost or wildcard TCP host
+filters. Phobos permits outbound TCP to the selected port; the agent pins
+the destination IP, certificate and peer, not the sandbox.
+
+Attended run: origin `01a2c158-ac32-765c-aa16-63c883201c71`, attempt
+`01a2c158-ac4e-765c-aa16-6419dfa6d074`, destination
+`01a2c158-c065-7433-9294-59bbd06a0cab`. One pending Phobos owner request
+`01a2c158-c61c-765c-aa16-641baf224de3` as of 10:29 UTC. No placement at
+staging. Both temporary controller jobs are one-shot and non-persistent;
+include their scoped trial material in withdrawal. Never reload to retry.

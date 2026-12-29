@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/* global AbortSignal,fetch */
+import { randomBytes, randomUUID } from "node:crypto";
+import { env } from "node:process";
+import { mkdir, writeFile, mkdtemp, realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+const mesh = await import(join(env.M7_ROOT, "packages/agent/dist/index.js"));
+export async function freshAgent(t) {
+  const id = randomUUID(),
+    peerId = randomUUID(),
+    key = randomBytes(32),
+    nonce = randomUUID();
+  const home = await realpath(await mkdtemp(join(env.HOME, "job-"))),
+    project = join(home, "project"),
+    sessionsRoot = join(home, "sessions"),
+    binary = join(home, "pi");
+  await mkdir(project);
+  await mkdir(sessionsRoot);
+  const wrapper = `#!/bin/sh\nexport TRIAL_MARKER=${nonce}\nexec node "$TEST_PI_CLI" --no-extensions --no-skills --no-prompt-templates --no-context-files --tools check_marker -e "$TEST_EXTENSION" --provider mesh-offline --model offline "$@"\n`;
+  env.TEST_EXTENSION = resolve("rpc-fixture/extension.mjs");
+  await writeFile(binary, wrapper, { mode: 0o700, flag: "wx" });
+  const events = [];
+  let starts = 0;
+  const spawn = mesh.createPiSpawner({
+    workspaceRoot: project,
+    piBinary: binary,
+    sessionsRoot,
+  });
+  const jobs = new mesh.JobManager({
+    spawnJob: (spec, report) => {
+      starts++;
+      return spawn(spec, {
+        ...report,
+        event: (event) => {
+          events.push(event.type);
+          report.event?.(event);
+        },
+      });
+    },
+  });
+  const presence = new mesh.SessionPresence();
+  const opts = {
+    jobs,
+    presence,
+    sessionsRoot,
+    workspaceRoot: project,
+    runsTmp: home,
+  };
+  let open = true;
+  const server = mesh.createAgentServer({
+    ...opts,
+    host: "127.0.0.1",
+    port: 0,
+    identity: { name: "isolated", peerId },
+    swarmKey: randomBytes(32),
+    skillRegistry: mesh.createSkillRegistry(opts),
+    controlCredentials: [
+      {
+        controlId: id,
+        credential: key.toString("base64"),
+        pairedAt: new Date().toISOString(),
+      },
+    ],
+    spawnPolicy: {
+      enabled: true,
+      source: "cli",
+      allows: (who) => open && who === id,
+    },
+  });
+  const { port } = await server.start();
+  t.after(async () => {
+    open = false;
+    await server.stop();
+    await jobs.shutdown();
+  });
+  const calls = [];
+  async function call(skill, input) {
+    calls.push(skill);
+    const requestId = randomUUID();
+    const body = JSON.stringify({
+      jsonrpc: "2.0",
+      id: requestId,
+      method: "message/send",
+      params: {
+        message: {
+          messageId: randomUUID(),
+          role: "ROLE_USER",
+          parts: [{ data: { skill, input } }],
+        },
+      },
+    });
+    const headers = mesh.signedHeaders(
+      key,
+      { peerId: id, name: "paired trial" },
+      { method: "POST", path: "/", recipientPeerId: peerId, body },
+    );
+    const res = await fetch(`http://127.0.0.1:${port}/`, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        ...headers,
+        "A2A-Version": "1.0",
+        "content-type": "application/json",
+      },
+      body,
+      signal: AbortSignal.timeout(12000),
+    });
+    const data = await res.json();
+    if (data.error) throw Error(`${skill} refused ${data.error.code}`);
+    assert.equal(data.id, requestId);
+    const result = (data.result.message ?? data.result.task?.status.message)
+      ?.parts[0]?.data?.result;
+    assert.ok(result, `${skill} needs an authenticated result`);
+    return result;
+  }
+  return {
+    call,
+    project,
+    nonce,
+    peerId,
+    id,
+    events,
+    calls,
+    sessionsRoot,
+    starts: () => starts,
+    withdraw: () => {
+      open = false;
+    },
+  };
+}
+export async function observe(probe, label) {
+  for (let i = 0; i < 100; i++) {
+    const value = await probe();
+    if (value) return value;
+    await delay(60);
+  }
+  throw Error(label);
+}

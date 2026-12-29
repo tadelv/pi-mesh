@@ -64,26 +64,7 @@ export function stagedIntent(
     peer.id === peerId &&
     options.identity.peerId === caller &&
     caller !== peerId;
-  let permit;
-  const authority = async (target) => {
-    const current = permit;
-    permit = undefined;
-    if (
-      !current ||
-      target.session !== session ||
-      target.conversation !== conversation ||
-      target.peer !== peerId ||
-      target.attempt !== current.requestId
-    )
-      return "denied";
-    await verifyPrivateTarget(origin);
-    const state = await origin.root(origin.inspect);
-    return current.allowed() &&
-      state.main === conversation &&
-      (state.turn === undefined || state.turn === "idle")
-      ? current.kind
-      : "denied";
-  };
+  const { authority, delivery } = noticeFence(origin, peerId);
   async function start(cancel) {
     const end = performance.now() + budgetMs;
     const signal = AbortSignal.any([cancel, AbortSignal.timeout(budgetMs)]);
@@ -174,6 +155,69 @@ export function stagedIntent(
             : { kind },
       };
     };
+    const { eligible, place } = delivery(proceed);
+    if (!observe()) return "bound";
+    if (scheduled) {
+      // Never arm the remote wait in this profile, including when a sample misses.
+      const due = performance.now() + 18000;
+      try {
+        while (performance.now() < due)
+          await delay(Math.ceil(due - performance.now()), undefined, {
+            signal,
+          });
+      } catch {
+        return "closed";
+      }
+      if (!observe()) return "closed";
+      return use(async (store) => {
+        const page = await store.list();
+        if (
+          !observe() ||
+          page.next !== undefined ||
+          page.rows.length !== 1 ||
+          !matches(page.rows[0])
+        )
+          return "closed";
+        return reconcile(store, scope, read, eligible, place, observe, ref);
+      });
+    }
+    return observeOnce(
+      { peer, options: requestOptions() },
+      binding,
+      signal,
+      () =>
+        observe()
+          ? watchContinuation(use, scope, read, eligible, place, signal, ref)
+          : "closed",
+    );
+  }
+  return { start, authority };
+}
+
+// Same one-use origin gate for both isolated destination profiles.
+export function noticeFence(origin, peerId) {
+  const { session, conversation } = origin;
+  let permit;
+  const authority = async (target) => {
+    const current = permit;
+    permit = undefined;
+    if (
+      !current ||
+      target.session !== session ||
+      target.conversation !== conversation ||
+      target.peer !== peerId ||
+      target.attempt !== current.requestId
+    )
+      return "denied";
+    await verifyPrivateTarget(origin);
+    const state = await origin.root(origin.inspect);
+    return current.allowed() &&
+      state.main === conversation &&
+      (state.turn === undefined || state.turn === "idle")
+      ? current.kind
+      : "denied";
+  };
+  function delivery(proceed) {
     const eligible = async () => {
       if (!proceed()) return "revoked";
       await verifyPrivateTarget(origin);
@@ -236,40 +280,7 @@ export function stagedIntent(
         }
       });
     };
-    if (!observe()) return "bound";
-    if (scheduled) {
-      // Never arm the remote wait in this profile, including when a sample misses.
-      const due = performance.now() + 18000;
-      try {
-        while (performance.now() < due)
-          await delay(Math.ceil(due - performance.now()), undefined, {
-            signal,
-          });
-      } catch {
-        return "closed";
-      }
-      if (!observe()) return "closed";
-      return use(async (store) => {
-        const page = await store.list();
-        if (
-          !observe() ||
-          page.next !== undefined ||
-          page.rows.length !== 1 ||
-          !matches(page.rows[0])
-        )
-          return "closed";
-        return reconcile(store, scope, read, eligible, place, observe, ref);
-      });
-    }
-    return observeOnce(
-      { peer, options: requestOptions() },
-      binding,
-      signal,
-      () =>
-        observe()
-          ? watchContinuation(use, scope, read, eligible, place, signal, ref)
-          : "closed",
-    );
+    return { eligible, place };
   }
-  return { start, authority };
+  return { authority, delivery };
 }

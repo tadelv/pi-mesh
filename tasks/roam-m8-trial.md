@@ -430,3 +430,22 @@ service retired. No evidence yet of a net reduction. The isolated execution
 fixtures are not deliverable plugins. The current federation bundle includes
 chat and a worker runner wrapper, not just the passive Overseer. A passive
 production canary needs a constrained artifact and separate approval.
+
+### ADR 0102 — Real Pi RPC in a disposable Roam workflow (29 December)
+
+`bash experiments/roam/test-rpc.sh` with absolute `ROAM_MODULES`,
+`CHROMIUM_BIN` and `TEST_PI_CLI` (Pi 1.12.0 `dist/bundle/cli.js`). On
+Phobos six Chromium cases passed, plus 24 existing held-control and Inbox
+regressions. Desktop Start → phone-sized Steer → separate phone-sized answer
+to the actual Pi tool's confirmation → one automatically audited Roam notice.
+One Pi run, the same recorded tool call, two user inputs, a nonce file, a
+conditional final answer, empty queues and an independent `agent_settled`.
+Replacing Green with Red failed “correction reached the original Pi run”.
+Separate fresh jobs: abort settled with process retained; stop exited;
+withdrawal, decline and a lost answer receipt produced no follow-up or replay.
+The last case deliberately does **not** infer that no file was written.
+
+This is a fixed offline provider and a fresh private Roam origin, not user
+work, cross-host control or general conversation delivery. The approved
+assignment is synthetic. The origin receives a completion notice, not the
+artifact or model text. No installation, live grant, limit or recovery change.

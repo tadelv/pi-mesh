@@ -67,7 +67,7 @@ export async function inboxIntent(
 }
 
 // No callable answer or retry surface: exactly one observer owns the action.
-async function askOnce(origin, cancel, lasts, question, yes, no, act) {
+export async function askOnce(origin, cancel, lasts, question, yes, no, act) {
   const { server, session } = origin;
   const live = () => origin.server === server && !cancel.aborted;
   await verifyPrivateTarget(origin);

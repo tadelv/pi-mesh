@@ -1,0 +1,17 @@
+{
+  "name": "mesh-attended-inbox",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  },
+  "license": "GPL-3.0-or-later",
+  "keywords": [
+    "pi-roam-plugin"
+  ],
+  "description": "One no-action question for the temporary Artemis owner.",
+  "devDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  }
+}

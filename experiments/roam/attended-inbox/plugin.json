@@ -1,0 +1,6 @@
+{
+  "name": "mesh.inboxcheck",
+  "version": "0.0.1",
+  "title": "M8 Inbox check",
+  "description": "One no-action question for the temporary Artemis owner."
+}

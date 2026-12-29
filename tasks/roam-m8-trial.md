@@ -100,3 +100,14 @@ costs. Nothing was retired in M7. Measure operator steps, recovery burden,
 code and service count against the existing stack before proposing removal.
 No demonstrated net reduction yet. Require a separate owner decision before
 cutover; no M9 removals follow from starting M8 planning.
+
+## Attended owner preflight — 2026-12-29
+
+Vid confirmed owner sign-in on both desktop sites, then both phone sites.
+The [Inbox check](../docs/adr/0092-attended-inbox-preflight.md) was staged on
+**temporary Artemis only**. Stock plugin check: no findings. The separate
+stock two-client test confirmed one question, dismissal on the other client,
+stale answer refused, no workers and no repeat after restart. Allowing an
+overwrite of the reservation failed the restart assertion. The actual
+attended request `01a2c13f-04ce-719d-971e-6849af6bb4ec` was raised once;
+no worker running. Await the human result separately from automated evidence.

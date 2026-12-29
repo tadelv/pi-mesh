@@ -16,3 +16,6 @@ control, notification, wait, execution or retry. Never probe automatically
 on failed outcome reads. No production activation, snapshot sharing or
 browser permission. Persisting or displaying the fact at origin requires
 a separate decision about stale history versus current authority.
+
+ADR 0075 defines the isolated operator grant's retention boundary: the
+origin may retain the released positive fact as private history, not access.

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { URL } from "node:url";
 import {
   BACKGROUND_CONTEXT as context,
   uuidv7,
@@ -462,7 +463,8 @@ test(
           `outcome refuses mismatched ${Object.keys(mismatch)[0]}`,
         );
       }
-      const { jobId: _jobId, ...missingJob } = needsInput;
+      const { jobId, ...missingJob } = needsInput;
+      assert.ok(jobId, "the positive control names a job");
       await assert.rejects(
         api.reviseOutcome(missingJob),
         /requires the exact bound destination/,
@@ -1238,5 +1240,107 @@ test(
         "other scope has a nonempty independent list",
       );
     }
+  },
+);
+
+test(
+  "ADR 0075 private review history survives restart, never becomes a transition and yields to outcomes",
+  { timeout: 30000 },
+  async (t) => {
+    const fixture = await start(t),
+      origin = scope();
+    const review = (binding) => ({ ...binding, state: "needs-review" });
+    const history = async (api) =>
+      (await api.evidence()).rows
+        .filter((row) => row.review)
+        .map((row) => row.attempt.attemptId);
+    const binding = await fixture.at(origin, async (api) => {
+      const { attempt } = await api.create(intent());
+      const first = receipt(attempt);
+      await assert.rejects(
+        api.recordReview(review(first)),
+        /exact bound destination/,
+      );
+      await api.bind(first);
+      for (const field of [
+        "sessionId",
+        "peerId",
+        "submissionId",
+        "attemptId",
+        "delegationId",
+      ])
+        await assert.rejects(
+          api.recordReview(review({ ...first, [field]: uuidv7() })),
+          /exact bound destination/,
+          `review refuses mismatched ${field}`,
+        );
+      const job = await bound(api);
+      const { jobId, ...withoutJob } = job;
+      assert.ok(jobId);
+      await assert.rejects(
+        api.recordReview(review(withoutJob)),
+        /exact bound destination/,
+      );
+      assert.deepEqual(
+        await history(api),
+        [],
+        "no history from unbound or mismatched evidence",
+      );
+      for (const invalid of [
+        { ...first, state: "completed" },
+        { ...review(first), text: "private" },
+      ])
+        await assert.rejects(
+          api.recordReview(invalid),
+          { code: "invalid" },
+          "review history rejects other states and raw data",
+        );
+      assert.equal(await api.recordReview(review(first)), "recorded");
+      assert.equal(await api.recordReview(review(first)), "duplicate");
+      const retry = await api.create(
+        { requestId: uuidv7(), retryOf: ref(first) },
+        async () => true,
+      );
+      await api.bind(receipt(retry.attempt, { sessionId: first.sessionId }));
+      assert.deepEqual(
+        await history(api),
+        [first.attemptId],
+        "same-peer same-session retry cannot inherit review",
+      );
+      assert.equal((await api.listNotifications()).rows.length, 0);
+      return first;
+    });
+    await restart(fixture);
+    for (const other of [scope(origin.originSessionId, "other"), scope()])
+      await fixture.at(other, async (api) => {
+        assert.deepEqual(await history(api), []);
+        await assert.rejects(
+          api.recordReview(review(binding)),
+          /exact bound destination/,
+        );
+      });
+    await fixture.at(origin, async (api) => {
+      assert.deepEqual(await history(api), [binding.attemptId]);
+      assert.equal(await api.currentNotification(ref(binding)), null);
+      await notification(api, observe(binding));
+      assert.equal(await api.recordReview(review(binding)), "outcome");
+      assert.deepEqual(
+        await history(api),
+        [],
+        "an outcome supersedes the older review even after a later observation",
+      );
+      const raced = receipt((await api.create(intent())).attempt);
+      await api.bind(raced);
+      await Promise.all([
+        api.recordReview(review(raced)),
+        api.reviseOutcome(observe(raced)),
+      ]);
+      assert.deepEqual(await history(api), [], "a racing report always wins");
+      assert.equal(
+        (await api.listNotifications()).rows.length,
+        2,
+        "only actual outcomes entered the outbox",
+      );
+    });
   },
 );

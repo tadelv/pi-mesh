@@ -285,7 +285,8 @@ export default defineFacet((host) => {
               : {}),
           }));
           const attempts = (page?.rows ?? []).map(
-            ({ attempt: row, delivery }) => ({
+            ({ attempt: row, delivery, review }) => ({
+              ...(review ? { review: true } : {}),
               ...(delivery ? { delivery } : {}),
               delegation: row.delegationId,
               attempt: row.attemptId,

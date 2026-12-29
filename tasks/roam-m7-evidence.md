@@ -593,3 +593,21 @@ were unavailable. Roam restart preserved the observation without a second
 worker. A scratch release-check bypass failed `review must recheck the
 independent grant`. Build, typecheck, lint, formatting, 921 workspace cases
 and 33 browser cases passed, with four real-Pi cases skipped.
+
+## ADR 0075 — private historical review
+
+The isolated controller persisted a released mTLS review on its exact
+origin binding. A refusal and a grant lost before release left history
+empty. Duplicate reads were idempotent. Explicit withdrawal, terminal stop
+and an origin restart preserved only the previous observation: no further
+remote call, origin worker, delivery or outbox notification. The standalone
+store proof covered both origin IDs, supersession, same-session retry,
+job refusal, invalid data and outcomes arriving before, after or concurrently.
+Scratch mutations bypassing the binding and retaining review over a newer
+outcome failed the corresponding assertions.
+
+The packaged Chromium fixture seeded 53 attempts, one review marker and 51
+notifications. Exactly one desktop and phone summary identified previously
+observed review, with no follow-up, controls or link. Pages remained
+independent. Both packaged cases passed, including the manual terminal path
+and reload/removal lifecycle. This is separate from the two-Mac trial.

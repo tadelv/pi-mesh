@@ -49,6 +49,13 @@ const destination = (id: typeof Id) => ({
 const Binding = obj(destination(str()));
 const receiptFields = { ...refFields, peerId: Id, ...destination(Id) };
 const Receipt = obj(receiptFields);
+const ReviewObservation = obj({
+  ...refFields,
+  peerId: Id,
+  sessionId: Id,
+  submissionId: Id,
+  state: oneOf("needs-review"),
+});
 const outcomeSchema = (requestId: typeof Id) =>
   union([
     obj({ kind: oneOf("completed", "failed") }),
@@ -122,7 +129,7 @@ export type VerifiedContinuationAcceptance = Static<typeof Acceptance>;
 
 // The local object is never served as a remote or imported by the web facet.
 const Store = meshPlugin.local("attempt-store", {
-  version: 3,
+  version: 4,
   params: {},
   members: {
     create: method(
@@ -134,9 +141,19 @@ const Store = meshPlugin.local("attempt-store", {
     evidence: method(
       obj({ origin: Origin, after: opt(str()) }),
       obj({
-        rows: arr(obj({ attempt: Attempt, delivery: opt(DeliveryState) })),
+        rows: arr(
+          obj({
+            attempt: Attempt,
+            delivery: opt(DeliveryState),
+            review: opt(bool()),
+          }),
+        ),
         next: opt(str()),
       }),
+    ),
+    recordReview: method(
+      obj({ origin: Origin, observation: ReviewObservation }),
+      oneOf("recorded", "duplicate", "outcome"),
     ),
     bind: method(
       obj({ origin: Origin, receipt: Receipt }),
@@ -187,6 +204,20 @@ const Store = meshPlugin.local("attempt-store", {
   },
 });
 
+// ADR 0075. Presence means historical evidence only. Never read by dispatch.
+const ReviewHistory = meshPlugin.table("review-history", {
+  version: 1,
+  columns: {
+    originSessionId: str(),
+    conversationId: str(),
+    delegationId: str(),
+    attemptId: str(),
+    peerId: str(),
+    sessionId: str(),
+    submissionId: str(),
+  },
+  key: ["originSessionId", "conversationId", "delegationId", "attemptId"],
+});
 const Attempts = meshPlugin.table("attempts", {
   version: 1,
   columns: {
@@ -330,7 +361,7 @@ function sameOutcome(
 
 function exactBinding(
   row: AttemptRecord | undefined,
-  projection: VerifiedOutcomeProjection,
+  projection: VerifiedAttemptReceipt,
 ): boolean {
   return (
     !!row?.binding &&
@@ -377,6 +408,7 @@ export function serveAttemptStore(host: RoamFacetHost): void {
   const epoch = uuidv7();
   host.serve(Store, (_params, self) => {
     const rows = self.table(Attempts);
+    const reviews = self.table(ReviewHistory);
     const outbox = self.table(Outbox);
 
     async function isActive(tx: Tx, origin: AttemptOrigin, ref: AttemptRef) {
@@ -610,8 +642,15 @@ export function serveAttemptStore(host: RoamFacetHost): void {
           const items = [];
           for (const row of page.items) {
             const notice = await currentTransition(tx, origin, row);
+            const history =
+              !row.outcome && row.dispatch === "bound"
+                ? await tx.get(reviews, key(origin, row))
+                : undefined;
             items.push({
               attempt: project(row),
+              ...(history && exactBinding(row, history)
+                ? { review: true }
+                : {}),
               ...(notice ? { delivery: notice.state } : {}),
             });
           }
@@ -619,6 +658,28 @@ export function serveAttemptStore(host: RoamFacetHost): void {
             rows: items,
             ...(page.next === undefined ? {} : { next: page.next }),
           };
+        }, ctx),
+      recordReview: ({ origin, observation }, ctx) =>
+        self.tx(async (tx) => {
+          const at = key(origin, observation);
+          const row = await tx.get(rows, at);
+          if (
+            !row ||
+            row.dispatch !== "bound" ||
+            row.binding?.jobId !== undefined ||
+            !exactBinding(row, observation)
+          )
+            throw forbidden("Review requires the exact bound destination");
+          if (row.outcome) return "outcome";
+          const prior = await tx.get(reviews, at);
+          if (prior) {
+            if (!exactBinding(row, prior))
+              throw forbidden("Review history conflicts with binding");
+            return "duplicate";
+          }
+          const { peerId, sessionId, submissionId } = observation;
+          tx.put(reviews, { ...at, peerId, sessionId, submissionId });
+          return "recorded";
         }, ctx),
       bind: ({ origin, receipt }, ctx) =>
         self.tx(async (tx) => {
@@ -878,6 +939,9 @@ export function attemptsForOrigin<C extends Ctx>(
     /** Pass only a receipt that trusted server code already verified for this origin and attempt. */
     bind: (receipt: VerifiedAttemptReceipt) =>
       run((store, origin) => store.bind({ origin, receipt }, ctx)),
+    /** Only an already verified ADR 0074 release. Never infer from an empty read. */
+    recordReview: (observation: Static<typeof ReviewObservation>) =>
+      run((store, origin) => store.recordReview({ origin, observation }, ctx)),
     markDispatchUncertain: (ref: AttemptRef) =>
       run((store, origin) => store.markDispatchUncertain({ origin, ref }, ctx)),
     /** Pass only an explicit projection already verified and authorized by trusted server code. */

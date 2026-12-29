@@ -75,3 +75,9 @@ state describes delivery to the origin, not success at the destination.
 retried. `accepted` is evidence of input acceptance, not an answer. Reads do
 not consume notifications. These records are never sent by **Share one
 snapshot**. There is no live execution or continuation adapter in this package.
+
+**Previously observed: needs review** means the destination verified a
+normal answer without a report and released that fact to the origin. It is
+not a current observation, nor proof of success or failure. It never prompts
+the agent. A later explicit outcome takes precedence. The pane reads only
+local history; it does not request new evidence or renew access.

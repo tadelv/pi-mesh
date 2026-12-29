@@ -1544,8 +1544,25 @@ test(
   { timeout: 30000 },
   async (t) => {
     const caller = randomUUID(),
-      destinationId = randomUUID(),
-      tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
+      destinationId = randomUUID();
+    const origin = await makeHost(t, async () => "denied");
+    const scope = {
+      originSessionId: origin.session,
+      conversationId: origin.conversation,
+    };
+    const use = (fn) =>
+      origin.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+    const { attempt } = await use((store) =>
+      store.create({
+        requestId: randomUUID(),
+        peerId: destinationId,
+        assignment: "Report the isolated test decision.",
+      }),
+    );
+    const tuple = {
+      delegation_id: attempt.delegationId,
+      attempt_id: attempt.attemptId,
+    };
     const dest = await makeDestination(
       t,
       { peer: caller, destinationId, ...tuple },
@@ -1569,6 +1586,23 @@ test(
       tuple,
     );
     const { receipt, peer, options } = link;
+    const binding = {
+      delegationId: attempt.delegationId,
+      attemptId: attempt.attemptId,
+      peerId: destinationId,
+      sessionId: receipt.session_id,
+      submissionId: receipt.submission_id,
+    };
+    assert.equal(await use((store) => store.bind(binding)), "bound");
+    const history = () =>
+      use(async (store) => (await store.evidence()).rows[0]);
+    const record = async () => {
+      assert.equal(peer.id, binding.peerId);
+      const verified = verifiedReview(await read(), receipt);
+      return use((store) =>
+        store.recordReview({ ...binding, state: verified.state }),
+      );
+    };
     const read = (target = receipt) =>
       agent.sendSkill(peer, "roam.review", target, options);
     assert.equal(await dest.observed(), false, "text is not a trusted report");
@@ -1579,7 +1613,7 @@ test(
     );
     assert.equal(reads, 0, "unavailable outcome did not probe for a review");
     await assert.rejects(
-      read(),
+      record(),
       { code: -32004 },
       "outcome grant did not enable review",
     );
@@ -1601,17 +1635,43 @@ test(
     assert.deepEqual(await read(), expected);
     rotate = true;
     await assert.rejects(
-      read(),
+      record(),
       { code: -32004 },
       "replacement review permission cannot release the old observation",
     );
+    assert.equal(
+      (await history()).review,
+      undefined,
+      "denied or revoked evidence is never stored",
+    );
     rotate = false;
-    assert.deepEqual(await read(), expected);
+    assert.equal(await record(), "recorded");
+    assert.equal(await record(), "duplicate");
     dest.revokeReview();
     await assert.rejects(read(), { code: -32004 });
     dest.allowReview(caller, receipt);
     await dest.stop();
     await assert.rejects(read(), { code: -32004 });
+    const priorReads = reads;
+    await origin.restart();
+    const past = await history();
+    assert.equal(
+      past.review,
+      true,
+      "previously authorized review survived withdrawal and origin restart",
+    );
+    assert.equal(past.attempt.outcome, undefined);
+    assert.equal(past.delivery, undefined);
+    assert.equal(
+      (await use((store) => store.listNotifications())).rows.length,
+      0,
+    );
+    assert.equal(reads, priorReads, "history never refreshes the remote grant");
+    assert.deepEqual(
+      origin.starts,
+      [],
+      "historical review cannot wake the origin",
+    );
     assert.deepEqual(
       dest.host.starts,
       [dest.host.session],

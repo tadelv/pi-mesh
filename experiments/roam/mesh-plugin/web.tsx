@@ -290,6 +290,7 @@ type Report = {
     assignment: string;
     continuation: string;
     dispatch: string;
+    review?: boolean;
     session?: string;
     submission?: string;
     job?: string;
@@ -589,7 +590,9 @@ function OverseerView({ session }: { session: SessionId }) {
                 <summary>
                   {row.outcome ??
                     (row.dispatch === "bound"
-                      ? "No recorded outcome"
+                      ? row.review
+                        ? "Previously observed: needs review"
+                        : "No recorded outcome"
                       : row.dispatch)}{" "}
                   · {row.peer}{" "}
                   {row.dispatch === "uncertain" && "· Do not retry"}

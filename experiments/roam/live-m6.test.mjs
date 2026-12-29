@@ -531,7 +531,8 @@ async function browserLink(source, remote, history) {
       const rows=Array.from(${recorded}?.querySelectorAll('[data-mesh-attempt]')??[]);
       const find=id=>rows.find(r=>r.textContent.includes(id));
       const original=find(${JSON.stringify(history.original)}),retry=find(${JSON.stringify(history.retry)});
-      if(!original||!retry)return false;
+      const review=find(${JSON.stringify(history.review)});
+      if(!original||!retry||!review||!review.querySelector('summary')?.textContent.includes('Previously observed: needs review')||review.textContent.includes('Follow-up:')||rows.filter(row=>row.textContent.includes('Previously observed: needs review')).length!==1)return false;
       original.open=true;retry.open=true;
       return original.innerText.includes(${JSON.stringify(history.decision)})&&original.innerText.includes('Follow-up: suppressed')&&original.innerText.includes('input-required')&&retry.innerText.includes('failed')&&retry.innerText.includes('Follow-up: pending')&&!retry.innerText.includes(${JSON.stringify(history.decision)});
     })()`);
@@ -540,8 +541,8 @@ async function browserLink(source, remote, history) {
       inline,
     );
     for (const [label, attempts, notices] of [
-      ["Next attempts", 2, 50],
-      ["Next notifications", 2, 1],
+      ["Next attempts", 3, 50],
+      ["Next notifications", 3, 1],
       ["First attempts", 50, 1],
       ["First notifications", 50, 50],
     ]) {
@@ -860,13 +861,13 @@ test(
         const main = (await overseer(source)).main;
         const marker = "Fixture" + randomUUID().repeat(6);
         const decision = randomUUID();
-        let original, retry;
+        let original, retry, review;
         await source.roam.host.root(async (ctx) => {
           const store = attemptsForOrigin(ctx, async () => ({
             originSessionId: source.session,
             conversationId: main,
           }));
-          for (let index = 0; index < 52; index++) {
+          for (let index = 0; index < 53; index++) {
             const { attempt } =
               index === 2
                 ? await store.create(
@@ -904,6 +905,11 @@ test(
               original = receipt;
               continue;
             }
+            if (index === 3) {
+              review = receipt;
+              await store.recordReview({ ...receipt, state: "needs-review" });
+              continue;
+            }
             if (index === 2) retry = receipt;
             await store.reviseOutcome({
               ...receipt,
@@ -934,7 +940,7 @@ test(
           attemptPage: evidence.nextAttempt,
           noticePage: evidence.nextNotice,
         });
-        assert.equal(last.attempts.length, 2, "last two attempts");
+        assert.equal(last.attempts.length, 3, "last three attempts");
         assert.equal(last.notifications.length, 1, "last notification");
         assert.equal(
           last.notifications[0].decision,
@@ -961,7 +967,7 @@ test(
           assert.equal(
             new Set([...evidence[key], ...last[key]].map((row) => row.attempt))
               .size,
-            key === "attempts" ? 52 : 51,
+            key === "attempts" ? 53 : 51,
             `unique ${key} across pages`,
           );
         assert.ok(
@@ -1001,6 +1007,7 @@ test(
           decision,
           original: original.attemptId,
           retry: retry.attemptId,
+          review: review.attemptId,
           delegation: unmatched.delegation,
           participate: async (enabled) =>
             assert.equal(

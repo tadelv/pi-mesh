@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BACKGROUND_CONTEXT,
   RequestInbox,
@@ -412,6 +412,78 @@ function OverseerView({ session }: { session: SessionId }) {
     setPages(selection);
   };
   const [sharing, setSharing] = useState("");
+  const publishing = useRef<AbortController | null>(null);
+  const [live, setLive] = useState(false);
+  const stopSharing = (message: string) => {
+    publishing.current?.abort();
+    publishing.current = null;
+    setLive(false);
+    setSharing(message);
+  };
+  useEffect(() => {
+    setLive(false);
+    setSharing("");
+    const hide = () => {
+      if (document.hidden && publishing.current)
+        stopSharing("Sharing stopped when hidden.");
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      publishing.current?.abort();
+      publishing.current = null;
+    };
+  }, [api, session]);
+  useEffect(() => {
+    if ((!snapshot || !api) && publishing.current)
+      stopSharing("Sharing stopped: observation unavailable.");
+  }, [api, snapshot]);
+  const begin = () => {
+    if (!api || !snapshot || document.hidden || publishing.current) return;
+    const main = snapshot.local.main;
+    const controller = new AbortController();
+    publishing.current = controller;
+    const { signal } = controller;
+    const end = performance.now() + 60000;
+    setLive(true);
+    setSharing("Publishing…");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = setTimeout(
+      () => stopSharing("One-minute sharing ended."),
+      60000,
+    );
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        clearTimeout(finish);
+      },
+      { once: true },
+    );
+    const pulse = async (next?: string) => {
+      if (signal.aborted) return;
+      if (document.hidden || performance.now() >= end)
+        return stopSharing("Sharing ended.");
+      try {
+        const result = await api.pulse(
+          next ? { next, main } : { main },
+          withAbortSignal(
+            AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+            BACKGROUND_CONTEXT,
+          ),
+        );
+        if (signal.aborted) return;
+        if (!result.next || document.hidden || performance.now() >= end)
+          return stopSharing("Sharing ended.");
+        setSharing("Sharing updates for up to one minute.");
+        timer = setTimeout(() => void pulse(result.next), 5000);
+      } catch {
+        if (!signal.aborted)
+          stopSharing("Sharing unconfirmed. Updates stopped.");
+      }
+    };
+    void pulse();
+  };
   const [message, setMessage] = useState("Checking session access…");
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
@@ -600,10 +672,20 @@ function OverseerView({ session }: { session: SessionId }) {
                   ),
               );
             }}
-            disabled={sharing === "Publishing…"}
+            disabled={live || sharing === "Publishing…"}
           >
             Share one snapshot
           </button>
+          <button
+            disabled={!live && sharing === "Publishing…"}
+            onClick={() => (live ? stopSharing("Updates stopped.") : begin())}
+          >
+            {live ? "Stop sharing updates" : "Share for one minute"}
+          </button>
+          <p>
+            Updates every 5 seconds while visible. A sent snapshot may remain
+            visible for 15 seconds after updates stop.
+          </p>
           <output>{sharing}</output>
           <section aria-label="Recorded delegations">
             <h4>Delegations · conversation {snapshot.local.main}</h4>

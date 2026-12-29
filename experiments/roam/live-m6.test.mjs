@@ -571,6 +571,54 @@ async function browserLink(source, remote, history) {
         ),
       );
     }
+    await history.sharing(async (count) => {
+      const click = (label) =>
+        page.evaluate(
+          `Array.from(document.querySelectorAll('button')).find(b=>b.textContent===${JSON.stringify(label)}).click()`,
+        );
+      assert.equal(count(), 0, "observation never starts publication");
+      await click("Share for one minute");
+      await untilClause(
+        "explicit owner click publishes two actual updates",
+        async () => {
+          const status = await page.evaluate(
+            `document.querySelector('[aria-label="Mesh Overseer"] output')?.textContent`,
+          );
+          assert.doesNotMatch(
+            status ?? "",
+            /unconfirmed|stopped/i,
+            "owner window remains open through the next pulse",
+          );
+          return count() === 2;
+        },
+      );
+      await click("Stop sharing updates");
+      await delay(5400);
+      assert.equal(count(), 2, "stop prevents the next scheduled publication");
+      await click("Share for one minute");
+      await untilClause(
+        "new click starts an independent window",
+        () => count() === 3,
+      );
+      await page.evaluate(
+        `Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));true`,
+      );
+      await untilClause("hiding during publication clears observations", () =>
+        page.evaluate(`!${recorded}`),
+      );
+      await page.evaluate(
+        `delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));true`,
+      );
+      await untilClause(
+        "returning to the owner pane does not rearm sharing",
+        () =>
+          page.evaluate(
+            `Boolean(${recorded})&&Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='Share for one minute')`,
+          ),
+      );
+      await delay(5400);
+      assert.equal(count(), 3, "visibility restoration did not republish");
+    });
     await page.size(PHONE);
     await untilClause(
       "phone shows exact off-page delivery after paging",
@@ -660,7 +708,7 @@ async function browserLink(source, remote, history) {
 
 test(
   "isolated Roam agents authenticate exact notices, refuse before wake, and route only the admitted input",
-  { timeout: 45_000 },
+  { timeout: 75_000 },
   async () => {
     const { M6_AGENT_MODULE, M6_PLUGIN_ROOT, M6_BROKER_ENTRY, M6_TSX_LOADER } =
       process.env;
@@ -1119,6 +1167,42 @@ test(
           "a recorded notification has no corresponding visible attempt",
         );
         await browserLink(source, remote, {
+          async sharing(check) {
+            const { RunReports } = await import(
+              new URL("./roam-observer.js", pathToFileURL(M6_AGENT_MODULE))
+            );
+            const publish = RunReports.prototype.publish;
+            const stamps = [];
+            try {
+              RunReports.prototype.publish = function (...args) {
+                const result = publish.apply(this, args);
+                if (args[1].sessionId === source.session) stamps.push(args[3]);
+                return result;
+              };
+              await check(() => stamps.length);
+              assert.ok(
+                stamps[1] > stamps[0],
+                "updates resample the source, not a cached report",
+              );
+              // This fixture injects discovery instead of running multicast.
+              // Refresh both live peers after the real 5-second timer trials.
+              a.registry.add({ ...b.peer, lastSeen: Date.now() });
+              b.registry.add({ ...a.peer, lastSeen: Date.now() });
+              const actual = await overseer(
+                destination,
+                destination.admin,
+                "observe",
+              );
+              assert.ok(
+                actual.status
+                  .find((h) => h.peer === a.peer.id)
+                  ?.rows.some((row) => row.session === source.session),
+                "separate observer sees the source report through mTLS",
+              );
+            } finally {
+              RunReports.prototype.publish = publish;
+            }
+          },
           async stagger(check) {
             const { RunReports } = await import(
               new URL("./roam-observer.js", pathToFileURL(M6_AGENT_MODULE))
@@ -1155,6 +1239,56 @@ test(
                   );
               };
               await check(ids);
+              const side = { ...destination, session: ids[0] };
+              const main = (await overseer(side)).main;
+              const pulse = (input) =>
+                overseer(side, side.admin, "pulse", { main, ...input });
+              await assert.rejects(
+                pulse({ main: "999999999" }),
+                /Sharing main changed/,
+                "first pulse refuses a different main than displayed",
+              );
+              const first = await pulse({});
+              assert.ok(first.next);
+              await assert.rejects(
+                overseer(destination, destination.admin, "pulse", {
+                  main,
+                  ...first,
+                }),
+                /Sharing ended/,
+                "another authorized session cannot use the pulse",
+              );
+              const race = await Promise.allSettled([
+                pulse(first),
+                pulse(first),
+              ]);
+              assert.equal(
+                race.filter((x) => x.status === "fulfilled").length,
+                1,
+                "pulse consumed before publication",
+              );
+              const second = race.find((x) => x.status === "fulfilled").value;
+              assert.notEqual(first.next, second.next);
+              for (const enabled of [false, true])
+                assert.equal(
+                  await panels[0]((p, ctx) => p.participate({ enabled }, ctx)),
+                  enabled,
+                );
+              await assert.rejects(
+                pulse(second),
+                /not active|Sharing ended/,
+                "same-session re-export cannot inherit publication",
+              );
+              let token = await pulse({});
+              for (let i = 1; i < 12; i++) {
+                assert.ok(token.next);
+                token = await pulse(token);
+              }
+              assert.deepEqual(
+                token,
+                {},
+                "twelve successful publications exhaust a window",
+              );
               assert.deepEqual(
                 destination.starts,
                 [],
@@ -1198,6 +1332,11 @@ test(
         await overseer(destination, destination.admin, "share"),
         true,
         "destination owner explicitly shares status",
+      );
+      await assert.rejects(
+        overseer(destination, viewer, "pulse", { main: asleep.main }),
+        /owner|forbidden/i,
+        "Viewer cannot open publication window",
       );
       const shared = await observeB();
       assert.equal(

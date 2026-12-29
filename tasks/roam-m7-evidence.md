@@ -778,3 +778,20 @@ next refresh. Both sleeping worker states were initially visible. First one,
 then both, showed expiry without worker or run details. Neither started a
 worker. The inventory check accounts for exactly the sessions the setup
 created. No new remote visibility or automatic publication.
+
+## ADR 0084 — opt-in updates from the visible owner pane
+
+Real Chromium owner action, packaged plugin, loopback pinned observer mTLS.
+The report cache received two fresh source observations five seconds apart.
+Stop and simulated hide each prevented the next send; returning did not
+rearm. The other owner could see the fresh session report. Actual browser
+layout change can remount the pane, which correctly ends sharing. The test
+clicks in a settled desktop pane before moving to phone width. Simulated
+discovery was refreshed after the timer tests, not given a longer TTL.
+
+Two real exports with the same title stayed asleep. Viewer, wrong main,
+cross-session token, duplicate concurrent pulse and withdrawal followed by
+re-export failed. A fresh window ended at 12 publications. Removing the
+main check and token consumption failed the corresponding named assertions.
+This tests count and cancellation, not minute-long delivery or background
+publication. Both packaged tests and plugin typecheck passed.

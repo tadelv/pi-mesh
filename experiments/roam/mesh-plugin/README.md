@@ -100,3 +100,10 @@ removed that session's worker and run information while the rest of the
 same authorized roster is still valid. It does not mean stopped, failed or
 idle. A fresh roster has no memory of expired entries. Existing navigation
 is not an attempt binding or an observation grant.
+
+**Share for one minute** is optional. The active owner pane samples this
+session about every five seconds, up to 12 times. It stops on hide, closure,
+loss of the observation or export, an unconfirmed update, or **Stop sharing
+updates**. A sent report can remain visible for 15 seconds. Returning to the
+pane does not resume sharing. This is session status, not proof about an
+assignment, and never enables delegation or control.

@@ -161,6 +161,17 @@ export default defineFacet((host) => {
     }));
   });
 
+  type Window = {
+    caller: string;
+    session: SessionId;
+    thing: string;
+    main: string;
+    bridge: Bridge;
+    active: () => void;
+    deadline: number;
+    left: number;
+  };
+  const windows = new Map<string, Window>();
   const cursors = new Map<
     string,
     { scope: string; bridge: Bridge; after: string }
@@ -174,12 +185,24 @@ export default defineFacet((host) => {
         ctx: Ctx<PiRoamPrincipal>,
         share: boolean,
         selection: { attemptPage?: string; noticePage?: string } = {},
+        window?: Window,
       ) => {
         const check = () =>
           authorize(ctx, principal, session, engine.value, runtime.value);
         const { bridge, agentThing } = await check();
         const active = share
-          ? bridge.guard(session, () => ctx.abortSignal?.throwIfAborted())
+          ? bridge.guard(session, () => {
+              ctx.abortSignal?.throwIfAborted();
+              if (window) {
+                window.active();
+                if (
+                  window.bridge !== bridge ||
+                  window.thing !== agentThing ||
+                  performance.now() >= window.deadline
+                )
+                  throw forbidden("Sharing ended");
+              }
+            })
           : undefined;
         const agent = await ctx.get(AgentKind.contract, {
           workspace: session,
@@ -188,6 +211,8 @@ export default defineFacet((host) => {
         try {
           const main = await until(agent.main, (v) => v !== null, ctx);
           if (!main) throw forbidden("Missing main conversation");
+          if (window && window.main !== main)
+            throw forbidden("Sharing main changed");
           const [{ rows }, children, runner] = await Promise.all([
             until(agent.conversations, () => true, ctx),
             until(agent.subagents, () => true, ctx),
@@ -364,6 +389,55 @@ export default defineFacet((host) => {
           return snapshot;
         },
         share: async (_input, ctx) => (await read(ctx, true)).published,
+        pulse: async ({ next, main }, ctx) => {
+          const now = performance.now();
+          for (const [id, w] of windows)
+            if (now >= w.deadline) windows.delete(id);
+          const caller = callerKey(principal);
+          let window: Window;
+          if (next !== undefined) {
+            const previous = windows.get(next);
+            if (
+              !previous ||
+              previous.caller !== caller ||
+              previous.main !== main ||
+              previous.session !== session
+            )
+              throw forbidden("Sharing ended");
+            windows.delete(next);
+            window = previous;
+          } else {
+            const deadline = performance.now() + 60000;
+            const { bridge, agentThing } = await authorize(
+              ctx,
+              principal,
+              session,
+              engine.value,
+              runtime.value,
+            );
+            window = {
+              caller,
+              session,
+              thing: agentThing,
+              main,
+              bridge,
+              active: bridge.guard(session, () => {}),
+              deadline,
+              left: 12,
+            };
+          }
+          if (!(await read(ctx, true, {}, window)).published)
+            throw forbidden("Not published");
+          if (--window.left === 0 || performance.now() >= window.deadline)
+            return {};
+          if (windows.size >= 128) {
+            const oldest = windows.keys().next().value;
+            if (oldest) windows.delete(oldest);
+          }
+          const token = randomUUID();
+          windows.set(token, window);
+          return { next: token };
+        },
         observe: async (_input, ctx) => {
           const check = () =>
             authorize(ctx, principal, session, engine.value, runtime.value);

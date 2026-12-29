@@ -215,3 +215,18 @@ The attended variant must additionally witness the same open phone request
 before, during and after stopping only the temporary origin. The supervisor
 uses SSH to observe that request and provisions the fresh reader; this is
 not unattended recovery or a pass on the no-operator requirement.
+
+## ADR 0094 — attended supervised restart, 2026-12-29 UTC
+
+Phobos `01a2c16b-d643-765c-aa16-679bb04af6ca`, main 1, attempt
+`01a2c16b-d65e-765c-aa16-67ea419b5ae2` bound Artemis
+`01a2c16b-e947-72d4-b2a3-75ec1da63c91` submission 8 at 10:50:36.
+The supervisor observed Artemis request `01a2c16c-a45b-719d-971e-6cf32f45dffa`
+open at 10:50:53, while temporary Phobos PID 29191 and its listener were
+gone at 10:50:55, and after PID 51627 reopened the same attempt at
+10:50:58 (+21,771 ms; zero workers). Vid's approval at 10:51:24 matched
+that request. At 10:54:37 the reader receipt and single accepted outbox row
+agreed on decision `01a2c16c-a451-72d4-b2a3-76a4c5d5f6aa`, origin submission
+8. No repeated Start. Desktop visibility still needs human confirmation.
+This was a supervised restart with a fresh reader, not automatic restoration
+of authority or a restart of the host holding the pending request.

@@ -108,6 +108,22 @@ on macOS, Linux and the actual fleet. Record unresolved gaps, rollback steps
 and the code and operational burden added versus retired. Seek approval before
 switching production.
 
+### Follow-up — one attended workflow
+
+Owner scope: Phobos and Artemis host Roam; **devpi is Mesh-only**. Check
+its existing Mesh role, not Roam installation or browser support. Linux
+adapter evidence remains separate from the actual fleet check.
+
+The remaining exercise combines ADR 0106's physical phone and ADR 0107's
+original Coding conversation in one fresh run. Before inviting the owner,
+rehearse a scoped signed-in setup and withdrawal. After provisioning, the
+owner must be able to plan on Phobos, start on Artemis, close the desktop,
+reopen on iPhone over WireGuard, steer and answer the pending decision,
+then reopen the same desktop conversation and see one verified result.
+Record identity, process and transcript checks and any operator intervention.
+A separate result page or manual continuation does not pass. This does not
+reopen prior grants, authorize production changes or require Pi-hosted Roam.
+
 ## M9 — Retire proven replacements
 
 Only after cutover, remove unused RPC supervision (including the independent

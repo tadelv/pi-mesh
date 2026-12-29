@@ -673,3 +673,14 @@ returned 200. Signed Mesh process and Intercom queries succeeded. Original
 Roam workers on Phobos (35126/81778) and Artemis (91460/84400) retained
 PID, parent and start time across withdrawal. Normal Ollama 20545 remained
 on 11434. No production restart or credential replacement.
+
+### Post-evaluation fleet clarification
+
+Vid designated devpi Mesh-only. Its previous Roam runtime mismatch is not
+an M8 deployment blocker. After the shell upgrade, a new SSH session reported
+Node 26.15.1; the active Mesh agent still uses its pinned Node 22.23.2.
+Mesh discovery and signed `process.list` worked. `intercom.list` returned
+`-32004` (local broker unavailable), not an empty session list. Neither
+service was restarted. Both Mac Roam HTTPS sites returned 200 and Artemis
+answered both signed reads. The [combined attended check](roam-roadmap.md#follow-up--one-attended-workflow)
+remains outstanding; this is not a change to the historical cutover decision.

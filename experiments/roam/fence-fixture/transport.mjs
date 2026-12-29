@@ -93,6 +93,9 @@ export async function listenTrial(
         destination.place ??
         (async () => assert.fail("read-only controller cannot place")),
       readOutcome: destination.readOutcome,
+      ...(destination.awaitOutcome
+        ? { awaitOutcome: destination.awaitOutcome }
+        : {}),
     },
   });
   await held.close();
@@ -117,4 +120,31 @@ export async function listenTrial(
   );
   assert.equal(await agent.handshake(peer, options), destinationId);
   return { peer, options, close: () => server.stop() };
+}
+
+// ADR 0072. Never substitute the observation for a fresh reconciliation.
+// A refusal, bad echo or lost response ends the single request, not a retry.
+export async function observeOnce(link, binding, signal, reconcile) {
+  const { peer, options } = link;
+  if (
+    signal.aborted ||
+    peer.id !== binding.peerId ||
+    binding.jobId !== undefined
+  )
+    return "closed";
+  const target = {
+    delegation_id: binding.delegationId,
+    attempt_id: binding.attemptId,
+    session_id: binding.sessionId,
+    submission_id: binding.submissionId,
+  };
+  const response = await agent.sendSkill(
+    peer,
+    "roam.awaitOutcome",
+    { ...target },
+    options,
+  );
+  verifiedOutcome(response, target);
+  if (signal.aborted) return "closed";
+  return reconcile();
 }

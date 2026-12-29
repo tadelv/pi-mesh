@@ -78,7 +78,9 @@ next restart delivered none. In separate two-Mac trials the packaged owner
 snapshot agreed with the durable dispatcher after physical cold restarts for
 both accepted and unknown deliveries. Both preauthorized confirmation choices passed on the LAN.
 Exact held-confirmation evidence now has an isolated independent read grant
-(ADRs 0064–0065). No general scheduler, decision discovery or human approval
+(ADRs 0064–0065). A separately enabled one-shot mTLS wait now detects one
+committed outcome without polling in isolation (ADRs 0071–0072). No general
+scheduler, decision discovery or human approval
 acceptance yet.
 
 ### Alongside M7 — Roam Overseer pane

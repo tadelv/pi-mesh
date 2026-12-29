@@ -15,6 +15,7 @@ import {
   connect,
   verifiedOutcome,
   listenTrial,
+  observeOnce,
 } from "./fence-fixture/transport.mjs";
 for (const [kind, passive] of [
   ["input-required", false],
@@ -925,6 +926,8 @@ test(
 
 for (const [mode, permitted] of [
   ["one verified notice", true],
+  ["ADR 0072 remote signal", true],
+  ["ADR 0072 withdrawn after hint", false],
   ["notice grant denied", false],
   ["cancelled subscription", false],
   ["outcome withdrawn", false],
@@ -971,6 +974,12 @@ for (const [mode, permitted] of [
         delegation_id: ref.delegationId,
         attempt_id: ref.attemptId,
       };
+      const remote = mode.startsWith("ADR 0072");
+      const revokeAfterHint = mode === "ADR 0072 withdrawn after hint";
+      const publish = Promise.withResolvers(),
+        subscribed = Promise.withResolvers();
+      let waits = 0,
+        detached = 0;
       const destination = await makeDestination(
         t,
         { peer: caller, destinationId: peer, ...tuple },
@@ -978,8 +987,30 @@ for (const [mode, permitted] of [
           '\u0001call report_attempt {"kind":"completed"}',
           "Destination settled",
         ],
+        undefined,
+        remote
+          ? {
+              beforePublish: () => publish.promise,
+              attached: () => subscribed.resolve(),
+              detached: () => detached++,
+            }
+          : undefined,
       );
-      const link = await connect(t, caller, peer, destination, tuple);
+      const link = await connect(
+        t,
+        caller,
+        peer,
+        remote
+          ? {
+              ...destination,
+              awaitOutcome: (...args) => {
+                waits++;
+                return destination.observeReport(...args);
+              },
+            }
+          : destination,
+        tuple,
+      );
       const binding = {
         ...ref,
         peerId: peer,
@@ -987,12 +1018,14 @@ for (const [mode, permitted] of [
         submissionId: link.receipt.submission_id,
       };
       assert.equal(await use((store) => store.bind(binding)), "bound");
-      assert.equal(
-        await destination.observed(),
-        true,
-        "explicit report persisted before the origin watch",
-      );
-      await destination.host.restart();
+      if (!remote) {
+        assert.equal(
+          await destination.observed(),
+          true,
+          "explicit report persisted before the origin watch",
+        );
+        await destination.host.restart();
+      }
       destination.allowRead(caller, link.receipt);
       let withdrawn = false,
         refusals = 0,
@@ -1069,56 +1102,113 @@ for (const [mode, permitted] of [
         const settled = Promise.withResolvers();
         let passes = 0,
           signals = 0;
-        const running = watchContinuation(
-          async (pass) => {
-            passes++;
-            return use(pass);
-          },
-          scope,
-          read,
-          async () => {
-            assert.equal(host.currentWorker(session), worker);
-            const state = await reported();
-            states.push(state);
-            if (state === "busy" && (await active())) return "busy";
-            return state === "idle" ? "ready" : "revoked";
-          },
-          async (offer) => {
-            calls++;
-            if (
-              offer.requestId !== pending.requestId ||
-              offer.originSessionId !== session ||
-              offer.conversationId !== conversation ||
-              offer.notice !== "A delegated attempt completed."
-            )
-              throw Error("wrong offer");
-            allowed = offer.requestId;
-            proof = await placement.completeNotice(
-              { ...turn, requestId: offer.requestId },
-              ctx,
+        const run = () =>
+          watchContinuation(
+            async (pass) => {
+              passes++;
+              return use(pass);
+            },
+            scope,
+            read,
+            async () => {
+              assert.equal(host.currentWorker(session), worker);
+              const state = await reported();
+              states.push(state);
+              if (state === "busy" && (await active())) return "busy";
+              return state === "idle" ? "ready" : "revoked";
+            },
+            async (offer) => {
+              calls++;
+              if (
+                offer.requestId !== pending.requestId ||
+                offer.originSessionId !== session ||
+                offer.conversationId !== conversation ||
+                offer.notice !== "A delegated attempt completed."
+              )
+                throw Error("wrong offer");
+              allowed = offer.requestId;
+              proof = await placement.completeNotice(
+                { ...turn, requestId: offer.requestId },
+                ctx,
+              );
+              return {
+                session,
+                conversation,
+                requestId: offer.requestId,
+                submissionId: proof.submissionId,
+              };
+            },
+            AbortSignal.any([cancel.signal, AbortSignal.timeout(4000)]),
+            ref,
+            async (origin, signal) => {
+              const idle = await waitForIdle(
+                host,
+                origin,
+                worker,
+                signal,
+                attached.resolve,
+              );
+              if (!idle) return false;
+              signals++;
+              return settled.promise;
+            },
+          );
+        const running = remote
+          ? observeOnce(link, binding, cancel.signal, () => {
+              if (revokeAfterHint) destination.revokeRead();
+              return run();
+            })
+          : run();
+        if (remote) {
+          await Promise.race([
+            subscribed.promise,
+            running.then(() =>
+              assert.fail("wait returned before report publication"),
+            ),
+          ]);
+          assert.equal(passes, 0);
+          assert.equal(reads, 0);
+          assert.equal(await notice(), null);
+          assert.equal(waits, 1);
+          await assert.rejects(
+            agent.sendSkill(
+              link.peer,
+              "roam.outcome",
+              link.receipt,
+              link.options,
+            ),
+            { code: -32004 },
+            "snapshot stays immediate while a wait is attached",
+          );
+          publish.resolve();
+          if (revokeAfterHint) {
+            assert.equal(
+              await running,
+              "unverified",
+              "the wait result cannot replace fresh permission",
             );
-            return {
-              session,
-              conversation,
-              requestId: offer.requestId,
-              submissionId: proof.submissionId,
-            };
-          },
-          AbortSignal.any([cancel.signal, AbortSignal.timeout(4000)]),
-          ref,
-          async (origin, signal) => {
-            const idle = await waitForIdle(
-              host,
-              origin,
-              worker,
-              signal,
-              attached.resolve,
+            assert.equal(await destination.observed(), true);
+            assert.deepEqual(
+              { waits, detached, passes, reads, refusals, calls, claims },
+              {
+                waits: 1,
+                detached: 1,
+                passes: 1,
+                reads: 1,
+                refusals: 1,
+                calls: 0,
+                claims: 0,
+              },
             );
-            if (!idle) return false;
-            signals++;
-            return settled.promise;
-          },
-        );
+            assert.equal(
+              await notice(),
+              null,
+              "revoked hint cannot write a projection",
+            );
+            assert.equal(await placement.finishBusy(turn, ctx), true);
+            return;
+          }
+        }
         await Promise.race([
           attached.promise,
           running.then((result) =>
@@ -1130,6 +1220,20 @@ for (const [mode, permitted] of [
           ["busy"],
           "stock watch attaches after a verified busy pass",
         );
+        if (remote) {
+          assert.equal(await destination.observed(), true);
+          assert.equal(waits, 1, "one remote observation without rearm");
+          assert.equal(
+            detached,
+            1,
+            "remote observer released before reconciliation",
+          );
+          assert.equal(
+            reads,
+            2,
+            "remote hint does not replace fresh outcome authorization",
+          );
+        }
         pending = await notice();
         assert.equal(pending.state, "pending");
         assert.equal(calls, 0, "no call to the original busy worker");
@@ -1257,6 +1361,11 @@ for (const [mode, permitted] of [
         [destination.host.session],
         "passive verification did not restart destination",
       );
+      if (revokeAfterHint) {
+        assert.equal(await notice(), null);
+        assert.deepEqual(host.starts, [session]);
+        return;
+      }
       if (mode === "cancelled subscription" || withdrawn) {
         assert.deepEqual(
           await notice(),

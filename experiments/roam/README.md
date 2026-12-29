@@ -156,7 +156,7 @@ path does not require restarting a running agent that already probed that
 path. Recovery must not restore a withdrawn session. See the proposed
 [attended canary procedure](../../docs/adr/0041-roam-broker-lifetime.md).
 
-## Isolated M7 tests (ADRs 0045, 0048–0070)
+## Isolated M7 tests (ADRs 0045, 0048–0072)
 
 Use Node 26 with OpenSSL, a built checkout and stock Roam 1.12.0 dependencies:
 
@@ -175,7 +175,9 @@ before and after recovery. Separate cases exercise held confirmation evidence,
 a passive local busy-to-idle signal and busy-to-stop suppression, and an intentionally interrupted
 private scripted worker under an isolated start fence. The injected
 destination adapter and required worker fence belong only to this test. Never
-install them in a shared server. The separate physical trial uses real mDNS;
+install them in a shared server. ADR 0072 combines one optional bounded remote wait, a fresh authorized read
+and the origin's own idle report. It neither polls for publication nor
+retries a missed observation. The separate physical trial uses real mDNS;
 the loopback test uses a synthetic current discovery record.
 
 ### Model and compaction continuity

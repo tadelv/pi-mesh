@@ -519,3 +519,35 @@ and deadline released nothing; the observer detached. Disabling only the
 live frame handler failed `committed report must wake the pre-publication
 observer` while the already-committed restart case passed. This is not a
 remote signal or an automatic continuation.
+
+## ADR 0072 — bounded remote signal to verified local handoff
+
+The optional wait uses a single authenticated A2A request. No incoming
+callback port or repeated snapshot poll. On two disposable Roam servers
+with a real mTLS **loopback** binding, the origin starts the wait before a
+scripted completion is published. A concurrent ordinary snapshot still
+returns `-32004`. Before publication there are zero reconciliation passes,
+zero outcome reads by the watcher and no notice. The fixture then releases
+the destination publication barrier, not the origin controller.
+
+The committed projection wakes the observer once. Its verified response
+triggers fresh exact reads, **not** an outbox write from the hint. The real
+busy origin waits for its own stock idle report and independent settlement,
+then accepts one fixed follow-up. Restart causes no duplicate. Revoking the
+read grant after the hint but before the fresh read instead causes a single
+refusal with no notice, worker claim or handoff. No automatic rearm.
+
+Agent tests cover the independent profile and grant, replay, invalid input
+and result, overlap, disconnect, shutdown, deadline, and a credential change
+while the read is in flight. Review reproduced a late success when the
+synchronous grant callback itself crossed the deadline; the post-callback
+check now rejects it. Scratch mutations bypassing the grant, disconnect
+handler, 2500 ms bound or final pairing check failed by name. Workspace
+build, typecheck, lint, formatting, 920 unit cases and 33 browser cases passed;
+four real-Pi cases skipped. All 70 isolated stock cases passed. No production
+service or CLI activation.
+
+The attempted Artemis implementation assignment was refused with `-32104`
+(maximum concurrent jobs). No retry, job termination or capacity change. The
+implementation and tests ran locally on Phobos. An empty visible inventory
+was not evidence of unused execution capacity.

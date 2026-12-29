@@ -34,6 +34,13 @@ const messages = meshPlugin.messages({
   en: { title: "Mesh federation", overseer: "Mesh Overseer" },
 });
 
+function deliveryLabel(state: string) {
+  if (state === "accepted") return "accepted (input only)";
+  if (state === "unknown" || state === "reserved")
+    return `${state} · do not retry`;
+  return state;
+}
+
 function MeshView({ session }: { session: SessionId }) {
   const hold = useHeld(MeshPanel, { session }, []);
   const navigation = useHeld(MeshNavigation, { session }, []);
@@ -287,6 +294,8 @@ type Report = {
     submission?: string;
     job?: string;
     outcome?: string;
+    delivery?: string;
+    decision?: string;
     revision?: number;
   }[];
   runs: {
@@ -562,12 +571,7 @@ function OverseerView({ session }: { session: SessionId }) {
                       <br />
                       Attempt {n.attempt} · revision {n.revision}
                       <br />
-                      Follow-up: {n.delivery}
-                      {n.delivery === "accepted"
-                        ? " (input only)"
-                        : n.delivery === "reserved" || n.delivery === "unknown"
-                          ? " · do not retry"
-                          : ""}
+                      Follow-up: {deliveryLabel(n.delivery)}
                     </li>
                   ))}
                 </ul>
@@ -585,7 +589,7 @@ function OverseerView({ session }: { session: SessionId }) {
                 <summary>
                   {row.outcome ??
                     (row.dispatch === "bound"
-                      ? "Outcome unknown"
+                      ? "No recorded outcome"
                       : row.dispatch)}{" "}
                   · {row.peer}{" "}
                   {row.dispatch === "uncertain" && "· Do not retry"}
@@ -594,7 +598,7 @@ function OverseerView({ session }: { session: SessionId }) {
                   Assignment: <bdi>{row.assignment}</bdi>
                 </p>
                 <p>
-                  Follow-up: {row.continuation} · Dispatch: {row.dispatch}
+                  Policy: {row.continuation} · Dispatch: {row.dispatch}
                 </p>
                 <p>
                   Delegation {row.delegation}
@@ -615,7 +619,20 @@ function OverseerView({ session }: { session: SessionId }) {
                   </p>
                 )}
                 {row.revision !== undefined && (
-                  <p>Recorded revision {row.revision} · not a live check</p>
+                  <p>
+                    Recorded revision {row.revision} · not a live check
+                    {row.decision && (
+                      <>
+                        <br />
+                        Decision {row.decision}
+                      </>
+                    )}
+                    <br />
+                    Follow-up:{" "}
+                    {row.delivery
+                      ? deliveryLabel(row.delivery)
+                      : "no recorded delivery"}
+                  </p>
                 )}
                 {row.dispatch === "uncertain" && (
                   <p>Dispatch unconfirmed. Do not retry.</p>

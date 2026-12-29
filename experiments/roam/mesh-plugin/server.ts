@@ -118,6 +118,7 @@ export default defineFacet((host) => {
                 author: {
                   kind: "plugin",
                   plugin: meshPlugin.name,
+                  // eslint-disable-next-line no-control-regex -- strip C0 controls and DEL from the displayed sender ID.
                   name: `${placement ? `#${placement} ` : ""}${label} ${sender.id.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 128)}`,
                 },
               },
@@ -267,7 +268,7 @@ export default defineFacet((host) => {
             cursors.set(id, { scope: key, bridge, after });
             return { [field]: id };
           }
-          const page = await store?.list(
+          const page = await store?.evidence(
             cursor(selection.attemptPage, "attempt"),
           );
           const notices = await store?.listNotifications(
@@ -283,27 +284,33 @@ export default defineFacet((host) => {
               ? { decision: row.outcome.requestId }
               : {}),
           }));
-          const attempts = (page?.rows ?? []).map((row) => ({
-            delegation: row.delegationId,
-            attempt: row.attemptId,
-            peer: row.peerId,
-            assignment: row.assignment,
-            continuation: row.continuation,
-            dispatch: row.dispatch,
-            ...(row.binding
-              ? {
-                  session: row.binding.sessionId,
-                  submission: row.binding.submissionId,
-                  ...(row.binding.jobId ? { job: row.binding.jobId } : {}),
-                }
-              : {}),
-            ...(row.outcome
-              ? {
-                  outcome: row.outcome.outcome.kind,
-                  revision: row.outcome.revision,
-                }
-              : {}),
-          }));
+          const attempts = (page?.rows ?? []).map(
+            ({ attempt: row, delivery }) => ({
+              ...(delivery ? { delivery } : {}),
+              delegation: row.delegationId,
+              attempt: row.attemptId,
+              peer: row.peerId,
+              assignment: row.assignment,
+              continuation: row.continuation,
+              dispatch: row.dispatch,
+              ...(row.binding
+                ? {
+                    session: row.binding.sessionId,
+                    submission: row.binding.submissionId,
+                    ...(row.binding.jobId ? { job: row.binding.jobId } : {}),
+                  }
+                : {}),
+              ...(row.outcome
+                ? {
+                    outcome: row.outcome.outcome.kind,
+                    revision: row.outcome.revision,
+                    ...(row.outcome.outcome.kind === "input-required"
+                      ? { decision: row.outcome.outcome.requestId }
+                      : {}),
+                  }
+                : {}),
+            }),
+          );
           const latest = await check();
           if (
             latest.bridge !== bridge ||

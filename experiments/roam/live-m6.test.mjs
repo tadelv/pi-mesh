@@ -526,6 +526,19 @@ async function browserLink(source, remote, history) {
       observations?.textContent.includes('run state not shared') && !observations.querySelector('a');
     })()`),
     );
+    const inline = () =>
+      page.evaluate(`(()=>{
+      const rows=Array.from(${recorded}?.querySelectorAll('[data-mesh-attempt]')??[]);
+      const find=id=>rows.find(r=>r.textContent.includes(id));
+      const original=find(${JSON.stringify(history.original)}),retry=find(${JSON.stringify(history.retry)});
+      if(!original||!retry)return false;
+      original.open=true;retry.open=true;
+      return original.innerText.includes(${JSON.stringify(history.decision)})&&original.innerText.includes('Follow-up: suppressed')&&original.innerText.includes('input-required')&&retry.innerText.includes('failed')&&retry.innerText.includes('Follow-up: pending')&&!retry.innerText.includes(${JSON.stringify(history.decision)});
+    })()`);
+    await untilClause(
+      "desktop shows exact off-page delivery, not the retry's delivery",
+      inline,
+    );
     for (const [label, attempts, notices] of [
       ["Next attempts", 2, 50],
       ["Next notifications", 2, 1],
@@ -542,6 +555,10 @@ async function browserLink(source, remote, history) {
       );
     }
     await page.size(PHONE);
+    await untilClause(
+      "phone shows exact off-page delivery after paging",
+      inline,
+    );
     await untilClause(
       "mobile pane keeps local observation and explicit host scope",
       () =>
@@ -842,17 +859,31 @@ test(
         );
         const main = (await overseer(source)).main;
         const marker = "Fixture" + randomUUID().repeat(6);
+        const decision = randomUUID();
+        let original, retry;
         await source.roam.host.root(async (ctx) => {
           const store = attemptsForOrigin(ctx, async () => ({
             originSessionId: source.session,
             conversationId: main,
           }));
           for (let index = 0; index < 52; index++) {
-            const { attempt } = await store.create({
-              requestId: randomUUID(),
-              peerId: index === 1 ? b.peer.id : randomUUID(),
-              assignment: index === 1 ? marker : `Fixture ${index}`,
-            });
+            const { attempt } =
+              index === 2
+                ? await store.create(
+                    {
+                      requestId: randomUUID(),
+                      retryOf: {
+                        delegationId: original.delegationId,
+                        attemptId: original.attemptId,
+                      },
+                    },
+                    async () => true,
+                  )
+                : await store.create({
+                    requestId: randomUUID(),
+                    peerId: index === 1 ? b.peer.id : randomUUID(),
+                    assignment: index === 1 ? marker : `Fixture ${index}`,
+                  });
             const ref = {
               delegationId: attempt.delegationId,
               attemptId: attempt.attemptId,
@@ -869,12 +900,24 @@ test(
               submissionId: String(index),
             };
             await store.bind(receipt);
+            if (index === 1) {
+              original = receipt;
+              continue;
+            }
+            if (index === 2) retry = receipt;
             await store.reviseOutcome({
               ...receipt,
               revision: 1,
-              outcome: { kind: "completed" },
+              outcome: { kind: index === 2 ? "failed" : "completed" },
             });
           }
+          // Report the superseded attempt last so its transition is off-page.
+          for (const revision of [1, 2])
+            await store.reviseOutcome({
+              ...original,
+              revision,
+              outcome: { kind: "input-required", requestId: decision },
+            });
         }, c);
         const evidence = await overseer(source);
         assert.ok(
@@ -893,6 +936,27 @@ test(
         });
         assert.equal(last.attempts.length, 2, "last two attempts");
         assert.equal(last.notifications.length, 1, "last notification");
+        assert.equal(
+          last.notifications[0].decision,
+          decision,
+          "target notice deliberately off page one",
+        );
+        const target = evidence.attempts.find(
+          (row) => row.attempt === original.attemptId,
+        );
+        assert.equal(
+          target?.delivery,
+          "suppressed",
+          "off-page exact transition supplies the superseded attempt delivery",
+        );
+        assert.equal(target.decision, decision);
+        assert.equal(target.revision, 2);
+        assert.equal(
+          evidence.attempts.find((row) => row.attempt === retry.attemptId)
+            ?.delivery,
+          "pending",
+          "same-session retry cannot inherit the original delivery",
+        );
         for (const key of ["attempts", "notifications"])
           assert.equal(
             new Set([...evidence[key], ...last[key]].map((row) => row.attempt))
@@ -934,6 +998,9 @@ test(
         );
         await browserLink(source, remote, {
           marker,
+          decision,
+          original: original.attemptId,
+          retry: retry.attemptId,
           delegation: unmatched.delegation,
           participate: async (enabled) =>
             assert.equal(
@@ -1931,6 +1998,16 @@ test(
             },
           ],
           "only the originating conversation sees its decision once, without consuming it",
+        );
+        assert.equal(
+          report.attempts[0].decision,
+          decision,
+          "inline decision matches the original transition after reload",
+        );
+        assert.equal(
+          report.attempts[0].delivery,
+          "pending",
+          "inline delivery remains independent of revision bumps",
         );
         assert.equal(
           report.attempts[0].revision,

@@ -282,6 +282,8 @@ if (!paths) {
         dispatch: "bound",
         session: receipt.session_id,
         submission: receipt.submission_id,
+        decision: notice.outcome.requestId,
+        delivery: notice.state,
         outcome: "input-required",
         revision: 1,
       },

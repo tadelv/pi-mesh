@@ -122,7 +122,7 @@ export type VerifiedContinuationAcceptance = Static<typeof Acceptance>;
 
 // The local object is never served as a remote or imported by the web facet.
 const Store = meshPlugin.local("attempt-store", {
-  version: 2,
+  version: 3,
   params: {},
   members: {
     create: method(
@@ -131,6 +131,13 @@ const Store = meshPlugin.local("attempt-store", {
     ),
     get: method(obj({ origin: Origin, ref: Ref }), nullable(Attempt)),
     list: method(obj({ origin: Origin, after: opt(str()) }), Page),
+    evidence: method(
+      obj({ origin: Origin, after: opt(str()) }),
+      obj({
+        rows: arr(obj({ attempt: Attempt, delivery: opt(DeliveryState) })),
+        next: opt(str()),
+      }),
+    ),
     bind: method(
       obj({ origin: Origin, receipt: Receipt }),
       oneOf("bound", "duplicate"),
@@ -420,6 +427,23 @@ export function serveAttemptStore(host: RoamFacetHost): void {
       return page.items[0];
     }
 
+    async function currentTransition(
+      tx: Tx,
+      origin: AttemptOrigin,
+      row: AttemptRecord | undefined,
+    ) {
+      if (!row?.outcome) return null;
+      const found = await findTransition(
+        tx,
+        origin,
+        row,
+        transitionId(row.outcome.outcome),
+      );
+      if (!found || !sameOutcome(found.outcome, row.outcome.outcome))
+        return null;
+      return projectNotification(found);
+    }
+
     function addTransition(
       tx: Tx,
       origin: AttemptOrigin,
@@ -575,6 +599,27 @@ export function serveAttemptStore(host: RoamFacetHost): void {
           ...(page.next === undefined ? {} : { next: page.next }),
         };
       },
+      evidence: ({ origin, after }, ctx) =>
+        self.tx(async (tx) => {
+          const page = await tx.page(
+            rows,
+            originRows(origin),
+            50,
+            after === undefined ? {} : { after },
+          );
+          const items = [];
+          for (const row of page.items) {
+            const notice = await currentTransition(tx, origin, row);
+            items.push({
+              attempt: project(row),
+              ...(notice ? { delivery: notice.state } : {}),
+            });
+          }
+          return {
+            rows: items,
+            ...(page.next === undefined ? {} : { next: page.next }),
+          };
+        }, ctx),
       bind: ({ origin, receipt }, ctx) =>
         self.tx(async (tx) => {
           const at = key(origin, receipt);
@@ -669,16 +714,7 @@ export function serveAttemptStore(host: RoamFacetHost): void {
       currentNotification: ({ origin, ref }, ctx) =>
         self.tx(async (tx) => {
           const row = await tx.get(rows, key(origin, ref));
-          if (!row?.outcome) return null;
-          const found = await findTransition(
-            tx,
-            origin,
-            ref,
-            transitionId(row.outcome.outcome),
-          );
-          if (!found || !sameOutcome(found.outcome, row.outcome.outcome))
-            return null;
-          return projectNotification(found);
+          return currentTransition(tx, origin, row);
         }, ctx),
       listNotifications: async ({ origin, after }, ctx) => {
         const page = await outbox.page(
@@ -831,6 +867,13 @@ export function attemptsForOrigin<C extends Ctx>(
     list: (after?: string) =>
       run((store, origin) =>
         store.list({ origin, ...(after === undefined ? {} : { after }) }, ctx),
+      ),
+    evidence: (after?: string) =>
+      run((store, origin) =>
+        store.evidence(
+          { origin, ...(after === undefined ? {} : { after }) },
+          ctx,
+        ),
       ),
     /** Pass only a receipt that trusted server code already verified for this origin and attempt. */
     bind: (receipt: VerifiedAttemptReceipt) =>

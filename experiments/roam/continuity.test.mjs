@@ -643,6 +643,7 @@ async function proveContinuity(t, authenticated = false) {
     {
       ...expected,
       continuation: "notification-only",
+      delivery: "notification-only",
       outcome: "completed",
       revision: 1,
     },

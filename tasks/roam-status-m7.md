@@ -126,3 +126,15 @@ A separate 51-attempt session exercised a valid second page, denied transfer
 between two sessions of the same owner, and rejected old tokens after Apply
 and restart. Removing the scope comparison failed the cross-session clause.
 Pages do not pin history or prove current remote status. No public API change.
+
+## M7.6 inline delivery — ADR 0069
+
+Private Overseer v8 displays the recorded decision and delivery beside each
+assignment without paging through notifications. The packaged desktop and
+phone tests showed a superseded decision (`suppressed`) and its same-peer,
+same-session retry (`failed`, follow-up `pending`) side by side. The original
+decision was at notification 51, reported at revision 2 with one transition
+from revision 1. Mutating selection to the visible notification page or to
+peer and session alone failed the off-page and retry clauses respectively.
+The lifecycle case verified the inline decision and delivery after Apply and
+restart. No action, remote grant or extra worker demand was added.

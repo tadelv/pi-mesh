@@ -67,8 +67,9 @@ observers. Legacy snapshots provide status without time warnings.
 The owner-only **Mesh Overseer** snapshot shows the current main conversation's
 attempts and recorded notifications in independent pages of 50. Use Next or
 First for either list. Reset evidence pages after a reload or expired cursor.
-Page tokens never confer access. A later
-revision of the same decision does not add another notification. Follow-up
+Page tokens never confer access. Expand an assignment to see its recorded
+policy, decision ID (if any) and follow-up delivery, even if the notification
+is on a different page. A retry has its own delivery. A later revision of the same decision does not add another notification. Follow-up
 state describes delivery to the origin, not success at the destination.
 `pending` is outside the worker inbox; `reserved` and `unknown` must not be
 retried. `accepted` is evidence of input acceptance, not an answer. Reads do

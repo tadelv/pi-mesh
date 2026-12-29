@@ -1430,3 +1430,21 @@ evidence, denied grant or invalid projection yields `-32004` without
 indicating absence. Wrong profile, omitted adapter and malformed input use
 the ADR 0052 refusals. No worker demand, durable projection, implicit read
 of outcomes, execution permission, automatic answer, retry or advertisement.
+
+### One-shot outcome observation (ADR 0072, isolated experiment only)
+
+Optional `roamDelegation.awaitOutcome(peerId, request, recheck, signal)`
+enables `roam.awaitOutcome` only on the dedicated injected delegation binding.
+Exact ADR 0052 `message/send`, four-field input, validated revision and
+outcome result, principal and release checks. No extra fields or options.
+`signal` is a local AbortSignal, never serialized. Adapter result is the
+same local `{projection, authorizeRelease}` as `readOutcome`. No streams,
+callbacks, polling, visibility on other bindings, advertisement or worker
+demand. `roam.outcome` remains an independent immediate read.
+
+One in-flight wait per isolated agent; 2500 ms maximum, cancelled on
+connection loss or shutdown. An occupied slot, deadline, denied or lost
+grant, inconsistent or missing result returns `-32004` (`Roam outcome
+unavailable`) when connected. Wrong binding or absent adapter: `-32100`;
+malformed arguments: `-32602`. No automatic rearm or retry. A result is
+observation only: require fresh authorized reconciliation before continuation.

@@ -140,20 +140,21 @@ peer and session alone failed the off-page and retry clauses respectively.
 The lifecycle case verified the inline decision and delivery after Apply and
 restart. No action, remote grant or extra worker demand was added.
 
-## Host admission decision after ADR 0082
+## Known issue — deferred: recovery after Apply (ADR 0082)
 
 Stock 1.12.0 remains suitable for the isolated observer and federation work.
 It is not a verified execution host. Required plugin selection alone did
 not keep a denied pending start closed through an operator facet change.
 No further permutations of that plugin test can establish a host invariant.
 
-**Recommendation:** design an upstream-compatible host change in a separate,
-disposable source checkout, rather than take ownership of a production fork.
-That requires an owner decision about scope, not deployment approval. The
-alternative is to stay stock and keep M7 execution disabled. Neither route
-permits starting a live canary, modifying device policy or retiring Pocket.
+**Owner decision: defer host changes.** Keep stock Roam and retain the
+[reproduction](../docs/adr/0082-denied-recovery-apply.md). No runtime fork,
+prototype or further investigation is planned now. This does not block
+other isolated M7 work or waive the live execution gate. Revisit when Roam
+changes worker admission or recovery, or before proposing live execution,
+whichever comes first.
 
-Acceptance for any host proposal:
+Acceptance checks when revisiting:
 
 1. Persist the requirement independently of plugin presence. Refuse missing
    or incompatible policy before the pending pass, including after an upgrade.

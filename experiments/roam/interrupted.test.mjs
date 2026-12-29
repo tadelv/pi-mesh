@@ -4,7 +4,7 @@ import { performance } from "node:perf_hooks";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { channel } from "node:diagnostics_channel";
-import { mkdtemp, cp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, cp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -245,111 +245,185 @@ function acceptance(data) {
   }
 }
 
+async function unrelatedApply(server, data, session, ctx) {
+  const name = "mesh.inert-apply";
+  assert.equal(
+    server.userRoot,
+    join(data, "plugins"),
+    "only the disposable provider directory",
+  );
+  assert.equal(server.plugins.value.set, false, "plugin set initially clean");
+  const dir = join(server.userRoot, name);
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    join(dir, "worker.ts"),
+    `// SPDX-License-Identifier: GPL-3.0-or-later
+  import {defineFacet} from "@earendil-works/pi-roam/v1";
+  export default defineFacet(()=>{});`,
+  );
+  await writeFile(
+    join(dir, "plugin.json"),
+    JSON.stringify({
+      name,
+      version: "0.1.0",
+      title: "Inert worker",
+      description: "Disposable Apply probe",
+    }),
+  );
+  for (let i = 0; i < 80 && !server.plugins.value.set; i++) await wait(25);
+  assert.ok(server.plugins.value.set, "stock server detected an added plugin");
+  const result = await server.apply(ctx);
+  assert.equal(result.stopped, undefined, "Apply rollout reached the worker");
+  const worker = result.steps
+    .find((step) => step.name === "workers")
+    ?.hosts.find((h) => h.host === session);
+  assert.equal(
+    worker?.kind,
+    "reloaded",
+    "the exact held worker must actually reload",
+  );
+  assert.deepEqual(
+    worker.report.plugins,
+    { added: [name], changed: [], removed: [] },
+    "only the unrelated worker facet changed",
+  );
+}
+
 test(
   "ADR 0067 retained route after scripted worker crash",
   { timeout: 15000 },
-  async (t) => {
-    const { makeDestination } = await import("./fence-fixture/destination.mjs");
-    const { Placement } = await import("./fence-fixture/contract.ts");
-    const { randomUUID } = await import("node:crypto");
-    const peer = randomUUID(),
-      tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
-    const children = [];
-    const capture = (message) => children.push(message.process);
-    const events = channel("child_process");
-    events.subscribe(capture);
-    t.after(() => events.unsubscribe(capture));
-    const dest = await makeDestination(
-      t,
-      { peer, destinationId: randomUUID(), ...tuple },
-      ["\u0001call hold_test {}", "No resume"],
-    );
-    const { host } = dest,
-      { session, conversation } = host;
-    const receipt = await dest.place(peer, tuple, () => {});
-    await host.root(async (ctx) => {
-      const route = await ctx.get(Placement, { session });
-      const active = () =>
-        route.active(
-          {
-            conversation,
-            attempt: tuple.attempt_id,
-            submission: receipt.submission_id,
-          },
-          ctx,
-        );
-      for (let i = 0; i < 60 && !(await active()); i++) await wait(25);
-      assert.equal(await active(), true);
-      const [pid] = (await host.runner()).pids();
-      const worker = children.find(
-        (child) =>
-          child.pid === pid &&
-          child.spawnargs?.at(-1)?.endsWith("/pi-roam/dist/worker.js"),
-      );
-      assert.ok(worker, "captured the original stock worker for this session");
-      assert.equal(worker.exitCode, null);
-      const data = host.paths.dataDir;
-      const binding = [
-        { delegation: tuple.delegation_id, submission: receipt.submission_id },
-      ];
-      assert.deepEqual(acceptance(data), binding);
-      assert.deepEqual(host.server.errors, []);
-      const before = observed(data, session);
-      assert.equal(before.main, conversation);
-      assert.equal(before.pending, 1);
-      assert.ok(before.busy > 0);
-      const exit = once(worker, "exit");
-      const start = performance.now();
-      assert.equal(worker.kill("SIGKILL"), true);
-      assert.deepEqual(await exit, [null, "SIGKILL"]);
-      // Keep this root (and its Placement reference) open. No worker calls,
-      // explicit retry, re-placement or fresh demand during recovery.
-      for (let i = 0; i < 80 && host.server.errors.length < 2; i++)
-        await wait(40);
-      assert.equal(
-        host.server.errors.length,
-        2,
-        "both link loss and stock backoff trigger route resolution",
-      );
-      assert.ok(
-        performance.now() - start >= 950,
-        "second refusal spans the stock one-second recovery delay",
-      );
-      for (const failure of host.server.errors) {
-        assert.equal(failure.kind, "host");
-        assert.equal(failure.error.kind, "resolve_failed");
-        assert.equal(failure.error.address, `session|${session}`);
-        assert.equal(
-          failure.error.error.message,
-          "No fresh attempt permit",
-          "automatic recovery hit the spent permit",
-        );
-      }
-      assert.deepEqual(
-        acceptance(data),
-        binding,
-        "loss preserves the exact original submission binding",
-      );
-      assert.deepEqual(
-        observed(data, session),
-        before,
-        "loss preserves the interrupted busy main",
-      );
-    });
-    assert.equal(
-      await dest.observed(),
-      false,
-      "worker loss is not a reported outcome",
-    );
-    assert.deepEqual(host.starts, [session]);
-    assert.deepEqual(
-      children
-        .filter((child) =>
-          child.spawnargs?.at(-1)?.endsWith("/pi-roam/dist/worker.js"),
-        )
-        .map((child) => child.signalCode),
-      ["SIGKILL"],
-      "no replacement worker fork during recovery",
-    );
-  },
+  (t) => crash(t, false),
 );
+test(
+  "ADR 0077 retained route after unrelated worker Apply and crash",
+  { timeout: 20000 },
+  (t) => crash(t, true),
+);
+async function crash(t, apply) {
+  const { makeDestination } = await import("./fence-fixture/destination.mjs");
+  const { Placement } = await import("./fence-fixture/contract.ts");
+  const { randomUUID } = await import("node:crypto");
+  const peer = randomUUID(),
+    tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
+  const children = [];
+  const capture = (message) => children.push(message.process);
+  const events = channel("child_process");
+  events.subscribe(capture);
+  t.after(() => events.unsubscribe(capture));
+  const dest = await makeDestination(
+    t,
+    { peer, destinationId: randomUUID(), ...tuple },
+    ["\u0001call hold_test {}", "No resume"],
+  );
+  const { host } = dest,
+    { session, conversation } = host;
+  const receipt = await dest.place(peer, tuple, () => {});
+  await host.root(async (ctx) => {
+    const route = await ctx.get(Placement, { session });
+    const active = () =>
+      route.active(
+        {
+          conversation,
+          attempt: tuple.attempt_id,
+          submission: receipt.submission_id,
+        },
+        ctx,
+      );
+    for (let i = 0; i < 60 && !(await active()); i++) await wait(25);
+    assert.equal(await active(), true);
+    const [pid] = (await host.runner()).pids();
+    const worker = children.find(
+      (child) =>
+        child.pid === pid &&
+        child.spawnargs?.at(-1)?.endsWith("/pi-roam/dist/worker.js"),
+    );
+    assert.ok(worker, "captured the original stock worker for this session");
+    assert.equal(worker.exitCode, null);
+    const data = host.paths.dataDir;
+    const binding = [
+      { delegation: tuple.delegation_id, submission: receipt.submission_id },
+    ];
+    assert.deepEqual(acceptance(data), binding);
+    assert.deepEqual(host.server.errors, []);
+    const before = observed(data, session);
+    assert.equal(before.main, conversation);
+    assert.equal(before.pending, 1);
+    assert.ok(before.busy > 0);
+    if (apply) {
+      const incarnation = host.currentWorker(session);
+      assert.ok(incarnation);
+      await unrelatedApply(host.server, data, session, ctx);
+      assert.equal(
+        host.currentWorker(session),
+        incarnation,
+        "Apply preserves this worker incarnation",
+      );
+      assert.deepEqual(
+        (await host.runner()).pids(),
+        [pid],
+        "Apply preserves the held PID",
+      );
+      assert.equal(
+        await active(),
+        true,
+        "the exact accepted submission is still held after Apply",
+      );
+      assert.deepEqual(acceptance(data), binding);
+      assert.deepEqual(observed(data, session), before);
+      assert.deepEqual(host.server.errors, []);
+    }
+    const exit = once(worker, "exit");
+    const start = performance.now();
+    assert.equal(worker.kill("SIGKILL"), true);
+    assert.deepEqual(await exit, [null, "SIGKILL"]);
+    // Keep this root (and its Placement reference) open. No worker calls,
+    // explicit retry, re-placement or fresh demand during recovery.
+    for (let i = 0; i < 80 && host.server.errors.length < 2; i++)
+      await wait(40);
+    assert.equal(
+      host.server.errors.length,
+      2,
+      "both link loss and stock backoff trigger route resolution",
+    );
+    assert.ok(
+      performance.now() - start >= 950,
+      "second refusal spans the stock one-second recovery delay",
+    );
+    for (const failure of host.server.errors) {
+      assert.equal(failure.kind, "host");
+      assert.equal(failure.error.kind, "resolve_failed");
+      assert.equal(failure.error.address, `session|${session}`);
+      assert.equal(
+        failure.error.error.message,
+        "No fresh attempt permit",
+        "automatic recovery hit the spent permit",
+      );
+    }
+    assert.deepEqual(
+      acceptance(data),
+      binding,
+      "loss preserves the exact original submission binding",
+    );
+    assert.deepEqual(
+      observed(data, session),
+      before,
+      "loss preserves the interrupted busy main",
+    );
+  });
+  assert.equal(
+    await dest.observed(),
+    false,
+    "worker loss is not a reported outcome",
+  );
+  await host.server.stop(c);
+  assert.deepEqual(host.starts, [session]);
+  assert.deepEqual(
+    children
+      .filter((child) =>
+        child.spawnargs?.at(-1)?.endsWith("/pi-roam/dist/worker.js"),
+      )
+      .map((child) => child.signalCode),
+    ["SIGKILL"],
+    "no replacement worker fork during recovery",
+  );
+}

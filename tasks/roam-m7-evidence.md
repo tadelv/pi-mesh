@@ -636,3 +636,17 @@ removing the final grant check or matching the second answer to the first
 failed the revision-2 assertion. No support for general multi-writer sessions,
 real decision resolution or automatic execution of a later step.
 All 87 isolated stock cases passed, including nine ADR 0076 cases.
+
+## ADR 0077 — unrelated worker Apply, then loss
+
+The disposable server detected a new optional directory as `set: true`,
+not a dirty existing plugin. The exact held worker's rollout was `reloaded`
+with only `mesh.inert-apply` added, no changed or removed plugins. PID,
+incarnation, active submission, accepted binding and durable busy row were
+unchanged. After terminating that exact worker, the retained route produced
+the expected spent-permit refusal immediately and after stock backoff.
+No replacement fork through shutdown and no outcome. The original no-Apply
+control also passed. A server-only mutation failed `the exact held worker
+must actually reload`; a different denial failed `automatic recovery hit
+the spent permit`. This does not cover an Apply of the fence itself or
+promise continuous enforcement during rollout.

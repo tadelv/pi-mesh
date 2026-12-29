@@ -163,6 +163,7 @@ export type DedicatedSkill =
   | "roam.delegate"
   | "roam.awaitOutcome"
   | "roam.outcome"
+  | "roam.review"
   | "roam.pending";
 export function dedicatedSkill(skill: string): skill is DedicatedSkill {
   return (
@@ -170,6 +171,7 @@ export function dedicatedSkill(skill: string): skill is DedicatedSkill {
     skill === "roam.delegate" ||
     skill === "roam.awaitOutcome" ||
     skill === "roam.outcome" ||
+    skill === "roam.review" ||
     skill === "roam.pending" ||
     controls.some((k) => k === skill)
   );
@@ -208,6 +210,19 @@ export function verifiedPending(
   value: unknown,
   expected: RoamDelegationAcceptance,
 ) {
+  return verifiedObservation(value, expected, "confirmation-pending");
+}
+export function verifiedReview(
+  value: unknown,
+  expected: RoamDelegationAcceptance,
+) {
+  return verifiedObservation(value, expected, "needs-review");
+}
+function verifiedObservation<S extends "confirmation-pending" | "needs-review">(
+  value: unknown,
+  expected: RoamDelegationAcceptance,
+  required: S,
+) {
   if (
     exactObject(value, [
       "delegation_id",
@@ -220,11 +235,15 @@ export function verifiedPending(
     const { state, ...tuple } = value;
     const accepted = delegationAcceptance(tuple, expected);
     if (
-      state === "confirmation-pending" &&
+      state === required &&
       accepted.session_id === expected.session_id &&
       accepted.submission_id === expected.submission_id
     )
-      return { ...accepted, state } as const;
+      return { ...accepted, state: required } as const;
   }
-  throw Error("Unverified pending observation");
+  throw Error(
+    required === "needs-review"
+      ? "Unverified review observation"
+      : "Unverified pending observation",
+  );
 }

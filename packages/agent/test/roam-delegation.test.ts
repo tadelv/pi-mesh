@@ -119,6 +119,7 @@ async function start(
     AgentServerOptions["roamDelegation"]
   >["readPending"],
   awaitOutcome?: Observe,
+  readReview?: NonNullable<AgentServerOptions["roamDelegation"]>["readReview"],
 ) {
   // Hold all three ports concurrently so fixture configs cannot collide.
   const held = await Promise.all(
@@ -176,6 +177,7 @@ async function start(
         ...(confirm ? { confirm } : {}),
         ...(readPending ? { readPending } : {}),
         ...(awaitOutcome ? { awaitOutcome } : {}),
+        ...(readReview ? { readReview } : {}),
       },
     }),
   });
@@ -1338,4 +1340,79 @@ it("ADR 0072 rechecks transport credentials after observing a real pairing chang
     result.body,
     "pairing during a wait invalidates the prior peer",
   ).toMatchObject(waitRefusal);
+});
+
+it("ADR 0074 review uses its own profile adapter, exact positive fact and release grant", async () => {
+  const input = accepted(newAttempt()),
+    body = wire(input, "roam.review");
+  const projection = { ...input, state: "needs-review" };
+  const place = vi.fn<Place>(async (_, request) => accepted(request));
+  const read = vi.fn<
+    NonNullable<NonNullable<AgentServerOptions["roamDelegation"]>["readReview"]>
+  >(async () => ({ projection, authorizeRelease: () => true }));
+  const absent = await start(place, {}, read, undefined, undefined, read);
+  expect(
+    (await rpc(absent.delegation, body)).body,
+    "other read adapters do not install review",
+  ).toMatchObject(unauthorized);
+  const ports = await start(
+    place,
+    { spawnPolicy: parseSpawnPolicy("", "") },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    read,
+  );
+  expect(
+    (await plain(ports.ordinary, "/", body, headers(body))).body,
+  ).toMatchObject(unauthorized);
+  for (const port of [ports.observer, ports.relay])
+    expect((await rpc(port, body)).body).toMatchObject(unauthorized);
+  for (const skill of ["roam.pending", "roam.outcome", "roam.awaitOutcome"])
+    expect(
+      (await rpc(ports.delegation, wire(input, skill))).body,
+    ).toMatchObject(unauthorized);
+  for (const bad of [
+    newAttempt(),
+    { ...input, reason: "why" },
+    { ...input, submission_id: "03" },
+  ])
+    expect(
+      (await rpc(ports.delegation, wire(bad, "roam.review"))).body,
+    ).toMatchObject({ error: { code: -32602 } });
+  expect(read).not.toHaveBeenCalled();
+  const proof = headers(body);
+  expect((await rpc(ports.delegation, body, proof)).body).toMatchObject({
+    result: { message: { parts: [{ data: { result: projection } }] } },
+  });
+  expect(read).toHaveBeenCalledWith(peer.peerId, input, expect.any(Function));
+  expect((await rpc(ports.delegation, body, proof)).body).toMatchObject(
+    unauthorized,
+  );
+  const unavailable = {
+    error: { code: -32004, message: "Roam review unavailable" },
+  };
+  for (const bad of [
+    { ...projection, text: "private" },
+    { ...projection, submission_id: "2" },
+    { ...projection, state: "confirmation-pending" },
+    { ...projection, state: "completed" },
+  ]) {
+    read.mockResolvedValueOnce({
+      projection: bad,
+      authorizeRelease: () => true,
+    });
+    expect(
+      (await rpc(ports.delegation, body)).body,
+      "review must not substitute other evidence",
+    ).toMatchObject(unavailable);
+  }
+  read.mockResolvedValueOnce({ projection, authorizeRelease: () => false });
+  expect(
+    (await rpc(ports.delegation, body)).body,
+    "review must recheck the independent grant",
+  ).toMatchObject(unavailable);
+  expect(place).not.toHaveBeenCalled();
 });

@@ -1448,3 +1448,16 @@ grant, inconsistent or missing result returns `-32004` (`Roam outcome
 unavailable`) when connected. Wrong binding or absent adapter: `-32100`;
 malformed arguments: `-32602`. No automatic rearm or retry. A result is
 observation only: require fresh authorized reconciliation before continuation.
+
+### Passive settlement review (ADR 0074, isolated experiment only)
+
+Optional `roamDelegation.readReview(peerId, request, recheck)` enables
+`roam.review` only on the dedicated injected delegation binding. Exact ADR
+0052 `message/send` envelope and four-field acceptance input. Require an
+independent current review grant and ADR 0073 positive evidence. Local
+`{projection, authorizeRelease}` only; verify the exact tuple and recheck
+principal, binding and grant through release. Return only that acceptance
+plus `state: "needs-review"`. Wrong binding or absent adapter: `-32100`;
+malformed input: `-32602`; unavailable or invalid evidence: `-32004`
+(`Roam review unavailable`). No inference from absence. Not an outcome,
+notification, trigger, control or fallback. No worker demand or advertisement.

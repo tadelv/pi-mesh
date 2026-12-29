@@ -97,6 +97,7 @@ import {
   outcomeRequest,
   verifiedOutcome,
   verifiedPending,
+  verifiedReview,
   confirmationRequest,
   controlReceipt,
   controls,
@@ -178,6 +179,12 @@ export interface AgentServerOptions extends SkillRegistryOptions {
       request: RoamDelegationAcceptance,
       recheck: DelegationCheck,
       signal: AbortSignal,
+    ) => Promise<{ projection: unknown; authorizeRelease: () => boolean }>;
+    /** ADR 0074. Separate passive permission; never an actionable outcome. */
+    readReview?: (
+      peerId: string,
+      request: RoamDelegationAcceptance,
+      recheck: DelegationCheck,
     ) => Promise<{ projection: unknown; authorizeRelease: () => boolean }>;
     /** ADR 0065. Not implied by outcome access. */
     readPending?: (
@@ -526,6 +533,12 @@ export class HttpAgentServer implements AgentServer {
           options.roamDelegation.readOutcome,
           verifiedOutcome,
           "Roam outcome unavailable",
+        ],
+        [
+          "roam.review",
+          options.roamDelegation.readReview,
+          verifiedReview,
+          "Roam review unavailable",
         ],
         [
           "roam.pending",

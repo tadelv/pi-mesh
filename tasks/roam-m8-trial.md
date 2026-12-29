@@ -22,8 +22,9 @@ Apollo. The existing LAN/WireGuard allowlist applies. Each separate Roam
 server listens only on loopback; the temporary TLS gateways required the
 trial client certificate (both rejected requests without it and returned
 200 with it). Chromium with empty storage showed Signed out on each trial
-origin. Both original HTTPS sites still returned 200. This is not a test of
-the new hostnames from the phone or from outside the allowed networks.
+origin. Both original HTTPS sites still returned 200. Vid then confirmed both trial sites showed Signed out on his phone over
+WireGuard. This verifies the pre-login page, not owner access or rejection
+from outside the allowed networks.
 
 These are fresh stock servers with distinct homes, not installations of the
 M7 execution fixture. No user sessions or credentials imported. Temporary

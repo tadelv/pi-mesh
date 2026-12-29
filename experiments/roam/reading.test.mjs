@@ -42,9 +42,10 @@ import {
   testServer,
 } from "@earendil-works/pi-roam/v1/testing";
 import { INPUT_ENTRY } from "@earendil-works/pi-roam/v1/harness";
-import { viewer } from "./reading/serve.ts";
-import { History } from "./reading/contract.ts";
-import { projectText, saveText } from "./reading/capture.mjs";
+import { recorder, viewer } from "./reading/serve.ts";
+import { Feed, History } from "./reading/contract.ts";
+import { projectText } from "./reading/project.ts";
+import { saveText } from "./reading/capture.mjs";
 
 test("ADR 0098 only owner words and stopped assistant text survive", () => {
   const text = (value) => ({ type: "text", text: value });
@@ -91,10 +92,11 @@ test("ADR 0098 only owner words and stopped assistant text survive", () => {
     assert.equal(projectText(answer(reason), "owner"), undefined);
 });
 test(
-  "ADR 0098 passive ordinary conversation after eviction and server restart",
+  "ADR 0099 automatically captured ordinary conversation after eviction and server restart",
   { timeout: 60000 },
   async (t) => {
-    let pin, allowed, stale;
+    let pin, allowed, stale, selection;
+    const captures = [];
     const attempts = [];
     const gate = defineFacet((host) =>
       contribute(host, "test.reading.gate", (self) => {
@@ -121,6 +123,16 @@ test(
         plugins: [TEST_MODEL_PROVIDER, resolve("view")],
         facets: [
           { name: "test.reading-gate", facet: gate },
+          {
+            name: "test.recorder",
+            facet: recorder(
+              () => selection,
+              (saved) => {
+                pin = saved;
+                captures.push(saved.digest);
+              },
+            ),
+          },
           { name: "test.reader", facet: viewer(() => pin) },
         ],
         idleMs: 1200,
@@ -151,6 +163,7 @@ test(
       script = [
         `<img src=x onerror=alert(1)> ${randomUUID()}`,
         `Last answer\n${randomUUID()}`,
+        `Not captured ${randomUUID()}`,
       ];
     const provider = await testModelProvider(
       server,
@@ -172,6 +185,14 @@ test(
       who.root(async (ctx) => (await ctx.get(History, {})).read({}, ctx), c);
     await assert.rejects(read(client), /unavailable/i);
     assert.deepEqual(attempts, [], "uncaptured view cannot start anything");
+    await assert.rejects(
+      client.root(
+        async (ctx) => (await ctx.get(Feed, {})).select({ main: "1" }, ctx),
+        c,
+      ),
+      /worker|denied|forbidden/i,
+      "owner is not a capture worker",
+    );
     allowed = session;
     const expected = [first, script[0], second, script[1]];
     await client.root(async (ctx) => {
@@ -187,12 +208,19 @@ test(
         thing: idOf(AgentKind, row),
       });
       const main = await until(agent.main, Boolean, ctx);
+      const path = resolve("tmp", "saved.json");
+      const pins = { project, session, main, person: admin.person };
+      selection = Object.freeze({ ...pins, path });
       const ref = await ctx.get(AgentConversation, {
         session,
         conversation: main,
       });
       let page;
-      for (const [index, text] of [first, second].entries()) {
+      for (const [index, text] of [
+        first,
+        second,
+        `After withdrawal ${randomUUID()}`,
+      ].entries()) {
         await withTicks(ref, "send").submit(
           { parts: [text], requestId: randomUUID(), whenBusy: "followUp" },
           ctx,
@@ -216,20 +244,30 @@ test(
           ),
           "committed ordinary answer",
         );
+        if (index === 2) break;
+        for (let i = 0; i < 60 && captures.length <= index; i++)
+          await delay(50);
+        assert.equal(
+          captures.length,
+          index + 1,
+          "each ordinary run automatically published one snapshot",
+        );
+        assert.equal(
+          (await read(client)).rows.at(-1).text,
+          script[index],
+          "latest committed answer published",
+        );
+        if (index === 1) {
+          assert.notEqual(captures[0], captures[1]);
+          selection = undefined;
+          const other = { ...pins, main: "999" };
+          stale = {
+            ...other,
+            path: path + ".stale",
+            digest: await saveText(path + ".stale", other, page),
+          };
+        }
       }
-      const path = resolve("tmp", "saved.json");
-      const pins = { project, session, main, person: admin.person };
-      const other = { ...pins, main: "999" };
-      stale = {
-        ...other,
-        path: path + ".stale",
-        digest: await saveText(path + ".stale", other, page),
-      };
-      pin = Object.freeze({
-        ...pins,
-        path,
-        digest: await saveText(path, pins, page),
-      });
     }, c);
     assert.deepEqual(
       attempts,
@@ -239,6 +277,11 @@ test(
     for (let i = 0; i < 80 && Object.keys(await server.workers(c)).length; i++)
       await delay(100);
     assert.deepEqual(await server.workers(c), {}, "real idle eviction");
+    assert.equal(
+      captures.length,
+      2,
+      "a third committed answer after withdrawal must not update the snapshot",
+    );
     for (const viewport of [DESKTOP, PHONE]) {
       if (viewport === PHONE) server = await server.restart(c);
       const current = await server.client(admin, c);

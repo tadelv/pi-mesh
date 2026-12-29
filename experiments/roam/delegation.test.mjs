@@ -14,6 +14,7 @@ import {
   agent,
   connect,
   verifiedOutcome,
+  verifiedReview,
   listenTrial,
   observeOnce,
 } from "./fence-fixture/transport.mjs";
@@ -1537,3 +1538,84 @@ test("ADR 0070 only a non-retired busy to idle main edge releases the waiter", a
     assert.equal(stops, 1, `${label} releases the passive subscription`);
   }
 });
+
+test(
+  "ADR 0074 mTLS review is passive, distinct from an outcome and independently revocable",
+  { timeout: 30000 },
+  async (t) => {
+    const caller = randomUUID(),
+      destinationId = randomUUID(),
+      tuple = { delegation_id: randomUUID(), attempt_id: randomUUID() };
+    const dest = await makeDestination(
+      t,
+      { peer: caller, destinationId, ...tuple },
+      ["The work is complete"],
+    );
+    let rotate = false,
+      reads = 0;
+    const link = await connect(
+      t,
+      caller,
+      destinationId,
+      {
+        ...dest,
+        reviewAdapter: async (...args) => {
+          reads++;
+          const observed = await dest.readReview(...args);
+          if (rotate) dest.allowReview(caller, link.receipt);
+          return observed;
+        },
+      },
+      tuple,
+    );
+    const { receipt, peer, options } = link;
+    const read = (target = receipt) =>
+      agent.sendSkill(peer, "roam.review", target, options);
+    assert.equal(await dest.observed(), false, "text is not a trusted report");
+    dest.allowRead(caller, receipt);
+    await assert.rejects(
+      agent.sendSkill(peer, "roam.outcome", receipt, options),
+      { code: -32004 },
+    );
+    assert.equal(reads, 0, "unavailable outcome did not probe for a review");
+    await assert.rejects(
+      read(),
+      { code: -32004 },
+      "outcome grant did not enable review",
+    );
+    dest.revokeRead();
+    dest.allowReview(caller, receipt);
+    await assert.rejects(read({ ...receipt, submission_id: "999999" }), {
+      code: -32004,
+    });
+    const expected = { ...receipt, state: "needs-review" };
+    const review = await read();
+    assert.deepEqual(review, expected);
+    assert.deepEqual(verifiedReview(review, receipt), expected);
+    assert.throws(
+      () => verifiedOutcome(review, receipt),
+      /Unverified outcome/,
+      "review cannot feed continuation",
+    );
+    await dest.host.restart();
+    assert.deepEqual(await read(), expected);
+    rotate = true;
+    await assert.rejects(
+      read(),
+      { code: -32004 },
+      "replacement review permission cannot release the old observation",
+    );
+    rotate = false;
+    assert.deepEqual(await read(), expected);
+    dest.revokeReview();
+    await assert.rejects(read(), { code: -32004 });
+    dest.allowReview(caller, receipt);
+    await dest.stop();
+    await assert.rejects(read(), { code: -32004 });
+    assert.deepEqual(
+      dest.host.starts,
+      [dest.host.session],
+      "review never demanded a replacement worker",
+    );
+  },
+);

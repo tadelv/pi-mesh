@@ -581,3 +581,15 @@ model result. Five scratch mutations failed by name: omitted stop check,
 replacement grant acceptance, skipped original authorization, missing report
 invalidation and skipped target recheck. This proof assumes the isolated
 sole writer and immutable main; a folded watch is not cross-plugin locking.
+
+## ADR 0074 — separately authorized passive review
+
+In the isolated stock fixture an apparent success in free text did not
+produce a report. A denied `roam.outcome` did not call `roam.review`.
+The latter required its own grant and returned only the accepted tuple and
+`needs-review` over loopback mTLS. The outcome verifier rejected it. An
+incorrect submission, grant replacement during release, withdrawal and stop
+were unavailable. Roam restart preserved the observation without a second
+worker. A scratch release-check bypass failed `review must recheck the
+independent grant`. Build, typecheck, lint, formatting, 921 workspace cases
+and 33 browser cases passed, with four real-Pi cases skipped.

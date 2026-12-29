@@ -11,7 +11,7 @@ const repo = process.env.M7_ROOT;
 if (!repo) throw Error("M7_ROOT must name a built pi-mesh checkout");
 const entry = pathToFileURL(join(repo, "packages/agent/dist/index.js"));
 export const agent = await import(entry);
-export const { verifiedOutcome } = await import(
+export const { verifiedOutcome, verifiedReview } = await import(
   new URL("./roam-delegation.js", entry)
 );
 const { loadRoamTlsConfig, resolveRoamTlsPeer } = await import(
@@ -93,6 +93,9 @@ export async function listenTrial(
         destination.place ??
         (async () => assert.fail("read-only controller cannot place")),
       readOutcome: destination.readOutcome,
+      ...(destination.reviewAdapter
+        ? { readReview: destination.reviewAdapter }
+        : {}),
       ...(destination.awaitOutcome
         ? { awaitOutcome: destination.awaitOutcome }
         : {}),

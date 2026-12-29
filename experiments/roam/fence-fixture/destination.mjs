@@ -100,6 +100,7 @@ export async function makeDestination(
         },
         {
           inference,
+          ...(inference ? { idleMs: 120000 } : {}),
           progress: (target, phase) => {
             const current = progressGrant;
             if (

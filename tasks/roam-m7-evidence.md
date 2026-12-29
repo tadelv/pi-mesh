@@ -905,3 +905,10 @@ no waits, one dispatch each. Release late publication after the sample;
 confirm the real declaration ultimately published. Reopening the intent
 cannot recover it or repeat dispatch. The ordinary stock delegation suite
 passed 132/132 before the scheduled option was introduced.
+
+At `07627ff` build, typecheck, lint, formatting, 921 workspace tests and 33
+browser tests passed; four real-Pi cases skipped in the isolated environment.
+Removing the publication witness gate failed “an isolated declaration requires
+settlement and independent witnesses”. Sampling at 200 ms instead of 18 s
+failed “no early read”. The later idle-grace-only change is covered by the
+[disconnected origin trial](roam-m7-physical.md#adr-0090--disconnected-origin-real-decision-worker-still-alive).

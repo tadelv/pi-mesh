@@ -410,3 +410,30 @@ snapshot and subsequent independent destination audit agreed on decision
 `01a2c0c4-1244-7270-ad9a-a95d38a40442`. Both restarted; destination asleep,
 then fenced; exits 0/0. Neither a real human approval nor a decision answer.
 SSH staged the disposable fixtures and collected assertions, not Mesh traffic.
+
+## ADR 0090 — Disconnected origin, real decision, worker still alive
+
+`h92/disconnect.log`: fresh Phobos → Artemis trial. After authenticated
+placement and binding, stopped **only the isolated origin Mesh agent,
+browser of multicast discovery and advertisement**; restarted origin Roam
+and dropped the volatile receipt and tuple. No outcome read before reconnect.
+The original owner snapshot still had its binding but no notice or worker.
+No device network setting was changed.
+
+Artemis had one dispatch. Its local provider made exactly two model POSTs.
+Attempt `01a2c0c6-19fe-7328-8b7c-02965890f15c` in session
+`01a2c0c6-1b9c-7048-9e38-6e9dbd2368b7` reported `input-required`,
+submission 8, zero queued. Increasing **only this profile's idle grace**
+to 120 s made it possible to independently check the same worker incarnation
+and one runner PID at settlement and 34 s later. No active turn inferred.
+Both original discovery views could no longer resolve the peer.
+
+After 52,460 ms Phobos used a new discovery registry and restarted trial
+agent, not a cached peer. The single stored binding selected the read;
+no SSH result or transcript was used for reconciliation. Three authenticated
+reads, one accepted follow-up. Packaged owner view and separate destination
+witness agreed on decision `01a2c0c6-4868-7048-9e38-6f5545fa68f1`.
+Both servers restarted, no second start; destination asleep then fenced;
+exits 0/0. This disconnect exercised both discovery expiry and the real
+model's decision with a living worker. It was not a nine-hour LAN trial,
+a physical network outage, or a suspended tool awaiting an answer.

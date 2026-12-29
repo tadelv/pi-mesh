@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global AbortController, AbortSignal */
+import { performance } from "node:perf_hooks";
 import { setTimeout as wait } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -1679,3 +1680,288 @@ test(
     );
   },
 );
+
+for (const mode of [
+  "completed",
+  "input-required",
+  "wrong decision",
+  "revoked before claim",
+  "revoked before publication",
+  "competing declarations",
+  "asynchronous grant",
+  "expired after placement",
+  "stop before grant",
+])
+  test(
+    `ADR 0076 distinct destination settlements: ${mode}`,
+    { timeout: 30000 },
+    async (t) => {
+      const caller = randomUUID(),
+        destinationId = randomUUID();
+      const origin = await makeHost(t, async () => "denied");
+      const scope = {
+        originSessionId: origin.session,
+        conversationId: origin.conversation,
+      };
+      const use = (fn) =>
+        origin.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+      const { attempt } = await use((store) =>
+        store.create({
+          requestId: randomUUID(),
+          peerId: destinationId,
+          assignment: "Report the isolated test decision.",
+          continuation: "notification-only",
+        }),
+      );
+      const tuple = {
+        delegation_id: attempt.delegationId,
+        attempt_id: attempt.attemptId,
+      };
+      const ready = Promise.withResolvers(),
+        permit = Promise.withResolvers();
+      const declare = (kind) =>
+        `\u0001call report_attempt ${JSON.stringify({ kind })}`;
+      let proof,
+        step,
+        checks = 0,
+        live = true;
+      const kind = mode === "input-required" ? mode : "completed";
+      const dest = await makeDestination(
+        t,
+        { peer: caller, destinationId, ...tuple },
+        [
+          declare("input-required"),
+          "First settled",
+          mode === "expired after placement"
+            ? "\u0001call hold_test {}"
+            : declare(kind),
+          ...(mode === "competing declarations" ? [declare("failed")] : []),
+          "Second settled",
+        ],
+        undefined,
+        {
+          progress: (receipt, decision) => {
+            ready.resolve({ receipt, decision });
+            return permit.promise;
+          },
+          beforeAdvance: (next, ref) => {
+            step = ref;
+            proof = next;
+            if (mode === "revoked before publication") live = false;
+          },
+        },
+      );
+      const { peer, options, receipt } = await connect(
+        t,
+        caller,
+        destinationId,
+        dest,
+        tuple,
+      );
+      const bound = {
+        delegationId: attempt.delegationId,
+        attemptId: attempt.attemptId,
+        peerId: destinationId,
+        sessionId: receipt.session_id,
+        submissionId: receipt.submission_id,
+      };
+      await use((store) => store.bind(bound));
+      const initial = await Promise.race([
+        ready.promise,
+        dest
+          .observed()
+          .then(() => assert.fail("missing first verified decision")),
+      ]);
+      assert.deepEqual(initial.receipt, receipt);
+      dest.allowRead(caller, receipt);
+      const project = async () => {
+        const r = verifiedOutcome(
+          await agent.sendSkill(peer, "roam.outcome", receipt, options),
+          receipt,
+        );
+        return {
+          ...bound,
+          revision: r.revision,
+          outcome:
+            r.outcome.kind === "input-required"
+              ? { kind: r.outcome.kind, requestId: r.outcome.request_id }
+              : r.outcome,
+        };
+      };
+      const notices = () =>
+        use(async (store) => (await store.listNotifications()).rows);
+      const first = await project();
+      assert.equal(first.revision, 1);
+      assert.deepEqual(first.outcome, {
+        kind: "input-required",
+        requestId: initial.decision,
+      });
+      assert.equal(await use((store) => store.reviseOutcome(first)), "applied");
+      const prior = await notices();
+      assert.equal(prior.length, 1);
+      assert.equal(prior[0].state, "notification-only");
+      const worker = dest.host.currentWorker(dest.host.session);
+      assert.ok(worker);
+      const stale = await dest.readOutcome(caller, receipt, () => {});
+      assert.equal(stale.authorizeRelease(), true);
+      if (mode === "stop before grant") {
+        dest.allowStop(caller, receipt);
+        assert.equal(
+          await dest.stopAccepted(caller, receipt),
+          "exit-confirmed",
+        );
+        permit.resolve({
+          peer: caller,
+          receipt,
+          decision: initial.decision,
+          revision: 1,
+          active: () => {
+            checks++;
+            return true;
+          },
+        });
+        assert.equal(await dest.observed(), false);
+        assert.equal(checks, 0, "terminal stop retires the operator window");
+        assert.equal(stale.authorizeRelease(), false);
+        await dest.host.restart();
+        await assert.rejects(project(), { code: -32004 });
+        assert.deepEqual(dest.host.starts, [dest.host.session]);
+        assert.deepEqual(await notices(), prior);
+        return;
+      }
+      const began = performance.now();
+      permit.resolve({
+        peer: caller,
+        receipt,
+        decision: mode === "wrong decision" ? randomUUID() : initial.decision,
+        revision: 1,
+        active: () => {
+          checks++;
+          return mode === "asynchronous grant"
+            ? Promise.resolve(false)
+            : live && mode !== "revoked before claim";
+        },
+      });
+      const positive = mode === kind;
+      assert.equal(
+        await dest.observed(),
+        positive,
+        "only a separate authorized settlement can publish revision 2",
+      );
+      assert.equal(dest.host.currentWorker(dest.host.session), worker);
+      assert.equal(
+        stale.authorizeRelease(),
+        !positive,
+        "a second commit supersedes an in-flight first revision",
+      );
+      const expired = mode === "expired after placement";
+      if (expired)
+        assert.ok(
+          performance.now() - began < 3000,
+          "progress deadline releases observer before root timeout",
+        );
+      await dest.host.root(async (ctx) => {
+        const placement = await ctx.get(Placement, {
+          session: dest.host.session,
+        });
+        if (step)
+          await assert.rejects(
+            placement.progress(step, ctx),
+            /Progress unavailable/,
+            "the exact progress claim cannot be used twice",
+          );
+        if (expired)
+          assert.equal(
+            await placement.holding({}, ctx),
+            true,
+            "timeout does not claim cancellation of a placed input",
+          );
+        const audit = await placement.audit(
+          { conversation: dest.host.conversation },
+          ctx,
+        );
+        assert.equal(
+          audit.inputs,
+          [
+            "asynchronous grant",
+            "wrong decision",
+            "revoked before claim",
+          ].includes(mode)
+            ? "1"
+            : "2",
+          "count actual durable inputs, not worker starts or publication attempts",
+        );
+        assert.equal(audit.queued, "0");
+      });
+      if (expired) {
+        dest.allowStop(caller, receipt);
+        assert.equal(
+          await dest.stopAccepted(caller, receipt),
+          "exit-confirmed",
+        );
+        assert.equal((await notices()).length, 1);
+        return;
+      }
+      assert.equal(
+        checks,
+        mode === "wrong decision"
+          ? 0
+          : mode === "asynchronous grant" ||
+              mode === "revoked before claim" ||
+              mode === "competing declarations"
+            ? 1
+            : 2,
+        "claim and publication have separate authority checks",
+      );
+      if (positive || mode === "revoked before publication") {
+        assert.equal(proof?.kind, kind);
+        assert.notEqual(proof.nextSubmission, receipt.submission_id);
+      } else assert.equal(proof, undefined);
+      if (proof)
+        await dest.host.root(async (ctx) => {
+          const fence = await ctx.get(Fence, {});
+          assert.equal(
+            await fence.advance({ ...step, ...proof }, ctx),
+            false,
+            "spent or withdrawn publication cannot be replayed",
+          );
+        });
+      const latest = await project();
+      if (positive) {
+        assert.equal(latest.revision, 2);
+        assert.equal(latest.outcome.kind, kind);
+        if (kind === "input-required")
+          assert.notEqual(latest.outcome.requestId, initial.decision);
+        assert.equal(
+          await use((store) => store.reviseOutcome(latest)),
+          "applied",
+        );
+      } else
+        assert.deepEqual(
+          latest,
+          first,
+          "no replacement report from ambiguous or unauthorized work",
+        );
+      await dest.host.restart();
+      await origin.restart();
+      assert.deepEqual(
+        await project(),
+        latest,
+        "latest projection survives without a replacement submission",
+      );
+      assert.equal(
+        await use((store) => store.reviseOutcome(latest)),
+        "duplicate",
+      );
+      const rows = await notices();
+      assert.equal(
+        rows.length,
+        positive ? 2 : 1,
+        "one notice per distinct transition after replay",
+      );
+      assert.equal(new Set(rows.map((r) => r.requestId)).size, rows.length);
+      assert.ok(rows.every((r) => r.state === "notification-only"));
+      assert.deepEqual(dest.host.starts, [dest.host.session]);
+      assert.deepEqual(origin.starts, []);
+    },
+  );

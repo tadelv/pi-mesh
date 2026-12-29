@@ -9,7 +9,7 @@ Agreed M7 scope, not a wire change. In the first M6 delegation Artemis's Pi proc
 | M7.1 relationships | [Exact binding and opt-out through an actual model switch, compaction and restart](roam-m71-continuity.md); late passive outcome | Authenticated loopback placement also verified; not a physical or real-model compaction trial |
 | M7.2 control | Single-use authorization, held-turn actions and scoped boolean confirmations on two Macs | General session control, real approval workflow and continuous start enforcement |
 | M7.3 status | Owner reports, independently expiring remote snapshots and source-time advisories | Continuous remote status, trustworthy budget and failure history |
-| M7.4–5 outcomes | Exact pending confirmation read, three declared outcomes, opt-out, targeted reconciliation, [passive local busy → idle signal](../docs/adr/0070-local-readiness-signal.md) or terminal suppression, no retry after receipt loss, [one bounded remote signal on the LAN](roam-m7-physical.md#adr-0072--one-report-notification-on-the-lan) | Repeated decisions, continuous monitoring and production recovery |
+| M7.4–5 outcomes | Exact pending confirmation read, three declared outcomes, opt-out, targeted reconciliation, [passive local busy → idle signal](../docs/adr/0070-local-readiness-signal.md) or terminal suppression, no retry after receipt loss, [one bounded remote signal on the LAN](roam-m7-physical.md#adr-0072--one-report-notification-on-the-lan), [two distinct settled decisions](../docs/adr/0076-isolated-second-settlement.md) | Continuous monitoring, real decision answers and production recovery |
 | M7.6 panel | Private paging, [historical review evidence](../docs/adr/0075-private-review-history.md), separate authorized navigation and observations, packaged owner snapshot matches physical cold delivery history | Native delegation and control require an enforceable admission boundary |
 | M7.7 acceptance | [Nine-hour local cold recovery](roam-m7-evidence.md#nine-hour-cold-interval--passed-on-phobos), short two-Mac recovery and local interruption tests | Long LAN disconnect with a live blocked worker and unattended end-to-end operation remain unverified |
 
@@ -74,8 +74,8 @@ See [the exact Phobos → Artemis trial](roam-m7-physical.md) and
 [the evidence and limits](roam-m7-evidence.md). Persistent origin records,
 preapproved placement, explicit decision projection and one restart-triggered
 follow-up now work together in the disposable fixture. M7 remains open:
-general control, real unattended scheduling and recovery, further decision
-transitions, native actions and the full multi-host matrix are not established.
+general control, real unattended scheduling and recovery, real decision
+resolution, native actions and the full multi-host matrix are not established.
 
 ## Held-turn checkpoint
 

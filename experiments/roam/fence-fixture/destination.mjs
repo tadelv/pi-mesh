@@ -26,7 +26,8 @@ export async function makeDestination(
     consumed = false,
     check;
   const checks = new Map();
-  let waiting;
+  let waiting, progressGrant, progressWindow;
+  let outcomeGeneration = 0;
   let stopGeneration, turnApproval, route, action, reviewGrant, reviewClaim;
   let consumedControl = false;
   const host = recovery
@@ -48,7 +49,7 @@ export async function makeDestination(
           await verifyTarget();
           if (withdrawn) return "denied";
           recheck();
-          return "task";
+          return probe.progress ? "progress-task" : "task";
         },
         script ?? [
           '\u0001call report_attempt {"kind":"input-required"}',
@@ -74,9 +75,36 @@ export async function makeDestination(
           check = undefined;
           grant = undefined;
           waiting?.abort();
+          progressWindow?.abort();
           return true;
         },
         {
+          progress: (target, phase) => {
+            const current = progressGrant;
+            if (
+              !current ||
+              current.phase !== phase ||
+              current.signal.aborted ||
+              Object.entries(current.ref).some(
+                ([field, value]) => target[field] !== value,
+              )
+            )
+              return false;
+            current.recheck();
+            if (
+              current.active() !== true ||
+              withdrawn ||
+              consumedControl ||
+              progressGrant !== current ||
+              !current.worker ||
+              host.currentWorker(session) !== current.worker ||
+              performance.now() >= current.until
+            )
+              return false;
+            if (phase === "publish") outcomeGeneration++;
+            current.phase = phase === "claim" ? "claimed" : "spent";
+            return true;
+          },
           review: {
             invalidate: () => {
               reviewGrant = undefined;
@@ -267,7 +295,8 @@ export async function makeDestination(
       }
     },
     async readOutcome(caller, request, recheck) {
-      const current = grant;
+      const current = grant,
+        generation = outcomeGeneration;
       if (!matches(current, request)) return refuse();
       const report = await destination.read(
         caller,
@@ -278,7 +307,8 @@ export async function makeDestination(
       if (!report || withdrawn || grant !== current) return refuse();
       const { kind, requestId } = report.outcome;
       return {
-        authorizeRelease: () => !withdrawn && current === grant,
+        authorizeRelease: () =>
+          !withdrawn && current === grant && generation === outcomeGeneration,
         projection: {
           ...current,
           revision: report.revision,
@@ -581,18 +611,23 @@ export async function makeDestination(
           peerId: destinationId,
           sessionId: session,
           submissionId: submission,
-          revision: 1,
-          outcome: report,
+          revision: Number(report.revision),
+          outcome: {
+            kind: report.kind,
+            ...(report.requestId ? { requestId: report.requestId } : {}),
+          },
         }
       );
     },
     withdraw() {
       waiting?.abort();
+      progressWindow?.abort();
       withdrawn = true;
       check = undefined;
     },
     async stop() {
       waiting?.abort();
+      progressWindow?.abort();
       withdrawn = true;
       check = undefined;
       return root(async (ctx) => (await ctx.get(Fence, {})).terminal(ref, ctx));
@@ -730,7 +765,7 @@ export async function makeDestination(
           await probe.beforePublish?.();
           if (withdrawn) return false;
           recheck();
-          return await fence.publish(
+          const published = await fence.publish(
             {
               ...ref,
               delegation: delegation_id,
@@ -739,7 +774,111 @@ export async function makeDestination(
             },
             ctx,
           );
+          if (
+            !published ||
+            !probe.progress ||
+            evidence.outcome !== "input-required"
+          )
+            return published;
+          // The operator owns this barrier. Holding the worker is bounded;
+          // the notification and the read grant cannot authorize a new input.
+          const bound = {
+            ...ref,
+            delegation: delegation_id,
+            submission: receipt.submissionId,
+          };
+          const first = await fence.readReport(bound, ctx);
+          if (
+            first?.revision !== "1" ||
+            first.kind !== "input-required" ||
+            !first.requestId
+          )
+            return false;
+          const limit = performance.now() + 2000;
+          progressWindow = new AbortController();
+          const timer = AbortSignal.any([
+            progressWindow.signal,
+            AbortSignal.timeout(2000),
+            ...(ctx.abortSignal ? [ctx.abortSignal] : []),
+          ]);
+          const bounded = withAbortSignal(timer, ctx);
+          if (timer.aborted) return false;
+          const expired = new Promise((resolve) =>
+            timer.addEventListener("abort", () => resolve(undefined), {
+              once: true,
+            }),
+          );
+          const offer = await Promise.race([
+            probe.progress({ ...accepted }, first.requestId),
+            expired,
+          ]);
+          if (
+            !offer ||
+            withdrawn ||
+            !matches(accepted, offer.receipt) ||
+            offer.decision !== first.requestId ||
+            offer.peer !== peer ||
+            offer.revision !== 1 ||
+            typeof offer.active !== "function" ||
+            performance.now() >= limit
+          )
+            return false;
+          const ready = async () => {
+            await verifyTarget();
+            return root(host.inspect);
+          };
+          const state = await Promise.race([ready(), expired]);
+          if (
+            !state ||
+            timer.aborted ||
+            state.main !== conversation ||
+            state.turn !== "idle" ||
+            !worker ||
+            host.currentWorker(session) !== worker ||
+            withdrawn ||
+            consumedControl ||
+            performance.now() >= limit
+          )
+            return false;
+          const step = {
+            ...bound,
+            decision: first.requestId,
+            requestId: randomUUID(),
+          };
+          progressGrant = {
+            ref: step,
+            phase: "claim",
+            signal: timer,
+            until: limit,
+            worker,
+            active: offer.active,
+            recheck,
+          };
+          const next = await Promise.race([
+            placement.progress(step, bounded),
+            expired,
+          ]);
+          if (!next || timer.aborted || progressGrant.phase !== "claimed")
+            return false;
+          await Promise.race([
+            probe.beforeAdvance?.({ ...next }, { ...step }),
+            expired,
+          ]);
+          if (timer.aborted) return false;
+          const settled = await Promise.race([ready(), expired]);
+          if (
+            !settled ||
+            settled.main !== conversation ||
+            timer.aborted ||
+            performance.now() >= limit
+          )
+            return false;
+          progressGrant.ref = { ...step, ...next };
+          progressGrant.phase = "publish";
+          return await fence.advance({ ...step, ...next }, bounded);
         } finally {
+          progressGrant = undefined;
+          progressWindow?.abort();
           route = undefined;
           if (action) await action.catch(() => {});
           check = undefined;

@@ -611,3 +611,28 @@ notifications. Exactly one desktop and phone summary identified previously
 observed review, with no follow-up, controls or link. Pages remained
 independent. Both packaged cases passed, including the manual terminal path
 and reload/removal lifecycle. This is separate from the two-Mac trial.
+
+## ADR 0076 — two independently settled submissions
+
+One isolated destination worker and a notification-only origin. The first
+scripted request was published and recorded before the independent local
+operator offered a one-use fixed status step. No answer, permission choice
+or peer prompt entered that step. Two distinct accepted input/answer pairs
+and tool results produced decision A → decision B, or decision A → declared
+completion. Real loopback mTLS reads retained the original submission ID.
+The private origin recorded exactly two distinct notices and no worker
+starts. Restart and replay added no third notice. The first in-flight
+projection lost release authority at the second commit.
+
+Review identified a truthy asynchronous authorization and an unbounded wait
+inside the progress operation. Require literal `true` and a two-second
+window including settlement. Wrong decision, asynchronous or denied grant
+left one actual input. Competing declarations and withdrawal before commit
+left two inputs but only revision 1. Replaying a spent claim was refused.
+A separate held second turn outlived observer expiry and required its own
+terminal stop. The test samples queue state; it cannot exclude a transient
+queue promotion. Scratch changes accepting a promise, ignoring the decision,
+removing the final grant check or matching the second answer to the first
+failed the revision-2 assertion. No support for general multi-writer sessions,
+real decision resolution or automatic execution of a later step.
+All 87 isolated stock cases passed, including nine ADR 0076 cases.

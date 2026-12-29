@@ -23,6 +23,7 @@ import {
   ServerRuntime,
 } from "@earendil-works/pi-roam/v1/server";
 import {
+  Progress,
   Review,
   Seal,
   Authority,
@@ -68,10 +69,31 @@ const Reports = fixture.table("reports", {
   },
   key: ["slot"],
 });
+const Later = fixture.table("second-report", {
+  version: 1,
+  columns: {
+    slot: str(),
+    delegation: str(),
+    submission: str(),
+    decision: str(),
+    requestId: str(),
+    nextSubmission: str(),
+    kind: str<"completed" | "input-required">(),
+    nextDecision: opt(str()),
+  },
+  key: ["slot"],
+});
+const validRequest = (id: string) =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+    id,
+  );
+const validId = (value: string) =>
+  /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value));
 const key = { slot: "only" };
 export default defineFacet((host) => {
   let permit: { session: SessionId; deadline: number } | undefined;
   let sealed = false;
+  let progressWorker: unknown;
   let claim:
     | {
         session: SessionId;
@@ -93,8 +115,21 @@ export default defineFacet((host) => {
   host.serve(
     Claim,
     ({ session }, _principal, _admitted, self) => {
-      const runtime = self.registry(ServerRuntime);
+      const runtime = self.registry(ServerRuntime),
+        progress = self.registry(Progress);
       return {
+        progress: async (ref, ctx) => {
+          if (
+            sealed ||
+            session !== ref.session ||
+            !ctx.incarnation ||
+            progressWorker !== ctx.incarnation ||
+            ctx.incarnation !== runtime.value.currentWorker(session)
+          )
+            return false;
+          progressWorker = undefined;
+          return progress.value?.(ref, "claim") === true;
+        },
         notice: async ({ attempt, conversation, requestId }, ctx) => {
           const slot = original;
           if (
@@ -146,6 +181,7 @@ export default defineFacet((host) => {
             performance.now() >= current.deadline
           )
             return "denied";
+          if (allowed === "progress-task") progressWorker = ctx.incarnation;
           if (allowed === "busy-origin")
             original = { ...current, worker: ctx.incarnation };
           return allowed;
@@ -196,6 +232,8 @@ export default defineFacet((host) => {
         runner.pids().length === 0 && (!state || state.status === "failed")
       );
     }
+    const later = self.table(Later),
+      progress = self.registry(Progress);
     const reports = self.table(Reports),
       reviews = self.table(Reviews),
       review = self.registry(Review);
@@ -291,7 +329,8 @@ export default defineFacet((host) => {
           sealed
         )
           return null;
-        if (!record) return "absent" as const;
+        const next = await tx.get(later, key);
+        if (!record) return next ? null : ("absent" as const);
         if (
           record.delegation !== ref.delegation ||
           record.submission !== ref.submission ||
@@ -304,7 +343,33 @@ export default defineFacet((host) => {
               record.requestId !== undefined)
         )
           return null;
+        if (next) {
+          if (
+            record.kind !== "input-required" ||
+            next.decision !== record.requestId ||
+            next.delegation !== ref.delegation ||
+            next.submission !== ref.submission ||
+            !validId(next.nextSubmission) ||
+            next.nextSubmission === ref.submission ||
+            !validRequest(next.requestId) ||
+            next.requestId === ref.attempt ||
+            (next.kind === "input-required"
+              ? !next.nextDecision ||
+                next.nextDecision === next.decision ||
+                !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+                  next.nextDecision,
+                )
+              : next.kind !== "completed" || next.nextDecision !== undefined)
+          )
+            return null;
+          return {
+            revision: "2" as const,
+            kind: next.kind,
+            ...(next.nextDecision ? { requestId: next.nextDecision } : {}),
+          };
+        }
         return {
+          revision: "1" as const,
           kind: record.kind,
           ...(record.requestId ? { requestId: record.requestId } : {}),
         };
@@ -404,6 +469,49 @@ export default defineFacet((host) => {
       },
       markReview: (ref, ctx) => reviewStatus(ref, ctx, ref.generation),
       needsReview: (ref, ctx) => reviewStatus(ref, ctx),
+      advance: ({ kind, nextSubmission, ...ref }, ctx) =>
+        self.tx(async (tx) => {
+          const binding = await tx.get(accepted, key),
+            slot = await tx.get(rows, key),
+            target = await tx.get(targets, key),
+            prior = await tx.get(reports, key),
+            existing = await tx.get(later, key);
+          if (
+            sealed ||
+            !binding ||
+            binding.delegation !== ref.delegation ||
+            binding.submission !== ref.submission ||
+            !slot ||
+            slot.stopped ||
+            slot.peer !== ref.peer ||
+            slot.session !== ref.session ||
+            slot.attempt !== ref.attempt ||
+            target?.conversation !== ref.conversation ||
+            existing ||
+            prior?.kind !== "input-required" ||
+            prior.requestId !== ref.decision ||
+            prior.submission !== ref.submission ||
+            prior.delegation !== ref.delegation ||
+            !validId(nextSubmission) ||
+            nextSubmission === ref.submission ||
+            !validRequest(ref.requestId) ||
+            ref.requestId === ref.attempt ||
+            progress.value?.({ ...ref, kind, nextSubmission }, "publish") !==
+              true
+          )
+            return false;
+          tx.put(later, {
+            ...key,
+            kind,
+            nextSubmission,
+            delegation: ref.delegation,
+            submission: ref.submission,
+            decision: ref.decision,
+            requestId: ref.requestId,
+            ...(kind === "input-required" ? { nextDecision: uuidv7() } : {}),
+          });
+          return true;
+        }, ctx),
       publish: async (ref, ctx) =>
         self.tx(async (tx) => {
           const binding = await tx.get(accepted, key);

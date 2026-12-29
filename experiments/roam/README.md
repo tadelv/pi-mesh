@@ -156,7 +156,7 @@ path does not require restarting a running agent that already probed that
 path. Recovery must not restore a withdrawn session. See the proposed
 [attended canary procedure](../../docs/adr/0041-roam-broker-lifetime.md).
 
-## Isolated M7 tests (ADRs 0045, 0048–0072)
+## Isolated M7 tests (ADRs 0045, 0048–0076)
 
 Use Node 26 with OpenSSL, a built checkout and stock Roam 1.12.0 dependencies:
 

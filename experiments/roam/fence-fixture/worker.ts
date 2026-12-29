@@ -269,9 +269,29 @@ export default defineFacet((host) => {
       const harness = self.registry(SessionHarness),
         settings = self.registry(SessionSettings);
 
+      let progress:
+        | ((
+            turn: Turn,
+            request: string,
+            ctx: Context,
+            check: () => Promise<boolean>,
+          ) => Promise<{
+            kind: "completed" | "input-required";
+            nextSubmission: string;
+          }>)
+        | undefined;
       const held = self.writable<Turn | null>(null);
       return {
         held: () => self.derive([held], ([value]) => value),
+        progress: async (ref, ctx) => {
+          if (!progress || ref.session !== session)
+            throw forbidden("Progress unavailable");
+          const consume = progress;
+          progress = undefined;
+          return consume(ref, ref.requestId, ctx, async () =>
+            (await ctx.get(Claim, { session })).progress(ref, ctx),
+          );
+        },
         finishBusy: async (turn, ctx) =>
           finishBusy ? finishBusy(turn, ctx) : false,
         completeNotice: async ({ requestId, ...turn }, ctx) => {
@@ -495,7 +515,8 @@ export default defineFacet((host) => {
           const grant = await claim.consume({ conversation, attempt }, ctx);
           if (grant === "denied") throw forbidden("Attempt not permitted");
 
-          if (grant === "task") admitted = conversationId(conversation);
+          if (grant === "task" || grant === "progress-task")
+            admitted = conversationId(conversation);
           if (grant === "busy-origin")
             busyOrigin = conversationId(conversation);
           const requestId = `mesh.fence-fixture:${attempt}`;
@@ -508,6 +529,7 @@ export default defineFacet((host) => {
                 completed: "A delegated attempt completed.",
                 failed: "A delegated attempt failed.",
                 task: "Report the isolated test decision.",
+                "progress-task": "Report the isolated test decision.",
                 "busy-origin": "Hold the original local turn.",
               }[grant],
               author: {
@@ -560,6 +582,145 @@ export default defineFacet((host) => {
               );
             publishHeld(!!pending);
           }
+          if (grant === "progress-task")
+            progress = async (turn, request, context, check) => {
+              const first = await submission!.status(context);
+              const found = await opened.durable.conversation(
+                conversationId(conversation),
+                context,
+              );
+              if (
+                !found ||
+                !exact(turn) ||
+                request === attempt ||
+                first.type !== "input" ||
+                first.status !== "done" ||
+                first.id !== id ||
+                first.conversationId !== found.id ||
+                first.requestId !== requestId ||
+                reports.length !== 1 ||
+                reports[0]?.kind !== "input-required" ||
+                holding ||
+                confirmation ||
+                (await opened.durable.snapshot(InboxDoc, found.id, context))
+                  ?.items.length
+              )
+                throw forbidden("Progress predecessor unavailable");
+              if (
+                !(await check()) ||
+                opened.closing ||
+                !settings.value?.known ||
+                settings.value.ended ||
+                settings.value.main !== conversation
+              )
+                throw forbidden("Progress not permitted");
+              const key = `mesh.fence-fixture:${request}`,
+                text =
+                  "Report current status only. No answer or approval was supplied.";
+              const next = await opened.submit(
+                conversation,
+                {
+                  requestId: key,
+                  text,
+                  author: {
+                    kind: "plugin",
+                    plugin: fixture.name,
+                    name: "Verified trial",
+                  },
+                },
+                context,
+              );
+              const record = await opened.durable.submission(next, context);
+              if (
+                !record ||
+                next === id ||
+                !Number.isSafeInteger(next) ||
+                next < 1 ||
+                (await record.status(context)).status === "queued"
+              )
+                throw forbidden("Progress queued or unverified");
+              const second = await record.wait(context);
+              if (
+                second.type !== "input" ||
+                second.status !== "done" ||
+                second.id !== next ||
+                second.conversationId !== found.id ||
+                second.requestId !== key ||
+                second.entry === first.entry ||
+                second.answer === first.answer ||
+                (await opened.durable.snapshot(InboxDoc, found.id, context))
+                  ?.items.length
+              )
+                throw forbidden("Unverified progress settlement");
+              return found.commit(async (tx) => {
+                const page = await tx.scanEntries(
+                  { conversationId: found.id, order: "ascending" },
+                  50,
+                );
+                const entries = page.items.filter(
+                  (e) => e.kind !== "pi.system" && e.model?.length,
+                );
+                const declared = reports.slice();
+                if (
+                  page.next ||
+                  entries.length !== 8 ||
+                  entries.some((e) => e.model?.length !== 1) ||
+                  declared.length !== 2 ||
+                  declared[0]?.id === declared[1]?.id ||
+                  page.items.filter((e) => inputAuthor(e)).length !== 2
+                )
+                  throw forbidden("Ambiguous progress history");
+                for (const [index, settled] of [first, second].entries()) {
+                  const [input, call, result, answer] = entries.slice(
+                    index * 4,
+                    index * 4 + 4,
+                  );
+                  const user = input?.model?.[0],
+                    message = call?.model?.[0],
+                    output = result?.model?.[0],
+                    final = answer?.model?.[0];
+                  const part =
+                    user?.role === "user" &&
+                    Array.isArray(user.content) &&
+                    user.content.length === 2
+                      ? user.content[1]
+                      : undefined;
+                  const author = input && inputAuthor(input),
+                    report = declared[index];
+                  const calls =
+                    message?.role === "assistant"
+                      ? message.content.filter((p) => p.type === "toolCall")
+                      : [];
+                  if (
+                    !report ||
+                    input?.id !== settled.entry ||
+                    answer?.id !== settled.answer ||
+                    part?.type !== "text" ||
+                    part.text !==
+                      (index ? text : "Report the isolated test decision.") ||
+                    author?.kind !== "plugin" ||
+                    author.plugin !== fixture.name ||
+                    message?.role !== "assistant" ||
+                    message.stopReason !== "toolUse" ||
+                    calls.length !== 1 ||
+                    calls[0]?.name !== "report_attempt" ||
+                    calls[0].id !== report.id ||
+                    output?.role !== "toolResult" ||
+                    output.toolCallId !== report.id ||
+                    output.toolName !== "report_attempt" ||
+                    output.isError ||
+                    final?.role !== "assistant" ||
+                    final.stopReason !== "stop" ||
+                    final.content.some((p) => p.type !== "text")
+                  )
+                    throw forbidden("Uncorrelated progress declaration");
+                }
+                const kind = declared[1]?.kind;
+                if (kind !== "completed" && kind !== "input-required")
+                  throw forbidden("Unexpected progress outcome");
+                return { kind, nextSubmission: String(next) } as const;
+              }, context);
+            };
           if (grant === "busy-origin") {
             finishBusy = async (turn, ctx) => {
               const finish = release;

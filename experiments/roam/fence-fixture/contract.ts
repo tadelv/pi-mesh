@@ -36,9 +36,20 @@ export const Review = fixture.registry<ReviewCheck, ReviewCheck | undefined>(
   "review",
   { version: 1 },
 );
+const predecessor = { ...bound, decision: str(), requestId: str() };
+const progress = obj(predecessor);
+const nextKind = oneOf("input-required", "completed");
+type ProgressGuard = (
+  ref: Static<typeof progress> & { kind?: string; nextSubmission?: string },
+  phase: "claim" | "publish",
+) => boolean;
+export const Progress = fixture.registry<
+  ProgressGuard,
+  ProgressGuard | undefined
+>("progress", { version: 1 });
 const kind = oneOf("input-required", "failed", "completed");
 export const Fence = fixture.local("control", {
-  version: 3,
+  version: 4,
   params: {},
   members: {
     reserve: method(obj(reference), bool()),
@@ -47,12 +58,16 @@ export const Fence = fixture.local("control", {
     stopAccepted: method(stopRequest, oneOf("fenced", "exit-confirmed")),
     markReview: method(stopRequest, bool()),
     needsReview: method(obj(bound), bool()),
+    advance: method(
+      obj({ ...predecessor, nextSubmission: str(), kind: nextKind }),
+      bool(),
+    ),
     publish: method(obj({ ...bound, kind }), bool()),
     reportHint: oneOf("empty", "ready", "closed"),
     reportState: method(obj(bound), oneOf("absent", "ready", "unavailable")),
     readReport: method(
       obj(bound),
-      nullable(obj({ kind, requestId: opt(str()) })),
+      nullable(obj({ kind, requestId: opt(str()), revision: oneOf("1", "2") })),
     ),
     phase: method(obj({}), oneOf("empty", "reserved", "stopped")),
   },
@@ -65,13 +80,14 @@ const turn = {
   conversation: ConversationKey,
 };
 export const Placement = fixture.remote("placement", {
-  version: 5,
+  version: 6,
   state: { held: nullable(obj(turn)) },
   ticks: { read: { gives: ["held"] } },
   params: { session: SessionId },
   hostAddress: ({ session }) => Session({ session }),
   admission: obj({}),
   methods: {
+    progress: method(progress, obj({ kind: nextKind, nextSubmission: str() })),
     finishBusy: method(obj(turn), bool()),
     completeNotice: method(
       obj({ ...turn, requestId: str() }),
@@ -141,13 +157,15 @@ const Assignment = oneOf(
   "failed",
   "task",
   "busy-origin",
+  "progress-task",
 );
 export const Claim = fixture.remote("claim", {
-  version: 2,
+  version: 3,
   params: { session: SessionId },
   hostAddress: () => Server(),
   admission: obj({}),
   methods: {
+    progress: method(progress, bool()),
     notice: method(
       obj({
         attempt: reference.attempt,
@@ -165,7 +183,7 @@ export const Claim = fixture.remote("claim", {
 
 // The isolated operator fixture supplies this server-local authority.
 export const Authority = fixture.local("authority", {
-  version: 1,
+  version: 2,
   params: {},
   members: { check: method(obj(reference), Assignment) },
 });

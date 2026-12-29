@@ -414,3 +414,178 @@ test(
     );
   },
 );
+
+test(
+  "ADR 0079 one session cost observation and a blocked reverse call",
+  { timeout: 30000 },
+  async (t) => {
+    const samples = [];
+    for (const optIn of [false, true]) {
+      const entered = Promise.withResolvers(),
+        release = Promise.withResolvers();
+      const received = [];
+      const cost = async (total) => {
+        received.push(total);
+        entered.resolve();
+        await release.promise;
+      };
+      const host = await makeHost(
+        t,
+        async () => "task",
+        ["Only one answer"],
+        undefined,
+        { idleMs: 500, ...(optIn ? { cost } : {}) },
+      );
+      const { session, conversation } = host;
+      await host.root(async (ctx) => {
+        const attempt = randomUUID();
+        assert.equal(
+          await (
+            await ctx.get(Fence, {})
+          ).reserve(
+            { peer: randomUUID(), attempt, session, conversation },
+            ctx,
+          ),
+          true,
+        );
+        const placement = await ctx.get(Placement, { session });
+        const receipt = await placement.place({ conversation, attempt }, ctx);
+        const proof = await placement.audit({ conversation }, ctx);
+        assert.equal(proof.submissionId, receipt.submissionId);
+        assert.equal(proof.answers, "1");
+        const sample = () => placement.sampleActivity({}, ctx);
+        const before = await sample();
+        assert.ok(JSON.parse(before.activity).calls > 0);
+        const probe = await placement.probeDemand({ subscribe: true }, ctx);
+        assert.equal(probe.observed, true);
+        try {
+          if (optIn)
+            await Promise.race([
+              entered.promise,
+              wait(1500, undefined, { ref: false }).then(() =>
+                assert.fail(
+                  "the admitted worker must deliver one qualifying spend observation",
+                ),
+              ),
+            ]);
+          const during = await sample();
+          assert.equal(
+            during.delivered,
+            false,
+            "sample before blocked server callback returns",
+          );
+          assert.deepEqual(
+            received,
+            optIn ? [0] : [],
+            "the opted-in server alone receives the actual faux zero total",
+          );
+          samples.push({ before: before.activity, during: during.activity });
+        } finally {
+          release.resolve();
+        }
+        let after = await sample();
+        for (let i = 0; optIn && !after.delivered && i < 30; i++) {
+          await wait(20);
+          after = await sample();
+        }
+        assert.equal(after.delivered, optIn, "the reverse call settled");
+        assert.equal(
+          after.activity,
+          before.activity,
+          "no residual demand after the reverse call",
+        );
+      });
+      assert.deepEqual(host.starts, [session]);
+      for (let i = 0; i < 60 && (await host.runner()).pids().length; i++)
+        await wait(50);
+      assert.deepEqual(
+        (await host.runner()).pids(),
+        [],
+        `natural retirement with reverse delivery=${optIn}`,
+      );
+      assert.deepEqual(host.server.errors, []);
+      await host.restart();
+      await wait(650);
+      assert.deepEqual(host.starts, [session]);
+      assert.deepEqual(
+        received,
+        optIn ? [0] : [],
+        "no automatic cost replay on restart",
+      );
+    }
+    assert.deepEqual(
+      samples[1],
+      samples[0],
+      "blocked reverse delivery cannot add worker demand",
+    );
+  },
+);
+
+test(
+  "ADR 0079 an outstanding server sink cannot keep a released worker alive",
+  { timeout: 15000 },
+  async (t) => {
+    const entered = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    const received = [];
+    const host = await makeHost(
+      t,
+      async () => "task",
+      ["Report once"],
+      undefined,
+      {
+        idleMs: 500,
+        cost: async (total) => {
+          received.push(total);
+          entered.resolve();
+          await release.promise;
+        },
+      },
+    );
+    const { session, conversation } = host;
+    try {
+      await host.root(async (ctx) => {
+        const attempt = randomUUID();
+        assert.equal(
+          await (
+            await ctx.get(Fence, {})
+          ).reserve(
+            { peer: randomUUID(), attempt, session, conversation },
+            ctx,
+          ),
+          true,
+        );
+        const placement = await ctx.get(Placement, { session });
+        const receipt = await placement.place({ conversation, attempt }, ctx);
+        assert.equal(
+          (await placement.audit({ conversation }, ctx)).submissionId,
+          receipt.submissionId,
+        );
+        assert.equal(
+          (await placement.probeDemand({ subscribe: true }, ctx)).observed,
+          true,
+        );
+        await Promise.race([
+          entered.promise,
+          wait(1200, undefined, { ref: false }).then(() =>
+            assert.fail("blocked sink must receive the spend report"),
+          ),
+        ]);
+        assert.equal((await host.runner()).pids().length, 1);
+      });
+      for (let i = 0; i < 60 && (await host.runner()).pids().length; i++)
+        await wait(50);
+      assert.deepEqual(
+        (await host.runner()).pids(),
+        [],
+        "retire naturally while reverse publication is still blocked",
+      );
+    } finally {
+      release.resolve();
+    }
+    await wait(100);
+    assert.deepEqual(received, [0]);
+    assert.deepEqual(host.starts, [session]);
+    assert.deepEqual(host.server.errors, []);
+  },
+);

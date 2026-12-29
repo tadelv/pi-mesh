@@ -35,7 +35,14 @@ import {
   ids,
 } from "@earendil-works/pi-roam/v1/testing";
 
-import { fixture, Authority, Seal, Review, Progress } from "./contract.ts";
+import {
+  fixture,
+  Authority,
+  Seal,
+  Review,
+  Progress,
+  Cost,
+} from "./contract.ts";
 async function storeOnly(t) {
   const storeDir = await mkdtemp(join(tmpdir(), "outbox-"));
   t.after(() => rm(storeDir, { recursive: true, force: true }));
@@ -60,7 +67,7 @@ export async function makeHost(
   authority,
   script,
   seal,
-  { idleMs = 30000, packagedStore, review, progress } = {},
+  { idleMs = 30000, packagedStore, review, progress, cost } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "fence-"));
   let runtime;
@@ -99,6 +106,7 @@ export async function makeHost(
     idleMs,
     review,
     progress,
+    cost,
   );
   const { root, server } = runtime;
   const admin = await owner(server, c);
@@ -289,6 +297,7 @@ async function openRuntime(
   idleMs = 30000,
   review,
   progress,
+  cost,
 ) {
   let server;
   let runner;
@@ -296,6 +305,9 @@ async function openRuntime(
   let currentWorker;
   let failStop = false;
   const facet = defineFacet((host) => {
+    host.serve(Cost, {
+      compose: (items) => (items.length === 1 ? items[0].value : undefined),
+    });
     host.serve(Progress, {
       compose: (items) => (items.length === 1 ? items[0].value : undefined),
     });
@@ -310,6 +322,7 @@ async function openRuntime(
       const runtime = self.registry(ServerRuntime);
       currentWorker = (session) => runtime.value.currentWorker(session);
       runner = () => runtime.value.runner(c);
+      if (cost) self.contribute(Cost, cost);
       if (progress) self.contribute(Progress, progress);
       if (review) self.contribute(Review, review);
       if (seal) self.contribute(Seal, seal);

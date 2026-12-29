@@ -3,6 +3,7 @@ import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   type Static,
   bool,
+  num,
   nullable,
   opt,
   method,
@@ -47,6 +48,10 @@ export const Progress = fixture.registry<
   ProgressGuard,
   ProgressGuard | undefined
 >("progress", { version: 1 });
+type CostSink = (total: number) => Promise<void>;
+export const Cost = fixture.registry<CostSink, CostSink | undefined>("cost", {
+  version: 1,
+});
 const kind = oneOf("input-required", "failed", "completed");
 export const Fence = fixture.local("control", {
   version: 4,
@@ -80,7 +85,7 @@ const turn = {
   conversation: ConversationKey,
 };
 export const Placement = fixture.remote("placement", {
-  version: 6,
+  version: 7,
   state: { held: nullable(obj(turn)) },
   ticks: { read: { gives: ["held"] } },
   params: { session: SessionId },
@@ -115,6 +120,10 @@ export const Placement = fixture.remote("placement", {
     verifyAbort: method(
       obj({ attempt: str(), submission: str(), conversation: ConversationKey }),
       str(),
+    ),
+    sampleActivity: method(
+      obj({}),
+      obj({ activity: str(), delivered: bool() }),
     ),
     probeDemand: method(
       obj({ subscribe: bool() }),
@@ -158,13 +167,15 @@ const Assignment = oneOf(
   "task",
   "busy-origin",
   "progress-task",
+  "cost-task",
 );
 export const Claim = fixture.remote("claim", {
-  version: 3,
+  version: 4,
   params: { session: SessionId },
   hostAddress: () => Server(),
   admission: obj({}),
   methods: {
+    cost: method(obj({ total: num({ min: 0 }) }), bool()),
     progress: method(progress, bool()),
     notice: method(
       obj({
@@ -183,7 +194,7 @@ export const Claim = fixture.remote("claim", {
 
 // The isolated operator fixture supplies this server-local authority.
 export const Authority = fixture.local("authority", {
-  version: 2,
+  version: 3,
   params: {},
   members: { check: method(obj(reference), Assignment) },
 });

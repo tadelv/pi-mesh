@@ -686,3 +686,20 @@ three categories, independently of notification paging. Phone width, hidden
 page clearing and withdrawal behavior remained covered. Excluding reserved
 follow-ups failed the specific unconfirmed delivery count assertion. No
 new query, action, permission, browser write or remote observation.
+
+## ADR 0079 — worker-originated session total
+
+Two fresh workers watched stock SessionSpend through actual scripted answers.
+Only the worker whose server installed an independent sink returned a total.
+Its main had a known last answer. The faux provider's actual total was zero;
+that is not a price accuracy or budget warning test. The sink received just
+the summed session number. The four worker activity counts matched the
+watch-only fixture during the blocked reverse call and after delivery. Both
+workers retired naturally and restart produced no replay or new worker.
+
+A separate trial released the original worker demand **without** unblocking
+the server sink. That worker also retired at its natural idle setting; only
+then did the fixture release the callback. Injecting an amount and forcing
+worker busy during delivery each failed the corresponding named assertion.
+This does not authorize exporting totals from live sessions, allocating them
+to an attempt or drawing a budget conclusion. The pane still reports no data.

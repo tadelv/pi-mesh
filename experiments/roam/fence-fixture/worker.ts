@@ -34,7 +34,7 @@ import { Claim, Placement, fixture } from "./contract.ts";
 // Disposable single-start worker only. Failed or uncertain placement consumes
 // the right to try; the stock harness is never called to recover the result.
 export default defineFacet((host) => {
-  // Test instrumentation, no cost values cross the worker boundary. The
+  // ADR 0062 keeps values local; ADR 0079 opts in one reverse total. The
   // worker root outlives the original Placement call, including at idle.
   function latch() {
     let resolve!: (value: boolean) => void;
@@ -45,7 +45,9 @@ export default defineFacet((host) => {
   }
   const demand = latch(),
     measured = latch();
-  let requested = false;
+  let requested = false,
+    sendCost = false,
+    delivered = false;
   contribute(host, fixture.id("spend-demand"), (self) => {
     const runtime = self.registry(WorkerRuntime);
     self.onLive(async (ctx) => {
@@ -69,7 +71,15 @@ export default defineFacet((host) => {
           watch.start(async () => {});
           const snapshot = await until(
             hold.spend,
-            (value) => value !== null,
+            (value) =>
+              value !== null &&
+              (!sendCost ||
+                value.conversations.some(
+                  (r) =>
+                    r.conversation === value.main &&
+                    typeof r.last === "object" &&
+                    r.last !== null,
+                )),
             inner,
           );
           measured.resolve(
@@ -79,6 +89,20 @@ export default defineFacet((host) => {
                 conversationId(snapshot.main) === admitted,
             ),
           );
+          if (
+            sendCost &&
+            snapshot &&
+            conversationId(snapshot.main) === admitted
+          ) {
+            const total = snapshot.conversations.reduce(
+              (sum, row) => sum + row.costs.total,
+              0,
+            );
+            if (!Number.isFinite(total) || total < 0)
+              throw forbidden("Invalid session cost");
+            const receiver = await inner.get(Claim, { session });
+            delivered = await receiver.cost({ total }, inner);
+          }
           await untilAborted(inner);
         } finally {
           await watch.stop();
@@ -338,6 +362,14 @@ export default defineFacet((host) => {
           if (!aborted) throw forbidden("Not admitted");
           return aborted(turn, ctx);
         },
+        sampleActivity: async () => {
+          const { references, calls, jobs, lingering } =
+            runtime.value.host.activity.value;
+          return {
+            activity: JSON.stringify({ references, calls, jobs, lingering }),
+            delivered,
+          };
+        },
         probeDemand: async ({ subscribe }) => {
           if (requested || !admitted)
             throw forbidden("Only on the original disposable task");
@@ -515,7 +547,8 @@ export default defineFacet((host) => {
           const grant = await claim.consume({ conversation, attempt }, ctx);
           if (grant === "denied") throw forbidden("Attempt not permitted");
 
-          if (grant === "task" || grant === "progress-task")
+          sendCost = grant === "cost-task";
+          if (sendCost || grant === "task" || grant === "progress-task")
             admitted = conversationId(conversation);
           if (grant === "busy-origin")
             busyOrigin = conversationId(conversation);
@@ -529,6 +562,7 @@ export default defineFacet((host) => {
                 completed: "A delegated attempt completed.",
                 failed: "A delegated attempt failed.",
                 task: "Report the isolated test decision.",
+                "cost-task": "Report the isolated test decision.",
                 "progress-task": "Report the isolated test decision.",
                 "busy-origin": "Hold the original local turn.",
               }[grant],

@@ -24,6 +24,7 @@ import {
 } from "@earendil-works/pi-roam/v1/server";
 import {
   Progress,
+  Cost,
   Review,
   Seal,
   Authority,
@@ -93,7 +94,7 @@ const key = { slot: "only" };
 export default defineFacet((host) => {
   let permit: { session: SessionId; deadline: number } | undefined;
   let sealed = false;
-  let progressWorker: unknown;
+  let progressWorker: unknown, costWorker: unknown;
   let claim:
     | {
         session: SessionId;
@@ -116,8 +117,25 @@ export default defineFacet((host) => {
     Claim,
     ({ session }, _principal, _admitted, self) => {
       const runtime = self.registry(ServerRuntime),
-        progress = self.registry(Progress);
+        progress = self.registry(Progress),
+        cost = self.registry(Cost);
       return {
+        cost: async ({ total }, ctx) => {
+          const sink = cost.value;
+          if (
+            !sink ||
+            !ctx.incarnation ||
+            costWorker !== ctx.incarnation ||
+            ctx.incarnation !== runtime.value.currentWorker(session) ||
+            sealed ||
+            !Number.isFinite(total) ||
+            total < 0
+          )
+            return false;
+          costWorker = undefined;
+          await sink(total);
+          return true;
+        },
         progress: async (ref, ctx) => {
           if (
             sealed ||
@@ -181,6 +199,11 @@ export default defineFacet((host) => {
             performance.now() >= current.deadline
           )
             return "denied";
+          if (allowed === "task" && cost.value) {
+            costWorker = ctx.incarnation;
+            return "cost-task";
+          }
+          if (allowed === "cost-task") return "denied";
           if (allowed === "progress-task") progressWorker = ctx.incarnation;
           if (allowed === "busy-origin")
             original = { ...current, worker: ctx.incarnation };

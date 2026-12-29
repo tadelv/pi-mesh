@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global AbortSignal,AbortController */
+import { env } from "node:process";
 import assert from "node:assert/strict";
 import { randomUUID, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,7 +15,7 @@ import {
 import { resolve, join } from "node:path";
 import { createServer } from "node:net";
 import test from "node:test";
-import { testServer, owner } from "@earendil-works/pi-roam/v1/testing";
+import { testServer, owner, person } from "@earendil-works/pi-roam/v1/testing";
 import {
   BACKGROUND_CONTEXT as c,
   Request,
@@ -26,6 +27,7 @@ import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { channel } from "./attended/channel.ts";
 import { destinationGate } from "./attended/controller.mjs";
 import { stage } from "./attended/stage.mjs";
+const browser = env.PI_ROAM_BROWSER_TESTS === "1";
 async function setup(t, role, split = false) {
   const dataDir = await realpath(await mkdtemp(resolve("trial-"))),
     priv = join(dataDir, split ? "m8-split" : "m8-once"),
@@ -41,6 +43,21 @@ async function setup(t, role, split = false) {
       ? src.replaceAll("240000", "4000")
       : src.replace("performance.now() + 240000", "performance.now() + 100"),
   );
+  if (browser && split) {
+    const code = await readFile(source, "utf8");
+    await writeFile(
+      source,
+      code
+        .replace(
+          "requireTrial(address.params.session !== session);",
+          `if(address.params.session===session)writeFileSync(${JSON.stringify(join(priv, "start-log"))}, 'denied\\n',{flag:'a'});requireTrial(address.params.session !== session);`,
+        )
+        .replace(
+          "requireTrial(permit && !stopped && claim);",
+          `writeFileSync(${JSON.stringify(join(priv, "start-log"))}, 'start\\n',{flag:'a'});requireTrial(permit && !stopped && claim);`,
+        ),
+    );
+  }
   const cfg = {
     id: randomUUID(),
     peer: randomUUID(),
@@ -58,6 +75,9 @@ async function setup(t, role, split = false) {
   });
   sock.listen(join(priv, "trial.sock"));
   t.after(() => sock.close());
+  const history = split
+    ? (await import(join(dir, "history.ts"))).History
+    : undefined;
   let runner;
   const facet = defineFacet((host) =>
     contribute(host, "test.trial-check.runner", (self) => {
@@ -66,7 +86,12 @@ async function setup(t, role, split = false) {
     }),
   );
   let server = await testServer(
-    { dataDir, plugins: [dir], facets: [{ name: "test.trial-check", facet }] },
+    {
+      dataDir,
+      ...(browser ? { idleMs: 1200 } : {}),
+      plugins: [dir],
+      facets: [{ name: "test.trial-check", facet }],
+    },
     c,
   );
   t.after(() => server.close(c));
@@ -156,7 +181,19 @@ async function setup(t, role, split = false) {
     await next.expect(2000, cold.client, cold.run);
     return next;
   }
-  return { link, choose, marked, server, questions, restart, runner, reopen };
+  return {
+    link,
+    choose,
+    marked,
+    server,
+    questions,
+    restart,
+    runner,
+    reopen,
+    priv,
+    current: () => server,
+    history,
+  };
 }
 for (const mode of [
   "accept",
@@ -337,44 +374,208 @@ test("ADR 0093 no grant until exact approval; revoke even during a read", async 
   await assert.rejects(running, { name: "AbortError" });
 });
 for (const mode of ["accept", "changed", "stopped"])
-  test("ADR 0094 bound restart " + mode, { timeout: 22000 }, async (t) => {
-    const { link, choose, marked, reopen, runner } = await setup(
-      t,
-      "origin",
-      true,
+  test(
+    "ADR 0094 bound restart " + mode,
+    { timeout: browser ? 60000 : 22000 },
+    async (t) => {
+      const {
+        link,
+        choose,
+        marked,
+        reopen,
+        runner,
+        priv,
+        current,
+        history,
+        restart,
+      } = await setup(t, "origin", true);
+      const [delegation, attempt, session] = await link.receive(3);
+      const remote = randomUUID();
+      link.send(attempt, remote);
+      const request = await choose("Start one Artemis test");
+      await link.expect(3000, "dispatch", attempt, request);
+      link.send(remote, "8");
+      await link.expect(3000, "bound", attempt);
+      link.send("park", attempt);
+      await marked("done");
+      link.close();
+      if (mode === "stopped") await (await runner()).stop(session);
+      const next = await reopen(mode);
+      if (mode === "stopped") return;
+      if (mode === "changed") {
+        await marked("read/unconfirmed");
+        await assert.rejects(next.receive(7, 500));
+        return;
+      }
+      const frame = await next.receive(7);
+      assert.deepEqual(
+        frame.slice(0, 6),
+        ["readOnly", delegation, attempt, session, remote, "8"],
+        "only the original bound tuple can be read",
+      );
+      const ownerClient = await current().client(await owner(current(), c), c);
+      const read = (client) =>
+        client.root(
+          async (ctx) => (await ctx.get(history, {})).read({}, ctx),
+          c,
+        );
+      assert.deepEqual(
+        await read(ownerClient),
+        { session, attempt, state: "bound" },
+        "no decision before acceptance",
+      );
+      await delay(4200);
+      next.send("sample", attempt);
+      const decision = randomUUID();
+      for (let i = 1; i <= 3; i++) {
+        await next.expect(3000, "read", attempt, String(i));
+        next.send(attempt, decision);
+      }
+      await next.expect(7000, "accepted", attempt);
+      next.send("done", attempt);
+      await marked("read/done");
+      const accepted = { session, attempt, state: "accepted", decision };
+      assert.deepEqual(await read(ownerClient), accepted);
+      const stranger = await current().client(
+        await person(current(), { name: "Not the owner" }, c),
+        c,
+      );
+      await assert.rejects(
+        read(stranger),
+        /denied|forbidden|owner|access/i,
+        "only owner may read",
+      );
+      if (browser) {
+        for (
+          let i = 0;
+          i < 80 && Object.keys(await current().workers(c)).length;
+          i++
+        )
+          await delay(100);
+        assert.deepEqual(await current().workers(c), {}, "idle eviction");
+        await checkViewer(current(), session, priv, decision);
+      }
+      await restart();
+      const again = await current().client(await owner(current(), c), c);
+      assert.deepEqual(
+        await read(again),
+        accepted,
+        "spent endpoint still allows passive history",
+      );
+      if (browser) await checkViewer(current(), session, priv, decision, true);
+      const path = join(priv, "pins.json");
+      const pins = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({ ...pins, main: randomUUID() }));
+      await assert.rejects(
+        read(again),
+        /Trial condition not met|internal/i,
+        "main change closes the view",
+      );
+    },
+  );
+async function checkViewer(server, session, priv, decision, cold = false) {
+  const { Browser, DESKTOP, PHONE } =
+    await import("@earendil-works/pi-roam/v1/testing");
+  const { SIGN_IN_STORAGE } = await import("@earendil-works/pi-roam/v1");
+  const { SignIns } = await import("@earendil-works/pi-roam/v1/server/sign-in");
+  const admin = await owner(server, c);
+  const issued = await server.host.root(
+    async (ctx) =>
+      (await ctx.get(SignIns, {})).issue(
+        {
+          person: admin.person,
+          name: admin.name,
+          subject: admin.person,
+          provider: "test",
+          label: "Disposable read check",
+          kind: "browser",
+        },
+        ctx,
+      ),
+    c,
+  );
+  const starts = () => readFile(join(priv, "start-log"), "utf8");
+  const page = await Browser.start();
+  const base = `http://127.0.0.1:${server.port}`;
+  try {
+    await page.size(DESKTOP);
+    await page.open(`${base}/_pi-roam/signed-in`);
+    await page.evaluate(
+      `localStorage.setItem(${JSON.stringify(SIGN_IN_STORAGE)},${JSON.stringify(issued.token)})`,
     );
-    const [delegation, attempt, session] = await link.receive(3);
-    const remote = randomUUID();
-    link.send(attempt, remote);
-    const request = await choose("Start one Artemis test");
-    await link.expect(3000, "dispatch", attempt, request);
-    link.send(remote, "8");
-    await link.expect(3000, "bound", attempt);
-    link.send("park", attempt);
-    await marked("done");
-    link.close();
-    if (mode === "stopped") await (await runner()).stop(session);
-    const next = await reopen(mode);
-    if (mode === "stopped") return;
-    if (mode === "changed") {
-      await marked("read/unconfirmed");
-      await assert.rejects(next.receive(7, 500));
-      return;
-    }
-    const frame = await next.receive(7);
+    const initial = await starts();
+    if (!cold) assert.equal(initial, "start\n", "one authorized notice start");
+    await page.open(`${base}/at/w/${session}?app=pi.coding.app`);
+    await page.wait(
+      `!!document.querySelector('[data-coding-session="${session}"]')`,
+    );
+    for (let i = 0; i < 50 && (await starts()) === initial; i++)
+      await delay(100);
+    assert.notEqual(
+      await starts(),
+      initial,
+      cold
+        ? "after a second restart, stock Coding still meets the spent guard"
+        : "stock Coding requests a worker on late reopen",
+    );
     assert.deepEqual(
-      frame.slice(0, 6),
-      ["readOnly", delegation, attempt, session, remote, "8"],
-      "only the original bound tuple can be read",
+      await server.workers(c),
+      {},
+      "consumed execution grant stays spent",
     );
-    await delay(4200);
-    next.send("sample", attempt);
-    const decision = randomUUID();
-    for (let i = 1; i <= 3; i++) {
-      await next.expect(3000, "read", attempt, String(i));
-      next.send(attempt, decision);
+    assert.equal(
+      await page.evaluate(
+        `document.body.innerText.includes('Artemis reported a missing test value.')`,
+      ),
+      false,
+    );
+    await delay(500);
+    const before = await starts();
+    for (const viewport of [DESKTOP, PHONE]) {
+      await page.size(viewport);
+      await page.open(`${base}/?app=mesh.restart.history`);
+      for (let i = 0; i < 50; i++) {
+        if (
+          await page.evaluate(`!!document.querySelector('[data-mesh-history]')`)
+        )
+          break;
+        await delay(100);
+      }
+      const body = await page.evaluate(
+        `document.querySelector('[data-mesh-history]')?.innerText??''`,
+      );
+      assert.ok(
+        body.includes(decision),
+        "read-only history shows the accepted decision after worker exit",
+      );
+      assert.ok(
+        body.includes("Artemis reported a missing test value."),
+        "verified answer is readable",
+      );
+      assert.ok(body.includes(session), "exact original session");
+      assert.ok(
+        body.includes("A delegated attempt needs input."),
+        "original fixed notice",
+      );
+      assert.equal(
+        await page.evaluate(
+          `document.querySelector('[data-mesh-history]').scrollWidth<=window.innerWidth`,
+        ),
+        true,
+        "receipt fits viewport",
+      );
+      await page.click("[data-refresh-history]");
+      await page.wait(
+        `document.querySelector('[data-mesh-history]')?.innerText.includes('${decision}')`,
+      );
     }
-    await next.expect(7000, "accepted", attempt);
-    next.send("done", attempt);
-    await marked("read/done");
-  });
+    assert.equal(
+      await starts(),
+      before,
+      "reading must not even request worker admission",
+    );
+    assert.deepEqual(await server.workers(c), {});
+  } finally {
+    await page.close();
+  }
+}

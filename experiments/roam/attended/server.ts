@@ -22,6 +22,7 @@ const refuse = async () => {
 };
 export default defineFacet((host, self) => {
   serveAttemptStore(host);
+  serveHistory(host);
   attach(host);
   host.serve(Catalog, (_, object) => ({
     rows: modelRows(object, constant([modelInfo(model)])),
@@ -83,7 +84,7 @@ import {
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
-import { split } from "./target.ts";
+import { split, target as dataDir } from "./target.ts";
 import { hrtime } from "node:process";
 import { join } from "node:path";
 import { writeFile, readFile, realpath } from "node:fs/promises";
@@ -95,6 +96,7 @@ import {
   serveAttemptStore,
   attemptsForOrigin,
 } from "../mesh-plugin/attempts.ts";
+import { serveHistory } from "./reader.ts";
 import { reconcile } from "../fence-fixture/reconcile.ts";
 function attach(host: Parameters<typeof serveAttemptStore>[0]) {
   let stopPath: string | undefined;
@@ -143,6 +145,22 @@ function attach(host: Parameters<typeof serveAttemptStore>[0]) {
     const runtime = self.registry(ServerRuntime);
     self.contribute(WorkerRunnerWraps, (inner) => ({
       start: async (address, context) => {
+        // A spent endpoint does not run its callback on a later server boot.
+        // Recover the denial only, never the one-use permit.
+        if (split && !target && dataDir && runtime.value.dataDir === dataDir) {
+          const base = join(dataDir, "m8-split");
+          const pinned = await readFile(join(base, "pins.json"), "utf8").catch(
+            (error) => {
+              if (error.code !== "ENOENT") throw error;
+              return undefined;
+            },
+          );
+          if (pinned !== undefined) {
+            const session = JSON.parse(pinned).session;
+            uuid(session);
+            requireTrial(address.params.session !== session);
+          }
+        }
         if (target && address.params.session === target) {
           requireTrial(permit && !stopped && claim);
           permit = false;

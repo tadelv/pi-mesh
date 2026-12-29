@@ -242,3 +242,29 @@ the stock conversation view needs a worker, but the single-use admission
 was consumed. Do not retry delivery or restore execution authority to read
 history. Test a passive owner-visible receipt with no worker next. The
 native conversation reopening requirement remains failed independently.
+
+## ADR 0095 — separate read-only receipt
+
+[The read path](../docs/adr/0095-attended-read-only-history.md) is a
+separate Roam app, `/?app=mesh.restart.history`, on temporary Phobos only.
+It displays the verified fixed exchange using the ADR 0094 wording and
+recorded decision. It does not retrieve arbitrary transcript text. Coding
+still attempts to start a worker when its original session is opened.
+
+Run `bash experiments/roam/test-attended.sh` with `ROAM_MODULES` set to
+stock 1.12.0's absolute node_modules directory. Add `--browser` with
+`CHROMIUM_BIN` set to the absolute Chromium headless shell. Uses scratch
+homes and test-only sign-ins, not a human browser profile. 13 focused tests
+passed, including pre-acceptance, non-owner and changed-main checks. The
+separate headless test on macOS reproduced blocked Coding admission after
+actual idle eviction and again after another server restart. The app opened
+and refreshed at desktop and phone sizes with the correct session, decision
+and fixed words, zero further admission requests and zero workers. Removing
+the decision from the scratch view failed the named decision assertion.
+Strict TypeScript, scoped lint/format and stock plugin check passed.
+
+2026-12-29 11:27 UTC: temporary M8 Phobos only, idle and both reservations
+spent. Applied the server and web update; same PID 51627, no workers,
+original row still accepted submission 8, HTTPS 200. No new execution or
+owner sign-in. Signed-in display on this specific installation is not
+verified by those health checks. Native Coding late reopen remains failed.

@@ -52,6 +52,9 @@ import {plugin} from "@earendil-works/pi-roam/v1";export const meshPlugin=plugin
     "decision",
     ...(role === "origin"
       ? [
+          "reader",
+          "history",
+          ...(split ? ["web"] : []),
           "worker",
           "server",
           "../mesh-plugin/attempts",
@@ -60,8 +63,9 @@ import {plugin} from "@earendil-works/pi-roam/v1";export const meshPlugin=plugin
         ]
       : ["destination"]),
   ]) {
+    const ext = source === "web" ? ".tsx" : ".ts";
     const raw = await readFile(
-      new URL(`./${source}.ts`, import.meta.url),
+      new URL(`./${source}${ext}`, import.meta.url),
       "utf8",
     );
     await put(
@@ -69,7 +73,7 @@ import {plugin} from "@earendil-works/pi-roam/v1";export const meshPlugin=plugin
         ? "private"
         : source === "destination"
           ? "server"
-          : source.split("/").at(-1)) + ".ts",
+          : source.split("/").at(-1)) + ext,
       raw
         .replaceAll("mesh.attended", info.name)
         .replaceAll("./contract.ts", "./private.ts")

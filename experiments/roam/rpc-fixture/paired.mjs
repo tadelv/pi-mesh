@@ -21,7 +21,7 @@ function check(pin, cert) {
     "exact IP SAN",
   );
 }
-export function attachTrial(t, local, peer, credentials) {
+export function attachTrial(t, local, peer, credentials, attended = false) {
   return async (server) => {
     assert.ok(isIP(local.host));
     const listener = createServer(
@@ -52,7 +52,7 @@ export function attachTrial(t, local, peer, credentials) {
       listener.close();
       listener.closeAllConnections();
     };
-    const deadline = setTimeout(close, 60000);
+    const deadline = setTimeout(close, attended ? 1020000 : 60000);
     deadline.unref();
     t.after(() => {
       clearTimeout(deadline);

@@ -71,6 +71,7 @@ export async function stage(
   signal,
   continuation = "automatic",
   view,
+  phone,
 ) {
   const { session, conversation } = origin;
   const { nonce, call, peerId, project } = agent;
@@ -99,7 +100,15 @@ export async function stage(
     job,
     question,
     binding;
-  const active = () => !signal.aborted;
+  const active = () => !signal.aborted && (!phone || phone.live());
+  phone?.pin({
+    attempt: attemptId,
+    delegation: delegationId,
+    session,
+    main: conversation,
+    project: origin.project,
+    peer: peerId,
+  });
   async function live() {
     const { jobs } = await call("process.list", {});
     assert.equal(jobs.length, 1, "no adoption of another job");
@@ -128,7 +137,8 @@ export async function stage(
   const ask = (expected, next, prompt, yes, act) => {
     if (phase !== expected || !active()) throw Error("Offer spent or closed");
     phase = "offered";
-    return askChoice(
+    const offer = phone ? phone.offer(expected, job, question) : askChoice;
+    return offer(
       origin,
       signal,
       30000,
@@ -136,7 +146,7 @@ export async function stage(
       Array.isArray(yes) ? yes : [yes],
       "Do not authorize",
       async (current, selected) => {
-        if (phase !== "offered" || !current()) return "closed";
+        if (phase !== "offered" || !current() || !active()) return "closed";
         phase = "spent";
         const result = await act(current, selected);
         phase = next ?? result;

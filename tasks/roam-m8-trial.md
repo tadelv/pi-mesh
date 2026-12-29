@@ -542,3 +542,16 @@ The lost-receipt case verifies an actual passing report on the destination
 but no accepted origin result; the desktop must say unconfirmed. Workspace
 build, typecheck, lint, formatting, unit and 33 dashboard browser cases
 passed separately (the normal workspace runner excludes real Pi).
+
+### ADR 0106 — Phone adapter rehearsal
+
+Owner approved a temporary Phobos Inbox and receipt adapter, one fresh
+isolated Artemis job and no production changes. The trial conversation is
+separate. `bash experiments/roam/test-rpc.sh` passed 16 cases, including
+forged, withdrawn, lost, repeated, changed-main and wrong-owner channel
+checks. The staged plugin passed stock plugin check. Two disposable
+installations on Phobos (controller and signed-in UI), desktop and phone
+Chromium and a separate Artemis Pi passed the physical rehearsal. Attempt
+`01a2c26f-031d-733e-ac28-fac89c3145b9`, job
+`214b1f27-fa8e-4277-b2d2-bd6152a8b98a`, one dispatch, six reads, one
+accepted follow-up, exits 0/0. This is not a physical phone result.

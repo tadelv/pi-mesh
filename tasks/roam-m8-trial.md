@@ -579,6 +579,9 @@ PID unchanged, no workers; Artemis trial listener closed, trial Pi exited,
 production worker retained its pretrial PID, parent and creation time.
 Both production HTTPS origins and temporary Phobos returned 200.
 
-The answers establish the owner actions, not the device, network path or
-absence of a manual refresh. The continuation was in a separate disposable
-conversation, not an ordinary signed-in session. No production promotion.
+**Attended phone trial passed and closed.** Vid confirmed he steered the
+worker and approved execution on his iPhone over WireGuard. The desktop
+receipt updated without a manual refresh. These device and network details
+come from Vid, not from the Inbox logs. The continuation was in a separate
+disposable conversation, not an ordinary signed-in session. M8 remains open;
+no production promotion.

@@ -1,6 +1,6 @@
 # Pi RPC canary — release decision and rollback
 
-**Hold production.** ADRs 0102–0105 are an operator-staged proof, not an
+**Historical hold; see production rollout below.** ADRs 0102–0105 are an operator-staged proof, not an
 installable release. `test-rpc.sh`, `mesh.fence-fixture`, the test owner
 login, trial listener and the full federation plugin are **not** canary
 packages. Never point them at a signed-in installation. The existing
@@ -58,3 +58,18 @@ it must not be presented as continuing a production conversation.
 - Confirm rollback against a clone and get explicit owner authorization for
   a named live change and its withdrawal. Do not select, stop or restart any
   unrelated worker to free capacity. Apply the M8 promotion gates separately.
+
+## Production rollout — ADR 0108
+
+Owner waived a repeated attended exercise and approved production deployment
+and restarts conditional on no interruption. This supersedes the prior
+approval hold, not an authorization to interrupt or adopt running work.
+No activation yet. Phobos hosts the operator session. At preflight, Artemis
+Mesh had four Pi children; do not infer safety from a caller-filtered list.
+Both Roam services also had workers. No restart or Apply.
+
+First staged component: `packages/agent/src/codec-grant.ts` restricts the
+destination registry for the fixed codec check only. No CLI, default registry
+or active service change. Removing its one-use check failed both concurrent
+and lost-receipt dispatch assertions. The production client, dedicated
+transport, lifecycle guard and private origin integration are still required.

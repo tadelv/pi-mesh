@@ -74,7 +74,15 @@ export async function freshAgent(t, fixture = {}) {
     port: 0,
     identity: { name: "isolated", peerId },
     swarmKey: randomBytes(32),
-    skillRegistry: mesh.createSkillRegistry(opts),
+    skillRegistry: (
+      await import(join(env.M7_ROOT, "packages/agent/dist/codec-grant.js"))
+    ).codecGrant(mesh.createSkillRegistry(opts), {
+      control: id,
+      local: peerId,
+      nonce,
+      cwd: project,
+      signal: AbortSignal.timeout(1050000),
+    }),
     controlCredentials: [
       {
         controlId: id,

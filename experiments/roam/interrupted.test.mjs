@@ -4,7 +4,7 @@ import { performance } from "node:perf_hooks";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { channel } from "node:diagnostics_channel";
-import { mkdir, mkdtemp, cp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, cp, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -137,6 +137,45 @@ async function policyFixture(dir, dataDir, paths, mode) {
       facets: [{ name: "test.policy-probe", facet }],
     },
     folder,
+    async replace(server, keep) {
+      const file = join(plugin, "server.ts");
+      const source = await readFile(file, "utf8");
+      assert.match(source, /No fresh attempt permit/);
+      await writeFile(
+        file,
+        keep
+          ? source.replace(
+              "No fresh attempt permit",
+              "Changed fixture still denies recovery",
+            )
+          : inert,
+      );
+      for (let i = 0; i < 100 && !server.plugins.value.dirty.length; i++)
+        await wait(30);
+      assert.ok(
+        server.plugins.value.dirty.length,
+        "stock server detects changed required test facet",
+      );
+      const result = await server.apply(c);
+      assert.equal(
+        result.stopped,
+        undefined,
+        "server rollout was not interrupted",
+      );
+      const step = result.steps.find((step) => step.name === "server")
+        ?.hosts[0];
+      assert.equal(
+        step?.kind,
+        "reloaded",
+        "stock server really reloaded the required facet",
+      );
+      assert.deepEqual(
+        step.report.plugins,
+        { added: [], removed: [], changed: [name] },
+        "only the operator test facet changed",
+      );
+      assert.deepEqual(step.report.failed, []);
+    },
     check: async () => {
       const { policy, projection, sources } = observe();
       const origin = join(folder, "pi.json");
@@ -165,6 +204,8 @@ async function policyFixture(dir, dataDir, paths, mode) {
           mode === "policy-owner",
           `owner folder selection for ${id}`,
         );
+      assert.equal(policy.ownFolder.origin, origin);
+      if (mode.endsWith("-apply")) return;
       const req = sources.request(ownerSource, undefined);
       assert.equal(req.kind, "request");
       const result = await sources.stage(req.request, undefined, c);
@@ -180,19 +221,20 @@ async function policyFixture(dir, dataDir, paths, mode) {
           },
           "independent source restriction before staging",
         );
-      assert.equal(policy.ownFolder.origin, origin);
     },
   };
 }
 
 async function reopen(dir, seed, before, mode) {
-  const enforcing = [
-    "closed",
-    "policy-closed",
-    "policy-owner",
-    "policy-stage",
-  ].includes(mode);
-  const control = mode === "control" || mode === "policy-control";
+  const transition =
+    mode === "policy-deny-apply" || mode === "policy-inert-apply";
+  const enforcing =
+    transition ||
+    ["closed", "policy-closed", "policy-owner", "policy-stage"].includes(mode);
+  const control =
+    mode === "control" ||
+    mode === "policy-control" ||
+    mode === "policy-inert-apply";
   const { paths, session } = seed;
   const dataDir = join(dir, mode);
   await cp(paths.dataDir, dataDir, { recursive: true });
@@ -283,7 +325,6 @@ async function reopen(dir, seed, before, mode) {
           await wait(50);
         }
         if (admin) await admin.check();
-        const workers = await server.workers(c);
         if (enforcing) {
           assert.equal(
             server.errors.length,
@@ -304,12 +345,66 @@ async function reopen(dir, seed, before, mode) {
             "specific fence refusal, not an unrelated startup failure",
           );
           assert.deepEqual(
-            workers,
+            await server.workers(c),
             {},
             "no open worker after start-pass refusal",
           );
-        } else {
-          assert.deepEqual(server.errors, [], "the matched control must load");
+          if (transition) {
+            assert.deepEqual(observed(dataDir, session), before);
+            assert.deepEqual(acceptance(dataDir), acceptance(paths.dataDir));
+            assert.equal(
+              children.filter((child) =>
+                child.spawnargs?.at(-1)?.endsWith("/pi-roam/dist/worker.js"),
+              ).length,
+              0,
+              "no fork before required facet Apply",
+            );
+            await admin.replace(server, !control);
+            await admin.check();
+            for (
+              let i = 0;
+              i < 100 &&
+              server.errors.length === 1 &&
+              observed(dataDir, session).incarnation === before.incarnation;
+              i++
+            )
+              await wait(40);
+            assert.deepEqual(
+              acceptance(dataDir),
+              acceptance(paths.dataDir),
+              "same accepted input after facet change",
+            );
+            if (control)
+              assert.notEqual(
+                observed(dataDir, session).incarnation,
+                before.incarnation,
+                "Apply alone must expose a new reporting worker on the inert control",
+              );
+            else {
+              assert.equal(
+                server.errors.length,
+                2,
+                "changed enforcing facet sees a fresh start pass",
+              );
+              const next = server.errors[1];
+              assert.equal(next.kind, "host");
+              assert.equal(next.error.kind, "resolve_failed");
+              assert.equal(next.error.address, `session|${session}`);
+              assert.equal(
+                next.error.error.message,
+                "Changed fixture still denies recovery",
+                "the new facet, not the original, refused recovery",
+              );
+            }
+          }
+        }
+        if (control) {
+          assert.equal(
+            server.errors.length,
+            transition ? 1 : 0,
+            "no unrelated failures on the matched control",
+          );
+          const workers = await server.workers(c);
           assert.equal(
             workers[session]?.status,
             "running",
@@ -418,9 +513,13 @@ test(
         "policy-broken",
         "policy-owner",
         "policy-stage",
+        "policy-deny-apply",
+        "policy-inert-apply",
       ]) {
         await reopen(dir, seed, before, mode);
-        t.diagnostic(`ADR 0078 ${mode} verified through teardown`);
+        t.diagnostic(
+          `ADR ${mode.endsWith("-apply") ? "0082" : "0078"} ${mode} verified through teardown`,
+        );
       }
     }
   },

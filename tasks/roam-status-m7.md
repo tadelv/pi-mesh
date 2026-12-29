@@ -16,7 +16,8 @@ Agreed M7 scope, not a wire change. In the first M6 delegation Artemis's Pi proc
 The [physical record](roam-m7-physical.md) covers the LAN trials; the
 [isolated evidence](roam-m7-evidence.md) distinguishes a failed required
 facet from an inert one. Stock startup can launch a worker with an inert
-same-name facet. **Do not enable execution on a shared installation.**
+same-name facet. [Apply alone can revisit a denied start](roam-m7-evidence.md#adr-0082--apply-alone-can-revisit-a-denied-start)
+when the test operator replaces the required facet with an inert one. **Do not enable execution on a shared installation.**
 
 ## Delivery plan
 

@@ -744,3 +744,25 @@ two assistant messages broke both actual busy handoffs. The fixture now
 checks three there, two for the plain decision script. All 96 cases passed.
 Mutating approval, one-use consumption, accepted submission ID and ordered
 entries each failed the corresponding assertion. See the [two-host trials](roam-m7-physical.md#adr-0081--two-automatic-notices-on-one-original-worker), including missed deadlines.
+
+## ADR 0082 — Apply alone can revisit a denied start
+
+**No-go for live execution on stock 1.12.0.** The opt-in `--policy` test
+now checks nine simulated admin scenarios. Two copies of the interrupted
+private data started with an exact spent-permit refusal and zero worker
+forks. On each, stock Apply reported only the required test server facet
+changed, with neither a failed facet nor a stopped rollout. The explicit
+admin requirement and owner exclusion were unchanged.
+
+- A replacement still enforcing the fence refused the same session with
+  its distinct error. No worker forked through teardown.
+- An inert replacement bearing the same required name caused one stock
+  worker fork and a new reporting incarnation on the same main. The
+  original accepted delegation and submission were unchanged. There was no
+  new worker request, grant, input, server restart or operator retry.
+
+Forcing both replacements to enforce failed the new-incarnation assertion;
+forcing both inert failed the second-refusal assertion. This is a new
+start-pass observation, not proof of a repeated tool effect. Only the
+simulated operator's disposable test code changed, not a locked owner
+preference, system policy or live plugin. No change to production authority.

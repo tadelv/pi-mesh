@@ -35,3 +35,16 @@ Scope: independent source inspection on Artemis, pi-mesh base `d6c7809bf2413d7d6
 3. **Stop at the result.** A pass earns only the pinned, immutable, dedicated cold-start case. Before any wider claim, separately exercise owner-off refusal, admitted holds through worker loss/backoff and explicit retry, then Apply/reload (including a valid same-name no-wrap replacement), and an upgrade reopening the same store. Preserve the no-start/no-input observations throughout each transition. Do not reopen an unknown submission, and keep mixed servers out of scope.
 
 No setup, policy edit, install, service call, credential access, live-state inspection, or crash/reload/upgrade trial was performed for this note. There is no production authorization.
+
+## Follow-up — observed re-evaluation on Apply
+
+The source hypothesis about a valid replacement is now [tested on stock
+1.12.0](../../tasks/roam-m7-evidence.md#adr-0082--apply-alone-can-revisit-a-denied-start)
+with disposable simulated policy. A previously refused pending session
+started when the required operator facet became inert, without a new
+request or server restart. This is not a finding about owner access to
+operator files. Neither enforcement at first boot nor requiring the name
+closes the gap. A host-level admission primitive would have to reject a
+missing or invalid authority before publishing a runner composition and
+before every start. That still would not govern new inputs on an already
+running worker or recall an already submitted action.

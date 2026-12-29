@@ -106,7 +106,7 @@ export async function askChoice(
       Question,
       {
         workspace: session,
-        by: { kind: "plugin", plugin: fixture.name },
+        by: { kind: "plugin", plugin: origin.inboxPlugin ?? fixture.name },
         key: randomUUID(),
         lasts,
         to: [person],

@@ -1,0 +1,9 @@
+{
+  "name": "mesh.plan",
+  "type": "module",
+  "private": true,
+  "version": "0.0.1",
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "1.12.0"
+  }
+}

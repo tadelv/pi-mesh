@@ -292,7 +292,7 @@ export async function waitForIdle(host, scope, worker, signal, attached) {
   );
 }
 
-function inspectSession(session) {
+export function inspectSession(session) {
   const inspect = async (ctx) => {
     const agent = await sessionAgent(session, ctx);
     const main = await until(agent.main, (value) => value !== null, ctx);

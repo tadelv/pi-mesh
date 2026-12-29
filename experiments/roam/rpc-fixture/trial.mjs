@@ -95,12 +95,15 @@ export async function stage(
   );
   const { attemptId, delegationId } = attempt,
     ref = { attemptId, delegationId };
-  const gate = noticeFence(origin, peerId);
+  const gate = origin.planGate ?? noticeFence(origin, peerId);
   let phase = "new",
     job,
     question,
     binding;
-  const active = () => !signal.aborted && (!phone || phone.live());
+  const active = () =>
+    !signal.aborted &&
+    (!phone || phone.live()) &&
+    (!origin.planGate || origin.planGate.current());
   phone?.pin({
     attempt: attemptId,
     delegation: delegationId,
@@ -161,6 +164,11 @@ export async function stage(
       `Run codec suite 5425334 · ${nonce} in one fresh offline Pi process. Completion: ${continuation}.`,
       "Start once",
       async (current) => {
+        if (origin.planGate)
+          assert.ok(
+            await origin.planGate.unchanged(),
+            "original plan changed before dispatch",
+          );
         assert.equal(await use((store) => store.claimDispatch(ref)), true);
         assert.ok(current());
         job = await call("process.spawn", {

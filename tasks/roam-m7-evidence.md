@@ -304,13 +304,32 @@ on either host. Mutations bypassing origin matching and skipping settlement
 audit failed the respective clauses. This was clean shutdown, not a crash
 or a nine-hour disconnect.
 
-### Timed trial in progress — not a pass
+### Nine-hour cold interval — passed on Phobos
 
-Phobos private staged copy `/tmp/m6x.lzrIUS/night60/`, `overnight.log` and
-`overnight.exit`. Seed PID 47789 exited; cold interval began 2026-12-28
-17:27:38.053 UTC. Earliest recovery 2026-12-29 02:27:38.053 UTC. This is a
-local two-store controller outage, not a physical network partition or a
-nine-hour live worker. A shortened scratch smoke run is not timed evidence.
+`ADR 0060 both controllers cold: accepted receipt` passed once, with zero
+failures or skips and exit status 0. The independent witness and the origin
+controller checked the final log and exit file. The staged `cold.test.mjs`,
+`fence-fixture/cold-pair.mjs` and `test-delegation.sh` match `e84e130` byte
+for byte. This was the full run, not the shortened smoke test.
+
+| Observation | Result |
+| --- | --- |
+| Cold interval began after seed PID 47789 exited | 2026-12-28 17:27:38.053 UTC |
+| Recovery began | 2026-12-29 02:27:38.069 UTC |
+| Monotonic elapsed | 32,400,009 ms |
+| Wall-clock elapsed | 32,400,016 ms |
+
+Both clocks exceeded 32,400,000 ms. After a fresh read grant, the origin
+recovered the original decision, placed one fixed notice and verified its
+single committed input and answer. The destination worker did not restart.
+A third process found the same accepted notice with zero handoff calls and
+zero worker starts on either side.
+
+This was a clean shutdown of **both controllers on one Mac**, using two
+private stores and loopback mTLS. It was not a nine-hour LAN partition, a
+worker left alive with a blocker, a lost-receipt trial or a test of the later
+packaged pane. See [separate two-Mac trials](roam-m7-physical.md). Logs:
+`/tmp/m6x.lzrIUS/night60/overnight.log` and `/tmp/m6x.lzrIUS/night60/overnight.exit`.
 
 ## ADR 0061 — remote snapshot advisories
 

@@ -11,7 +11,7 @@ Agreed M7 scope, not a wire change. In the first M6 delegation Artemis's Pi proc
 | M7.3 status | Owner reports, independently expiring remote snapshots and source-time advisories | Continuous remote status, trustworthy budget and failure history |
 | M7.4–5 outcomes | Exact pending confirmation read, three declared outcomes, opt-out, targeted reconciliation, real busy → ready or stopped, no retry after receipt loss | Repeated real decisions, spontaneous change detection and production recovery |
 | M7.6 panel | Private paging, separate authorized navigation and observations, packaged owner snapshot matches physical cold delivery history | Native delegation and control require an enforceable admission boundary |
-| M7.7 acceptance | Short cold recovery on two Macs and separate local interruption tests | Nine-hour result pending; unattended end-to-end operation without fixture controllers not shown |
+| M7.7 acceptance | [Nine-hour local cold recovery](roam-m7-evidence.md#nine-hour-cold-interval--passed-on-phobos), short two-Mac recovery and local interruption tests | Long LAN disconnect with a live blocked worker and unattended end-to-end operation remain unverified |
 
 The [physical record](roam-m7-physical.md) covers the LAN trials; the
 [isolated evidence](roam-m7-evidence.md) distinguishes a failed required

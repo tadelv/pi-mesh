@@ -72,7 +72,9 @@ not proof it belongs to a particular delegation.
 [Physical checkpoints](roam-m7-physical.md): decision recovery in both
 directions and three scoped held controls from Artemis to Phobos.
 [Isolated tests](roam-m7-evidence.md) cover all three outcomes, opt-out and
-both busy-to-ready delivery and busy-to-stop suppression. The packaged owner
+both busy-to-ready delivery and busy-to-stop suppression. After nine hours
+with both local controllers stopped, one verified follow-up arrived and the
+next restart delivered none. In separate two-Mac trials the packaged owner
 snapshot agreed with the durable dispatcher after physical cold restarts for
 both accepted and unknown deliveries. Both preauthorized confirmation choices passed on the LAN.
 Exact held-confirmation evidence now has an isolated independent read grant

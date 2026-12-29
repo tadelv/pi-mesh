@@ -6,7 +6,14 @@ umask 077
 : "${ROAM_MODULES:?Absolute path to stock Roam 1.12.0 node_modules}"
 [[ "$ROAM_MODULES" = /* && -d "$ROAM_MODULES/@earendil-works/pi-roam" ]]
 export M7_ROOT="$PWD"
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/m7-probe.XXXXXX")
+base=${TMPDIR:-/tmp}
+policy=0
+if [[ $# == 1 && $1 == --policy ]]; then
+  # Stock policy checks the whole real source ancestry, including parents.
+  base=${HOME:?}
+  policy=1
+fi
+scratch=$(mktemp -d "$base/m7-probe.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/mesh-plugin" "$scratch/home" "$scratch/tmp"
 ln -s "$ROAM_MODULES" "$scratch/node_modules"
@@ -23,8 +30,10 @@ overnight=0
 if [[ ${1:-} == --overnight ]]; then
   overnight=1
   args=(--test-name-pattern='ADR 0060 both controllers cold: accepted receipt' ./cold.test.mjs)
+elif [[ $policy == 1 ]]; then
+  args=(--test-name-pattern='ADR 0067 automatic start pass' ./interrupted.test.mjs)
 elif [[ $# != 0 ]]; then
-  echo 'Only --overnight is supported' >&2; exit 2
+  echo 'Choose either --overnight or --policy' >&2; exit 2
 fi
-env -i MESH_TRIAL_OVERNIGHT="$overnight" HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH="$PATH" M7_ROOT="$M7_ROOT" \
+env -i MESH_TRIAL_POLICY="$policy" MESH_TRIAL_OVERNIGHT="$overnight" HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH="$PATH" M7_ROOT="$M7_ROOT" \
   node --test "${args[@]}"

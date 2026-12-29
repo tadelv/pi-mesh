@@ -156,7 +156,7 @@ path does not require restarting a running agent that already probed that
 path. Recovery must not restore a withdrawn session. See the proposed
 [attended canary procedure](../../docs/adr/0041-roam-broker-lifetime.md).
 
-## Isolated M7 tests (ADRs 0045, 0048–0076)
+## Isolated M7 tests (ADRs 0045, 0048–0078)
 
 Use Node 26 with OpenSSL, a built checkout and stock Roam 1.12.0 dependencies:
 
@@ -179,6 +179,22 @@ install them in a shared server. ADR 0072 combines one optional bounded remote w
 and the origin's own idle report. It neither polls for publication nor
 retries a missed observation. The separate physical trial uses real mDNS;
 the loopback test uses a synthetic current discovery record.
+
+The normal suite also checks positive settlement review without an outcome,
+private owner history, two separately settled scripted reports and one
+unrelated worker Apply before a crash. See ADRs 0073–0077 for the limits.
+
+### Disposable policy test
+
+`ROAM_MODULES=/absolute/path/to/stock/node_modules bash experiments/roam/test-delegation.sh --policy`
+runs only the interrupted-start proof plus the ADR 0078 variants. It creates
+one temporary tree under the invoking user's home for a trusted path, and
+passes stock `testServer` an isolated admin directory. It does not configure
+the operating system. If stock rejects a parent directory, stop: never
+relax existing permissions for this test. Only disposable local sources are
+staged, and the positive staging control is discarded without publication.
+A same-name inert operator facet still permits a fork. Do not rely on the
+required plugin name for deployment.
 
 ### Model and compaction continuity
 
@@ -208,4 +224,4 @@ configured observer agent and an explicit owner share. Leave
 agent supports ADR 0061, set `observerReportVersion: 2` in the disposable
 plugin config to include the source observation time. No automatic retry of
 a failed publication. Legacy remote reports remain visible without elapsed
-time warnings. The private Overseer contract is now v7 (ADR 0063); navigation stays v1.
+time warnings. The private Overseer contract is now v9 (ADR 0075); navigation stays v1.

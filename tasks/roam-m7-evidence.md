@@ -650,3 +650,26 @@ control also passed. A server-only mutation failed `the exact held worker
 must actually reload`; a different denial failed `automatic recovery hit
 the spent permit`. This does not cover an Apply of the fence itself or
 promise continuous enforcement during rollout.
+
+## ADR 0078 — interrupted private copies under simulated admin policy
+
+`test-delegation.sh --policy` on Phobos passed the baseline and seven
+additional copies. The stock test server compiled each private admin file.
+Its switch projection identified both the fence and federation as explicit
+admin requirements, not tested plugins. An owner-off preference did not
+remove the fence. The real enforcing copy refused the exact interrupted
+session, preserved the busy row and original acceptance, and forked no
+worker through shutdown. The inert same-name operator copy, under the same
+policy, actually forked the worker and changed its incarnation.
+
+A missing fence with an owner copy failed `RequiredRefused` for that admin
+file with owner roots both disabled and enabled. A throwing operator facet
+failed `RequiredFailed` with the injected cause. The ordinary and shared
+owner probes appeared only in the enabled control. Stock source staging
+refused the local fixture under `allowSources: []` and staged the same kind
+of repository with an exact folder allowance while owner roots stayed off;
+the test discarded it without publishing. Removing explicit requiredness,
+opening the source allowance or opening the owner roots each failed its
+named policy assertion. The test trusts the user as the administrator and
+uses a synthetic model. It does not test OS permissions or prove that a
+valid named operator artifact enforces the intended policy.

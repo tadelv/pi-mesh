@@ -11,7 +11,12 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BACKGROUND_CONTEXT as c } from "@earendil-works/pi-roam/v1";
+import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
+import {
+  BACKGROUND_CONTEXT as c,
+  defineFacet,
+  contribute,
+} from "@earendil-works/pi-roam/v1";
 import {
   TEST_MODEL_PROVIDER,
   testServer,
@@ -46,8 +51,148 @@ function alive(pid) {
   }
 }
 
+// ADR 0078. Only below the disposable root supplied to stock testServer.
+async function policyFixture(dir, dataDir, paths, mode) {
+  const folder = join(dir, mode + "-admin"),
+    sources = join(folder, "sources"),
+    name = "mesh.fence-fixture";
+  await mkdir(sources, { recursive: true });
+  await cp(paths.storeDir, join(sources, "mesh.federation"), {
+    recursive: true,
+  });
+  const sharedRoot = join(folder, "shared"),
+    ownerSource = join(folder, "owner-source");
+  const owner = join(dataDir, "plugins", name);
+  await cp(paths.dir, owner, { recursive: true });
+  const inert = `// SPDX-License-Identifier: GPL-3.0-or-later
+  import {defineFacet} from '@earendil-works/pi-roam/v1';export default defineFacet(()=>{});`;
+  await writeFile(join(owner, "server.ts"), inert);
+  for (const [path, id] of [
+    [join(dataDir, "plugins", "mesh.local-probe"), "mesh.local-probe"],
+    [join(sharedRoot, "mesh.shared-probe"), "mesh.shared-probe"],
+    [ownerSource, "mesh.source-probe"],
+  ]) {
+    await mkdir(path, { recursive: true });
+    await writeFile(
+      join(path, "plugin.json"),
+      JSON.stringify({
+        name: id,
+        version: "0.1.0",
+        title: "Private probe",
+        description: "Isolated disposable policy fixture",
+      }),
+    );
+    await writeFile(join(path, "server.ts"), inert);
+  }
+  const plugin = join(sources, name);
+  if (!mode.startsWith("missing")) {
+    await cp(paths.dir, plugin, { recursive: true });
+    if (mode === "policy-broken")
+      await writeFile(
+        join(plugin, "server.ts"),
+        inert.replace(
+          "()=>{}",
+          '()=>{throw new Error("Required fixture initialization failed")}',
+        ),
+      );
+    if (mode === "policy-control")
+      await writeFile(join(plugin, "server.ts"), inert);
+  }
+  await writeFile(
+    join(folder, "pi.json"),
+    JSON.stringify({
+      plugins: {
+        ownFolder: mode === "policy-owner" || mode === "missing-owner",
+        allowSources: mode === "policy-stage" ? [{ folder: ownerSource }] : [],
+        required: [name, "mesh.federation"],
+        sources: [sources],
+      },
+    }),
+  );
+  await writeFile(
+    join(dataDir, "pi.json"),
+    JSON.stringify({ plugins: { off: [name] } }),
+  );
+  let observe;
+  const facet = defineFacet((host) => {
+    contribute(host, "test.policy-probe.read", (self) => {
+      const runtime = self.registry(ServerRuntime);
+      const policy = self.follow((o, ctx) =>
+        runtime.value.plugins.policy(o, ctx),
+      );
+      const projection = self.follow((o, ctx) =>
+        runtime.value.plugins.projection(o, ctx),
+      );
+      observe = () => ({
+        policy: policy.value,
+        projection: projection.value,
+        sources: runtime.value.plugins.sources,
+      });
+    });
+  });
+  return {
+    options: {
+      admin: { folder },
+      sharedRoot,
+      facets: [{ name: "test.policy-probe", facet }],
+    },
+    folder,
+    check: async () => {
+      const { policy, projection, sources } = observe();
+      const origin = join(folder, "pi.json");
+      assert.equal(
+        policy.ownFolder.on,
+        mode === "policy-owner",
+        "explicit owner folder policy applied at boot",
+      );
+      assert.equal(policy.change.kind, "same");
+      for (const id of [name, "mesh.federation"]) {
+        const entry = projection.find((p) => p.plugin === id);
+        assert.equal(
+          entry?.switch.kind,
+          "required",
+          `locked ${id} even with owner-off preference`,
+        );
+        assert.equal(
+          entry.switch.why.kind,
+          "admin",
+          `explicit admin requirement for ${id}`,
+        );
+      }
+      for (const id of ["mesh.local-probe", "mesh.shared-probe"])
+        assert.equal(
+          projection.some((p) => p.plugin === id),
+          mode === "policy-owner",
+          `owner folder selection for ${id}`,
+        );
+      const req = sources.request(ownerSource, undefined);
+      assert.equal(req.kind, "request");
+      const result = await sources.stage(req.request, undefined, c);
+      if (result.kind === "staged") await sources.discard(result, c);
+      if (mode === "policy-stage")
+        assert.equal(result.kind, "staged", "positive local staging control");
+      else
+        assert.deepEqual(
+          result,
+          {
+            kind: "refused",
+            why: `${req.label}: not allowed by device policy`,
+          },
+          "independent source restriction before staging",
+        );
+      assert.equal(policy.ownFolder.origin, origin);
+    },
+  };
+}
+
 async function reopen(dir, seed, before, mode) {
-  const enforcing = mode === "closed";
+  const enforcing = [
+    "closed",
+    "policy-closed",
+    "policy-owner",
+    "policy-stage",
+  ].includes(mode);
+  const control = mode === "control" || mode === "policy-control";
   const { paths, session } = seed;
   const dataDir = join(dir, mode);
   await cp(paths.dataDir, dataDir, { recursive: true });
@@ -56,8 +201,12 @@ async function reopen(dir, seed, before, mode) {
     before,
     "both stores begin at the same interrupted main",
   );
+  const admin =
+    mode.startsWith("policy-") || mode.startsWith("missing")
+      ? await policyFixture(dir, dataDir, paths, mode)
+      : undefined;
   let plugin = paths.dir;
-  if (!enforcing) {
+  if (!enforcing && !admin) {
     // Same required name, either inert or throwing during facet load.
     // The original plugin and the original store are never edited or opened.
     plugin = join(dir, mode + "-plugin");
@@ -80,11 +229,31 @@ async function reopen(dir, seed, before, mode) {
       {
         dataDir,
         idleMs: 12000,
-        plugins: [TEST_MODEL_PROVIDER, plugin, paths.storeDir],
+        ...(admin?.options ?? {}),
+        plugins: [
+          TEST_MODEL_PROVIDER,
+          ...(admin ? [] : [plugin, paths.storeDir]),
+        ],
       },
       c,
     );
-    if (mode === "broken") {
+    if (mode.startsWith("missing")) {
+      await assert.rejects(
+        boot.then((server) => server.stop(c)),
+        (error) => {
+          assert.equal(error.constructor.name, "RequiredRefused");
+          assert.deepEqual(
+            error.problems,
+            [
+              `mesh.fence-fixture (required by ${join(admin.folder, "pi.json")}), which isn't installed`,
+            ],
+            "admin requirement rejects an owner-only substitute",
+          );
+          return true;
+        },
+        "missing required fixture cannot boot",
+      );
+    } else if (mode === "broken" || mode === "policy-broken") {
       await assert.rejects(
         boot.then(async (server) => {
           await server.stop(c);
@@ -113,6 +282,7 @@ async function reopen(dir, seed, before, mode) {
             break;
           await wait(50);
         }
+        if (admin) await admin.check();
         const workers = await server.workers(c);
         if (enforcing) {
           assert.equal(
@@ -168,12 +338,18 @@ async function reopen(dir, seed, before, mode) {
     .map((child) => child.pid);
   assert.deepEqual(
     forks,
-    mode !== "control" ? [] : [worker],
-    mode !== "control"
+    !control ? [] : [worker],
+    !control
       ? `zero stock worker forks during ${mode} boot and teardown`
       : "instrumentation saw the exact positive worker fork",
   );
-  if (mode !== "control")
+  if (!control)
+    assert.deepEqual(
+      acceptance(dataDir),
+      acceptance(paths.dataDir),
+      "refusal preserves the original acceptance",
+    );
+  if (!control)
     assert.deepEqual(
       observed(dataDir, session),
       before,
@@ -214,6 +390,16 @@ test(
       "original worker exited before copying the data",
     );
     t.after(() => rm(dir, { recursive: true, force: true }));
+    assert.deepEqual(
+      acceptance(paths.dataDir),
+      [
+        {
+          delegation: receipt.delegation_id,
+          submission: receipt.submission_id,
+        },
+      ],
+      "interrupted data contains the exact accepted submission",
+    );
     const before = observed(paths.dataDir, session);
     assert.equal(before.main, conversation);
     assert.ok(
@@ -223,6 +409,20 @@ test(
     await reopen(dir, seed, before, "closed");
     await reopen(dir, seed, before, "control");
     await reopen(dir, seed, before, "broken");
+    if (process.env.MESH_TRIAL_POLICY === "1") {
+      for (const mode of [
+        "policy-closed",
+        "policy-control",
+        "missing",
+        "missing-owner",
+        "policy-broken",
+        "policy-owner",
+        "policy-stage",
+      ]) {
+        await reopen(dir, seed, before, mode);
+        t.diagnostic(`ADR 0078 ${mode} verified through teardown`);
+      }
+    }
   },
 );
 

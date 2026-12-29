@@ -209,7 +209,7 @@ export default defineFacet((host) => {
           }
           if (allowed === "cost-task") return "denied";
           if (allowed === "progress-task") progressWorker = ctx.incarnation;
-          if (allowed === "busy-origin")
+          if (allowed === "busy-origin" || allowed === "decision-origin")
             original = { ...current, worker: ctx.incarnation };
           return allowed;
         },

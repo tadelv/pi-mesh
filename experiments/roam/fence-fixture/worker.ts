@@ -568,6 +568,7 @@ export default defineFacet((host) => {
                 task: "Report the isolated test decision.",
                 "progress-task": "Report the isolated test decision.",
                 "busy-origin": "Hold the original local turn.",
+                "decision-origin": "A delegated attempt needs input.",
               }[grant],
               author: {
                 kind: "plugin",
@@ -581,6 +582,7 @@ export default defineFacet((host) => {
           const row = await submission?.status(ctx);
           if (
             !row ||
+            (grant === "decision-origin" && row.status === "queued") ||
             row.id !== id ||
             row.type !== "input" ||
             row.conversationId !== conversationId(conversation) ||
@@ -758,32 +760,50 @@ export default defineFacet((host) => {
                 return { kind, nextSubmission: String(next) } as const;
               }, context);
             };
-          if (grant === "busy-origin") {
-            finishBusy = async (turn, ctx) => {
-              const finish = release;
-              if (!finish || !(await live(turn, ctx))) return false;
+          if (grant === "decision-origin" || grant === "busy-origin") {
+            const installNotice = async (ctx: Context) => {
               const found = await opened.durable.conversation(
                 conversationId(conversation),
                 ctx,
               );
-              if (
-                !found ||
-                (await opened.durable.snapshot(InboxDoc, found.id, ctx))?.items
-                  .length ||
-                !finishBusy ||
-                release !== finish
-              )
-                return false;
-              finishBusy = undefined;
-              finish();
+              if (!found) return false;
               const first = await submission!.wait(ctx);
               if (
                 first.type !== "input" ||
                 first.status !== "done" ||
                 first.requestId !== requestId ||
+                first.id !== id ||
+                first.conversationId !== found.id ||
+                (await opened.durable.snapshot(InboxDoc, found.id, ctx))?.items
+                  .length ||
                 holding
               )
                 return false;
+              if (grant === "decision-origin")
+                await found.commit(async (tx) => {
+                  const page = await tx.scanEntries(
+                    { conversationId: found.id, order: "descending" },
+                    50,
+                  );
+                  const entries = page.items.filter(
+                    (e) => e.kind !== "pi.system" && e.model?.length,
+                  );
+                  const answer = entries[0]?.model?.[0];
+                  if (
+                    page.next ||
+                    entries.length !== 2 ||
+                    entries.some((e) => e.model?.length !== 1) ||
+                    entries[0]?.id !== first.answer ||
+                    entries[1]?.id !== first.entry ||
+                    answer?.role !== "assistant" ||
+                    answer.stopReason !== "stop" ||
+                    !answer.content.length ||
+                    answer.content.some((p) => p.type !== "text")
+                  )
+                    throw forbidden(
+                      "First notice needs a plain settled answer",
+                    );
+                }, ctx);
               completeNotice = async (original, notice, context, check) => {
                 if (
                   !exact(original) ||
@@ -846,12 +866,36 @@ export default defineFacet((host) => {
                   if (
                     page.next ||
                     inputs.length !== 2 ||
+                    answers.length !== (grant === "busy-origin" ? 3 : 2) ||
                     inputs[0]?.id !== second.entry ||
                     inputs[1]?.id !== first.entry ||
                     answers[0]?.id !== second.answer ||
                     answers[1]?.id !== first.answer
                   )
                     throw forbidden("Wrong entries");
+                  if (grant === "decision-origin") {
+                    const entries = page.items.filter(
+                      (e) => e.kind !== "pi.system" && e.model?.length,
+                    );
+                    const ordered = [
+                      second.answer,
+                      second.entry,
+                      first.answer,
+                      first.entry,
+                    ];
+                    const final = entries[0]?.model?.[0];
+                    if (
+                      entries.length !== ordered.length ||
+                      entries.some(
+                        (e, i) => e.model?.length !== 1 || e.id !== ordered[i],
+                      ) ||
+                      final?.role !== "assistant" ||
+                      final.stopReason !== "stop" ||
+                      !final.content.length ||
+                      final.content.some((p) => p.type !== "text")
+                    )
+                      throw forbidden("Unordered or competing notice history");
+                  }
                   const msg = inputs[0].model?.[0],
                     author = inputAuthor(inputs[0]);
                   const part =
@@ -881,6 +925,28 @@ export default defineFacet((host) => {
               };
               return true;
             };
+            if (grant === "busy-origin") {
+              finishBusy = async (turn, ctx) => {
+                const finish = release;
+                if (!finish || !(await live(turn, ctx))) return false;
+                const found = await opened.durable.conversation(
+                  conversationId(conversation),
+                  ctx,
+                );
+                if (
+                  !found ||
+                  (await opened.durable.snapshot(InboxDoc, found.id, ctx))
+                    ?.items.length ||
+                  !finishBusy ||
+                  release !== finish
+                )
+                  return false;
+                finishBusy = undefined;
+                finish();
+                return installNotice(ctx);
+              };
+            } else if (!(await installNotice(ctx)))
+              throw forbidden("First notice not settled");
           }
           aborted = async (turn, context) => {
             const status = await submission!.status(context);

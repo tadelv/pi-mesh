@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* global AbortController, AbortSignal */
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as wait } from "node:timers/promises";
 import assert from "node:assert/strict";
@@ -1963,5 +1965,373 @@ for (const mode of [
       assert.ok(rows.every((r) => r.state === "notification-only"));
       assert.deepEqual(dest.host.starts, [dest.host.session]);
       assert.deepEqual(origin.starts, []);
+    },
+  );
+
+for (const mode of ["accepted", "lost first", "lost second", "wrong grant"])
+  test(
+    `ADR 0081 two targeted automatic notices: ${mode}`,
+    { timeout: 25000 },
+    async (t) => {
+      const caller = randomUUID(),
+        destinationId = randomUUID();
+      let approval, incarnation, turn, second, error;
+      const claims = [],
+        offers = [],
+        ids = [];
+      const origin = await makeHost(
+        t,
+        async (target) => {
+          const current = approval;
+          approval = undefined;
+          claims.push(target.attempt);
+          if (
+            !current ||
+            target.session !== session ||
+            target.conversation !== conversation ||
+            target.peer !== destinationId ||
+            target.attempt !== current.requestId
+          )
+            return "denied";
+          const notice = await use((store) => store.currentNotification(ref));
+          if (
+            notice?.state !== "reserved" ||
+            notice.requestId !== target.attempt ||
+            notice.revision !== (current.kind === "completed" ? 2 : 1) ||
+            notice.outcome.kind !==
+              (current.kind === "completed" ? "completed" : "input-required")
+          )
+            return "denied";
+          if (current.kind === "completed") {
+            const state = await origin.root(origin.inspect);
+            if (
+              state.turn !== "idle" ||
+              state.main !== conversation ||
+              origin.currentWorker(session) !== incarnation
+            )
+              return "denied";
+          }
+          return current.kind;
+        },
+        ["Decision notice received", "Completion notice received"],
+      );
+      const { session, conversation } = origin;
+      const scope = { originSessionId: session, conversationId: conversation };
+      const use = (fn) =>
+        origin.root((ctx) => fn(attemptsForOrigin(ctx, async () => scope)));
+      const { attempt } = await use((store) =>
+        store.create({
+          requestId: randomUUID(),
+          peerId: destinationId,
+          assignment: "Report the isolated test decision.",
+        }),
+      );
+      const ref = {
+        delegationId: attempt.delegationId,
+        attemptId: attempt.attemptId,
+      };
+      const tuple = {
+        delegation_id: ref.delegationId,
+        attempt_id: ref.attemptId,
+      };
+      const ready = Promise.withResolvers(),
+        permit = Promise.withResolvers();
+      const dest = await makeDestination(
+        t,
+        { peer: caller, destinationId, ...tuple },
+        [
+          '\u0001call report_attempt {"kind":"input-required"}',
+          "First settled",
+          '\u0001call report_attempt {"kind":"completed"}',
+          "Second settled",
+        ],
+        undefined,
+        {
+          progress: (receipt, decision) => {
+            ready.resolve({ receipt, decision });
+            return permit.promise;
+          },
+        },
+      );
+      const { peer, options, receipt } = await connect(
+        t,
+        caller,
+        destinationId,
+        dest,
+        tuple,
+      );
+      const binding = {
+        ...ref,
+        peerId: destinationId,
+        sessionId: receipt.session_id,
+        submissionId: receipt.submission_id,
+      };
+      await use((store) => store.bind(binding));
+      const initial = await Promise.race([
+        ready.promise,
+        dest
+          .observed()
+          .then(() =>
+            assert.fail("first declaration did not reach progress barrier"),
+          ),
+      ]);
+      assert.deepEqual(initial.receipt, receipt);
+      dest.allowRead(caller, receipt);
+      const read = async (target) => {
+        assert.deepEqual(target, { peerId: destinationId, ...receipt });
+        const result = verifiedOutcome(
+          await agent.sendSkill(peer, "roam.outcome", receipt, options),
+          receipt,
+        );
+        return {
+          ...binding,
+          revision: result.revision,
+          outcome:
+            result.outcome.kind === "input-required"
+              ? { kind: "input-required", requestId: result.outcome.request_id }
+              : result.outcome,
+        };
+      };
+      const eligible = async () => {
+        const state = await origin.root(origin.inspect);
+        const phase = await origin.root(async (ctx) =>
+          (await ctx.get(Fence, {})).phase({}, ctx),
+        );
+        if (state.main !== conversation || phase === "stopped")
+          return "revoked";
+        if (!turn)
+          return phase === "empty" &&
+            (state.turn === undefined || state.turn === "idle")
+            ? "ready"
+            : "revoked";
+        return phase === "reserved" &&
+          state.turn === "idle" &&
+          origin.currentWorker(session) === incarnation
+          ? "ready"
+          : "revoked";
+      };
+      const submit = async (offer) => {
+        offers.push(offer.requestId);
+        try {
+          return await origin.root(async (ctx) => {
+            assert.equal(offer.originSessionId, session);
+            assert.equal(offer.conversationId, conversation);
+            const requestId = offer.requestId;
+            if (offers.length === 1) {
+              assert.equal(offer.notice, "A delegated attempt needs input.");
+              assert.deepEqual(
+                origin.starts,
+                [],
+                "no origin worker before the first checked offer",
+              );
+              approval = { requestId, kind: "decision-origin" };
+              const fence = await ctx.get(Fence, {});
+              assert.equal(
+                await fence.reserve(
+                  {
+                    peer: destinationId,
+                    attempt: requestId,
+                    session,
+                    conversation,
+                  },
+                  ctx,
+                ),
+                true,
+              );
+              const placement = await ctx.get(Placement, { session });
+              const ack = await placement.place(
+                { conversation, attempt: requestId },
+                ctx,
+              );
+              const proof = await placement.audit({ conversation }, ctx);
+              assert.equal(proof.text, offer.notice);
+              assert.equal(proof.plugin, "mesh.fence-fixture");
+              assert.equal(proof.queued, "0");
+              assert.equal(proof.inputs, "1");
+              assert.equal(proof.answers, "1");
+              assert.equal(proof.submissionId, ack.submissionId);
+              assert.equal(ack.requestId, `mesh.fence-fixture:${requestId}`);
+              turn = {
+                attempt: requestId,
+                conversation,
+                submission: ack.submissionId,
+              };
+              incarnation = origin.currentWorker(session);
+              assert.ok(incarnation);
+              ids.push(ack.submissionId);
+              return mode === "lost first" ? undefined : { ...ack, requestId };
+            }
+            assert.equal(offers.length, 2);
+            assert.equal(offer.notice, "A delegated attempt completed.");
+            assert.notEqual(requestId, turn.attempt);
+            assert.equal(await eligible(), "ready");
+            approval = {
+              requestId: mode === "wrong grant" ? randomUUID() : requestId,
+              kind: "completed",
+            };
+            const placement = await ctx.get(Placement, { session });
+            const deliver = () =>
+              placement.completeNotice({ ...turn, requestId }, ctx);
+            if (mode === "wrong grant") {
+              await assert.rejects(
+                deliver(),
+                /Notice not permitted/,
+                "wrong second approval cannot reach the harness",
+              );
+              return;
+            }
+            second = await deliver();
+            assert.equal(second.text, offer.notice);
+            assert.equal(second.plugin, "mesh.fence-fixture");
+            assert.equal(second.requestId, `mesh.fence-fixture:${requestId}`);
+            assert.equal(
+              new Set([
+                second.firstEntry,
+                second.firstAnswer,
+                second.entry,
+                second.answer,
+              ]).size,
+              4,
+              "two distinct input/answer pairs",
+            );
+            assert.notEqual(second.submissionId, turn.submission);
+            ids.push(second.submissionId);
+            return mode === "lost second"
+              ? undefined
+              : {
+                  session,
+                  conversation,
+                  requestId,
+                  submissionId: second.submissionId,
+                };
+          });
+        } catch (e) {
+          error = e;
+          throw e;
+        }
+      };
+      const run = async () => {
+        const result = await watchContinuation(
+          use,
+          scope,
+          read,
+          eligible,
+          submit,
+          new AbortController().signal,
+          ref,
+        );
+        if (error) throw error;
+        return result;
+      };
+      function audit(states) {
+        const db = new DatabaseSync(
+          join(origin.server.dataDir, "server", "store.sqlite"),
+          { readOnly: true },
+        );
+        try {
+          const { name } = db
+            .prepare("SELECT name FROM chord_tables WHERE name LIKE ?")
+            .get("%:mesh.federation.continuation-outbox");
+          const records = db
+            .prepare(
+              `SELECT * FROM "${name.replaceAll('"', '""')}" ORDER BY revision`,
+            )
+            .all();
+          assert.equal(records.length, states.length);
+          for (const [index, row] of records.entries()) {
+            assert.equal(row.revision, index + 1);
+            assert.equal(row.attemptId, ref.attemptId);
+            assert.equal(row.delegationId, ref.delegationId);
+            assert.equal(row.requestId, offers[index]);
+            assert.equal(row.state, states[index]);
+            assert.equal(
+              row.acceptedSubmissionId,
+              states[index] === "accepted" ? ids[index] : null,
+              "durable receipt matches the actual handoff, never inferred",
+            );
+          }
+        } finally {
+          db.close();
+        }
+      }
+      const lost = mode === "lost first";
+      const states = [lost ? "unknown" : "accepted"];
+      const firstDisposition = await run();
+      assert.equal(firstDisposition, states[0]);
+      audit(states);
+      assert.equal(
+        (await use((store) => store.currentNotification(ref))).outcome
+          .requestId,
+        initial.decision,
+      );
+      assert.equal(
+        await eligible(),
+        "ready",
+        "first turn settled on the same idle main",
+      );
+      if (firstDisposition !== "accepted") {
+        permit.resolve(undefined);
+        assert.equal(
+          await dest.observed(),
+          false,
+          "no progress grant after lost first receipt",
+        );
+      } else {
+        permit.resolve({
+          peer: caller,
+          receipt,
+          decision: initial.decision,
+          revision: 1,
+          active: () => true,
+        });
+        assert.equal(
+          await dest.observed(),
+          true,
+          "second independent declaration published within the original deadline",
+        );
+        states.push(mode === "accepted" ? "accepted" : "unknown");
+        assert.equal(await run(), states[1]);
+      }
+      await dest.host.root(async (ctx) => {
+        const placement = await ctx.get(Placement, {
+          session: dest.host.session,
+        });
+        const audit = await placement.audit(
+          { conversation: dest.host.conversation },
+          ctx,
+        );
+        assert.equal(
+          audit.inputs,
+          lost ? "1" : "2",
+          "no destination progress input after unknown first receipt",
+        );
+        assert.equal(audit.queued, "0");
+      });
+      audit(states);
+      assert.equal(await run(), "not-reserved");
+      assert.equal(origin.currentWorker(session), incarnation);
+      await origin.root(async (ctx) => {
+        const placement = await ctx.get(Placement, { session });
+        if (!lost)
+          await assert.rejects(
+            placement.completeNotice({ ...turn, requestId: offers[1] }, ctx),
+            /Not a ready test origin/,
+            "second notice consumes the only follow-up right",
+          );
+        const proof = await placement.audit({ conversation }, ctx);
+        const count = lost || mode === "wrong grant" ? "1" : "2";
+        assert.equal(proof.inputs, count, "actual input count after replay");
+        assert.equal(proof.answers, count);
+        assert.equal(proof.queued, "0");
+      });
+      await origin.restart();
+      await dest.host.restart();
+      assert.equal(await run(), "not-reserved");
+      audit(states);
+      assert.deepEqual(claims, offers);
+      assert.equal(offers.length, states.length);
+      assert.deepEqual(origin.starts, [session]);
+      assert.deepEqual(dest.host.starts, [dest.host.session]);
+      assert.deepEqual(origin.server.errors, []);
     },
   );

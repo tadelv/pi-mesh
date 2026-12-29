@@ -727,3 +727,20 @@ synthetic amounts test only arithmetic, including a non-main conversation;
 unknown main answer, invalid amount and overflow fail closed. Removing
 one-use consumption failed the blocked challenge. Dropping a conversation
 failed the summation assertion. The actual provider still charges zero.
+
+## ADR 0081 — checked decision then completion
+
+Four loopback mTLS cases verified two receipts, loss of either receipt and
+wrong second permission. Unknown first delivery withheld destination progress;
+unknown second delivery left two real inputs but only the first accepted ID.
+Wrong permission left one input. Replay and restart never dispatched again.
+The ordinary continuation refused a second notice. The first checked offer
+had no prestarted origin. The decision fixture independently verifies plain
+answers and exact ordered entries, without granting report-tool access.
+
+The first full run caught a regression: the held busy-origin script has a
+tool-call assistant message as well as two final answers. Requiring exactly
+two assistant messages broke both actual busy handoffs. The fixture now
+checks three there, two for the plain decision script. All 96 cases passed.
+Mutating approval, one-use consumption, accepted submission ID and ordered
+entries each failed the corresponding assertion. See the [two-host trials](roam-m7-physical.md#adr-0081--two-automatic-notices-on-one-original-worker), including missed deadlines.

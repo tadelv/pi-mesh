@@ -172,11 +172,12 @@ const Assignment = oneOf(
   "failed",
   "task",
   "busy-origin",
+  "decision-origin",
   "progress-task",
   "cost-task",
 );
 export const Claim = fixture.remote("claim", {
-  version: 4,
+  version: 5,
   params: { session: SessionId },
   hostAddress: () => Server(),
   admission: obj({}),
@@ -200,7 +201,7 @@ export const Claim = fixture.remote("claim", {
 
 // The isolated operator fixture supplies this server-local authority.
 export const Authority = fixture.local("authority", {
-  version: 3,
+  version: 4,
   params: {},
   members: { check: method(obj(reference), Assignment) },
 });

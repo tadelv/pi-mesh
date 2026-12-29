@@ -231,3 +231,39 @@ produced no duplicate. Withdrawal denied another read; terminal stop passed.
 One cumulative worker start on each host, controller exits 0/0. Local log
 `h72/r1`. This tests an armed one-shot request, not unattended rearming,
 continuous connectivity, real human approval or production admission.
+
+## ADR 0081 — two automatic notices on one original worker
+
+Disposable Phobos and Artemis stock Roam servers, scripted providers, fresh
+identities, CA and pinned mTLS, multicast discovery, no forwarding. SSH
+staged and coordinated the test, including the independent operator grant;
+it did not carry the outcome read or delegation. The first handoff required
+a settled needs-input turn, actual idle main, accepted outbox receipt and
+no prior origin worker. Only then could the controller permit the separate
+ADR 0076 status input, without supplying any decision answer. The second
+checked offer used the same worker and a new exact completion permission.
+
+| Origin → destination | Destination decision | Second report committed by | Origin submissions | Recorded delivery |
+| --- | --- | --- | --- | --- |
+| Phobos → Artemis | `01a2bff3-118c-717b-ad0f-2ce2cd2663e9` | 1165 ms | `8`, `13` | accepted, accepted |
+| Artemis → Phobos | `01a2bff3-dfe2-7566-9107-de53b204f43b` | 1110 ms | `8`, `13` | accepted, unknown |
+
+Times are elapsed on the destination from the local progress barrier. Both
+runs verified two ordered settled input/answer pairs and different notice
+IDs. In the reverse trial the controller dropped the second local receipt
+**after** actual placement. The read-only outbox audit found no accepted ID
+for that notice. Replay and both Roam restarts produced no third handoff or
+worker; the destination stayed asleep, read access was withdrawn and the
+fixture stopped. Both controllers exited 0 in each trial.
+
+**The deadline matters.** An initial trial failed after the first delivery
+(progress false, both controllers exited 1; cause not instrumented). A fresh
+timed trial with a separate handshake per read observed 2274 ms to approval.
+Reusing the original authenticated peer within its discovery lifetime, as
+in the loopback test, still required fresh matching discovery and signed mTLS
+for each read. Even then a separate Phobos-origin trial took 2724 ms to
+approval. Both measured late trials retained revision 1, no replacement
+handoff on reconciliation, stop and exits 0/0. Neither is counted as a
+second delivery. No widening the two-second window, resending an uncertain
+operation or retrying any attempt. These are explicitly triggered watches,
+not autonomous scheduling, a latency guarantee or actual human approval.

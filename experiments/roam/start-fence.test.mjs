@@ -178,6 +178,18 @@ for (const terminal of [true, false])
             /Attempt not permitted/,
           );
           const receipt = won[0].value;
+          await assert.rejects(
+            placement.completeNotice(
+              {
+                ...input,
+                submission: receipt.submissionId,
+                requestId: randomUUID(),
+              },
+              ctx,
+            ),
+            /Not a ready test origin/,
+            "ordinary continuation cannot receive a second notice",
+          );
           assert.equal(receipt.session, session);
           assert.equal(receipt.conversation, conversation);
           assert.equal(receipt.requestId, `mesh.fence-fixture:${ref.attempt}`);

@@ -814,3 +814,21 @@ continuation permission checks yielded `accepted` instead of `bound` or
 `not-reserved`. The 111-case ordinary suite passed before the additional
 short-budget case. See also the [two physical runs](roam-m7-physical.md#adr-0085--one-start-on-each-mac).
 The 16 focused cases passed including a 3 s budget with the real destination withholding its receipt for 4 s: uncertain, no observation and no replay.
+
+## ADR 0086 — Native owner start decision
+
+Eight authenticated client cases: yes, no, decline, cancel, expiry, loss of
+privacy, server replacement and execution permission denied. A Viewer could
+not answer. Duplicate and expired answers rejected; a valid answer after
+restart did not revive the watcher. All non-affirmative or ineligible cases
+made zero requests with zero starts. Reversing the affirmative text check
+failed “only a current exact owner start decision admits dispatch”. The first
+probe incorrectly called `get` on a plain cancellation context, so even yes
+failed; the corrected watch runs under the actual server root. An unanswered
+browser probe expired without execution.
+
+With `ROAM_MODULES` and `CHROMIUM_BIN` set, run
+`bash experiments/roam/test-delegation.sh --inbox` for the separate
+Chromium test. It passed, as did [the physical trial](roam-m7-physical.md#adr-0086--native-owner-inbox-on-phobos-assignment-on-artemis).
+This tests a real owner answer path for a fixed isolated **start**, not
+standing approval, a real model or an answer to a later worker question.

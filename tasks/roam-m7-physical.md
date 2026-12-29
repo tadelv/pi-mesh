@@ -288,3 +288,17 @@ could not send again. No additional worker start, destination asleep,
 explicit terminal cleanup, both process pairs exited 0. Logs `h85/decision.log`
 and `h85/complete.log`. No decision was answered, no real model inference,
 no general scheduler. These runs precede the optional shorter test deadline.
+
+## ADR 0086 — Native owner Inbox on Phobos, assignment on Artemis
+
+In `h86/native.log` Chromium signed into the **disposable** Phobos test
+server as its owner, opened Coding → Inbox, located request
+`01a2c09f-7f41-722b-b6d1-465f711fa7bf`, checked the attempt identity,
+selected “Start this isolated attempt once” and submitted. This was browser
+automation, **not Vid answering**. No controller call to start the attempt.
+
+Artemis witnessed exactly one dispatch for attempt
+`01a2c09f-78ad-722b-b6d1-461c3c4a5e45`, submission `8`, one wait and three
+reads over pinned mTLS. The private owner snapshot showed `input-required`
+and `accepted`; one fixed notice settled, not an answer to that request.
+Both restarted, spent claim refused, no additional start, both exited 0.

@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/* global AbortController, URL */
+/* global AbortController, URL, process */
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { owner } from "@earendil-works/pi-roam/v1/testing";
-import { BACKGROUND_CONTEXT as c } from "@earendil-works/pi-roam/v1";
+import {
+  inboxIntent,
+  startChoice,
+  refuseChoice,
+} from "./fence-fixture/inbox.mjs";
+import { owner, person } from "@earendil-works/pi-roam/v1/testing";
+import {
+  BACKGROUND_CONTEXT as c,
+  Request,
+  RequestInbox,
+} from "@earendil-works/pi-roam/v1";
 import { MeshOverseer } from "./packaged/own.ts";
 import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
 import { makeHost } from "./fence-fixture/host.mjs";
@@ -16,6 +25,15 @@ import { listenTrial } from "./fence-fixture/transport.mjs";
 import { assignment, stagedIntent } from "./fence-fixture/intent.mjs";
 
 for (const mode of [
+  ...(process.env.M7_INBOX_UI === "1" ? ["inbox browser"] : []),
+  "inbox yes",
+  "inbox no",
+  "inbox decline",
+  "inbox cancel",
+  "inbox expiry",
+  "inbox private",
+  "inbox restart",
+  "inbox denied",
   "completed",
   "input-required",
   "failed",
@@ -34,8 +52,8 @@ for (const mode of [
   "superseded",
 ])
   test(
-    `ADR 0085 unattended staged intent: ${mode}`,
-    { timeout: 25000 },
+    `${mode.startsWith("inbox ") ? "ADR 0086" : "ADR 0085 unattended staged intent:"} ${mode}`,
+    { timeout: mode === "inbox browser" ? 80000 : 25000 },
     async (t) => {
       const caller = randomUUID(),
         peerId = randomUUID();
@@ -122,7 +140,7 @@ for (const mode of [
         },
       });
       const permissions = {
-        execute: () => mode !== "execution denied",
+        execute: () => mode !== "execution denied" && mode !== "inbox denied",
         observe: () => mode !== "observation denied",
         continue: () => allowed,
       };
@@ -150,10 +168,115 @@ for (const mode of [
             async () => true,
           ),
         );
-      coordinator = open();
-      const run = () => coordinator.start(cancel.signal);
+      const inbox = mode.startsWith("inbox ");
+      coordinator = inbox
+        ? await inboxIntent(
+            origin,
+            attempt,
+            caller,
+            link,
+            permissions,
+            cancel.signal,
+            mode === "inbox expiry" ? 1500 : undefined,
+          )
+        : open();
+      const run = () =>
+        inbox ? coordinator.done : coordinator.start(cancel.signal);
       assert.deepEqual(origin.starts, []);
       assert.deepEqual(dest.host.starts, []);
+      if (inbox) {
+        const client = await origin.server.client(
+          await owner(origin.server, c),
+          c,
+        );
+        const { request } = coordinator;
+        const rows = await client.root(
+          async (ctx) =>
+            (await ctx.get(RequestInbox, {})).actionablePage(
+              { limit: 10 },
+              ctx,
+            ),
+          c,
+        );
+        assert.deepEqual(
+          rows.rows.map((row) => row.request),
+          [request],
+        );
+        assert.ok(JSON.stringify(rows).includes(attempt.attemptId));
+        const answer = (as, text) =>
+          as.root(
+            async (ctx) =>
+              (await ctx.get(Request, { request })).answer(
+                { answer: { text } },
+                ctx,
+              ),
+            c,
+          );
+        if (mode === "inbox private" || mode === "inbox yes") {
+          const other = await person(
+            origin.server,
+            {
+              name: "Not the owner",
+              in: [mode === "inbox private" ? session : origin.project],
+              role: "viewer",
+            },
+            c,
+          );
+          await assert.rejects(
+            answer(await origin.server.client(other, c), startChoice),
+            { code: "forbidden" },
+            "viewer cannot answer the owner request",
+          );
+        }
+        assert.deepEqual(counts, { dispatch: 0, wait: 0, read: 0 });
+        if (mode === "inbox browser") {
+          await (
+            await import("./fence-fixture/inbox-browser.mjs")
+          ).choose(origin, request, attempt.attemptId);
+        } else if (mode === "inbox restart") {
+          await origin.restart();
+          await answer(
+            await origin.server.client(await owner(origin.server, c), c),
+            startChoice,
+          );
+        } else if (mode === "inbox decline")
+          await client.root(
+            async (ctx) =>
+              (await ctx.get(Request, { request })).decline({}, ctx),
+            c,
+          );
+        else if (mode !== "inbox expiry") {
+          if (mode === "inbox cancel") cancel.abort();
+          await answer(
+            client,
+            mode === "inbox no" ? refuseChoice : startChoice,
+          );
+          await assert.rejects(
+            answer(client, startChoice),
+            { code: "invalid" },
+            "closed owner question rejects another answer",
+          );
+        }
+        if (!["inbox yes", "inbox browser"].includes(mode)) {
+          if (mode === "inbox expiry") {
+            await run();
+            await assert.rejects(
+              answer(client, startChoice),
+              { code: "invalid" },
+              "closed owner question rejects another answer",
+            );
+          }
+          assert.equal(
+            await run(),
+            "denied",
+            "only a current exact owner start decision admits dispatch",
+          );
+          assert.deepEqual(counts, { dispatch: 0, wait: 0, read: 0 });
+          assert.deepEqual(origin.starts, []);
+          assert.deepEqual(dest.host.starts, []);
+          return;
+        }
+      }
       // No approval, input, wait, observation or reconciliation calls from the
       // controller after this point. Only the coordinator drives the operation.
       if (

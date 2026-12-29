@@ -181,3 +181,18 @@ Attended run: origin `01a2c158-ac32-765c-aa16-63c883201c71`, attempt
 `01a2c158-c61c-765c-aa16-641baf224de3` as of 10:29 UTC. No placement at
 staging. Both temporary controller jobs are one-shot and non-persistent;
 include their scoped trial material in withdrawal. Never reload to retry.
+
+**Attended result, 2026-12-29 (UTC):** Phobos recorded Start at 10:33:23
+and bound Artemis submission 8 at 10:33:24. Gemma declared decision
+`01a2c15c-d70c-7433-9294-5a720dcfe081`; the Artemis owner approved release
+in request `01a2c15c-d721-719d-971e-6b594686fe95`. At 10:37:26 the Phobos
+outbox showed one accepted continuation (submission 9, same decision),
+matching the operator receipt. Vid confirmed the already-open desktop
+conversation appeared without refreshing. No retry or manual recovery.
+
+**Early-open defect remains:** at 10:34:52 opening that same conversation
+produced three `resolve_failed` events from the trial worker start guard.
+The UI showed a loading shimmer until the scheduled continuation admitted
+the worker. Automatic display passed; readable waiting state did not.
+Future trials need a visible pending state without granting a worker start
+on navigation, including when no continuation will arrive.

@@ -351,3 +351,25 @@ literal HTML and a line break, matched the committed text in order.
   of that hold. No automatic capture, recovery of pins, cross-host copy,
   historical backfill or deployment to either signed-in site. This is not
   a fix for native Coding or a production retention policy.
+
+## ADR 0099 — automatic capture milestone, 29 Dec 2026
+
+`f697db1` supersedes ADR 0098's manual snapshot step for a fresh opted-in
+private test session. [Decision](../docs/adr/0099-opt-in-automatic-text.md).
+`bash experiments/roam/test-reading.sh` passed independently on Phobos
+and Artemis (2/2 each, stock 1.12.0, separate disposable installations).
+
+- One ordinary worker start. Two answered turns automatically published
+  distinct local snapshots; a third turn committed after withdrawal but
+  did not change the saved text. Browser principals could not use the feed.
+  Removing publication and ignoring withdrawal in separate scratch runs
+  each failed the corresponding assertion by name.
+- Desktop Chromium after eviction and separately signed-in phone-sized
+  Chromium after restart read the same first two exchanges on each Mac,
+  without a single start request. A native worker read still triggered the
+  spent guard. No real user conversations were captured or synchronized.
+- This closes the isolated capture experiment only. The operator still
+  selects the disposable session up front and retains its pin. No production
+  retention, unattended deployment or M8 promotion. Native Coding's worker
+  dependency on navigation is distinct from the owner-deferred ADR 0082
+  recovery-after-Apply issue; neither gate has been relaxed.

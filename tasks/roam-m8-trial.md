@@ -120,3 +120,18 @@ That is a provider setup observation, not a verified inference call. Both
 trial servers restrict outbound IP connections to loopback. Do not copy
 provider credentials, infer account failure, or change network policy based
 on the sign-in result. Keep the keyless local-model worker separate.
+
+## M8 Artemis — local provider
+
+The trial data directory initially had no `models.json`. The normal Ollama
+catalog was reachable from the trial network profile, but that does not
+populate Roam's picker. Staged `ollama-m8` only in the temporary Artemis
+data directory. Stock `config check` reported applied/kept, without restart.
+A separate local-only Ollama process (`net.tadel.m8trial.ollama`, loopback
+49438) uses a private copy-on-write clone of the verified Gemma 4 12B
+manifest and weights, cloud disabled, no pulls. The normal daemon was not
+changed. From the trial's network profile, one fixed `/v1/chat/completions`
+probe returned exactly `READY` and stopped. This checks the endpoint, not
+a Roam session or delegation. No Mesh approval follows from selecting it.
+Include the temporary Ollama job, its model files and trial-only provider
+configuration in withdrawal; do not touch the ordinary Ollama installation.

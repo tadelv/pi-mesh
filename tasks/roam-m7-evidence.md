@@ -673,3 +673,16 @@ opening the source allowance or opening the owner roots each failed its
 named policy assertion. The test trusts the user as the administrator and
 uses a synthetic model. It does not test OS permissions or prove that a
 valid named operator artifact enforces the intended policy.
+
+## M7.6 — recorded attention without live inference
+
+The owner pane summarizes only the visible page of authorized attempts.
+Packaged Chromium checked five input requests including a superseded one,
+one historical review and three unconfirmed deliveries (uncertain dispatch,
+reserved and unknown). The same page showed the exact decision IDs and
+suppressed, notification-only, accepted-input-only and do-not-retry labels
+without opening the assignments. The next attempt page showed zero in all
+three categories, independently of notification paging. Phone width, hidden
+page clearing and withdrawal behavior remained covered. Excluding reserved
+follow-ups failed the specific unconfirmed delivery count assertion. No
+new query, action, permission, browser write or remote observation.

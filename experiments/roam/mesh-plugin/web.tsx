@@ -307,6 +307,35 @@ type Report = {
     warnings: string[];
   }[];
 };
+function RecordedAttention({ rows }: { rows: Report["attempts"] }) {
+  const decisions = rows.filter(
+    (row) => row.outcome === "input-required",
+  ).length;
+  const reviews = rows.filter((row) => row.review && !row.outcome).length;
+  const uncertain = rows.filter(
+    (row) =>
+      row.dispatch === "uncertain" ||
+      row.delivery === "reserved" ||
+      row.delivery === "unknown",
+  ).length;
+  return (
+    <section aria-label="Recorded attention">
+      <strong>This attempt page · recorded, not live</strong>
+      <p>
+        Input requests: {decisions} · Review markers: {reviews} · Unconfirmed
+        deliveries: {uncertain}
+      </p>
+      {decisions > 0 && (
+        <p>
+          These are not live approvals. An accepted follow-up does not mean a
+          decision was answered.
+        </p>
+      )}
+      {uncertain > 0 && <p>Do not retry unconfirmed deliveries.</p>}
+    </section>
+  );
+}
+
 type RemoteStatus = {
   peer: string;
   available: boolean;
@@ -552,10 +581,9 @@ function OverseerView({ session }: { session: SessionId }) {
           <output>{sharing}</output>
           <section aria-label="Recorded delegations">
             <h4>Delegations · conversation {snapshot.local.main}</h4>
-            <p>
-              Recorded here, not a live check. Worker activity does not
-              establish an outcome.
-            </p>
+            {snapshot.local.attempts.length > 0 && (
+              <RecordedAttention rows={snapshot.local.attempts} />
+            )}
             {snapshot.local.notifications.length > 0 && (
               <details>
                 <summary>
@@ -596,6 +624,18 @@ function OverseerView({ session }: { session: SessionId }) {
                       : row.dispatch)}{" "}
                   · {row.peer}{" "}
                   {row.dispatch === "uncertain" && "· Do not retry"}
+                  {row.decision && (
+                    <>
+                      <br />
+                      Decision <bdi>{row.decision}</bdi>
+                    </>
+                  )}
+                  {row.delivery && (
+                    <>
+                      <br />
+                      Follow-up: {deliveryLabel(row.delivery)}
+                    </>
+                  )}
                 </summary>
                 <p>
                   Assignment: <bdi>{row.assignment}</bdi>
@@ -624,17 +664,7 @@ function OverseerView({ session }: { session: SessionId }) {
                 {row.revision !== undefined && (
                   <p>
                     Recorded revision {row.revision} · not a live check
-                    {row.decision && (
-                      <>
-                        <br />
-                        Decision {row.decision}
-                      </>
-                    )}
-                    <br />
-                    Follow-up:{" "}
-                    {row.delivery
-                      ? deliveryLabel(row.delivery)
-                      : "no recorded delivery"}
+                    {!row.delivery && " · no recorded delivery"}
                   </p>
                 )}
                 {row.dispatch === "uncertain" && (

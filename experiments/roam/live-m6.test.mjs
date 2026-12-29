@@ -526,6 +526,13 @@ async function browserLink(source, remote, history) {
       observations?.textContent.includes('run state not shared') && !observations.querySelector('a');
     })()`),
     );
+    await untilClause(
+      "recorded attention counts unconfirmed dispatch, unknown delivery and reserved delivery on the current page",
+      () =>
+        page.evaluate(
+          `document.querySelector('[aria-label="Recorded attention"]')?.innerText.includes('Unconfirmed deliveries: 3')`,
+        ),
+    );
     const inline = () =>
       page.evaluate(`(()=>{
       const rows=Array.from(${recorded}?.querySelectorAll('[data-mesh-attempt]')??[]);
@@ -533,6 +540,13 @@ async function browserLink(source, remote, history) {
       const original=find(${JSON.stringify(history.original)}),retry=find(${JSON.stringify(history.retry)});
       const review=find(${JSON.stringify(history.review)});
       if(!original||!retry||!review||!review.querySelector('summary')?.textContent.includes('Previously observed: needs review')||review.textContent.includes('Follow-up:')||rows.filter(row=>row.textContent.includes('Previously observed: needs review')).length!==1)return false;
+      const attention=${recorded}.querySelector('[aria-label="Recorded attention"]');
+      if(!attention?.innerText.includes('This attempt page · recorded, not live')||!attention.innerText.includes('Input requests: 5 · Review markers: 1 · Unconfirmed deliveries: 3')||!attention.innerText.includes('does not mean a decision was answered')||attention.scrollWidth>attention.clientWidth+1)return false;
+      if(!original.querySelector('summary').innerText.includes('Follow-up: suppressed')||!original.querySelector('summary').innerText.includes(${JSON.stringify(history.decision)}))return false;
+      for(const row of ${JSON.stringify(history.dispositions)}){
+        const card=find(row.attempt),heading=card?.querySelector('summary');
+        if(!heading||card.open||!heading.innerText.includes(row.decision)||!heading.innerText.includes('Follow-up: '+row.label))return false;
+      }
       original.open=true;retry.open=true;
       return original.innerText.includes(${JSON.stringify(history.decision)})&&original.innerText.includes('Follow-up: suppressed')&&original.innerText.includes('input-required')&&retry.innerText.includes('failed')&&retry.innerText.includes('Follow-up: pending')&&!retry.innerText.includes(${JSON.stringify(history.decision)});
     })()`);
@@ -551,7 +565,7 @@ async function browserLink(source, remote, history) {
       );
       await untilClause(`${label} changes just its own evidence page`, () =>
         page.evaluate(
-          `(()=>{const history=${recorded};return history?.querySelectorAll('[data-mesh-attempt]').length===${attempts}&&history.querySelectorAll('li').length===${notices}&&!history.querySelector('button,a')})()`,
+          `(()=>{const history=${recorded};return history?.querySelectorAll('[data-mesh-attempt]').length===${attempts}&&history.querySelectorAll('li').length===${notices}&&history.querySelector('[aria-label="Recorded attention"]')?.innerText.includes(${attempts === 50 ? "'Input requests: 5 · Review markers: 1 · Unconfirmed deliveries: 3'" : "'Input requests: 0 · Review markers: 0 · Unconfirmed deliveries: 0'"})&&!history.querySelector('button,a')})()`,
         ),
       );
     }
@@ -862,6 +876,7 @@ test(
         const marker = "Fixture" + randomUUID().repeat(6);
         const decision = randomUUID();
         let original, retry, review;
+        const dispositions = [];
         await source.roam.host.root(async (ctx) => {
           const store = attemptsForOrigin(ctx, async () => ({
             originSessionId: source.session,
@@ -884,6 +899,9 @@ test(
                     requestId: randomUUID(),
                     peerId: index === 1 ? b.peer.id : randomUUID(),
                     assignment: index === 1 ? marker : `Fixture ${index}`,
+                    ...(index === 4
+                      ? { continuation: "notification-only" }
+                      : {}),
                   });
             const ref = {
               delegationId: attempt.delegationId,
@@ -908,6 +926,64 @@ test(
             if (index === 3) {
               review = receipt;
               await store.recordReview({ ...receipt, state: "needs-review" });
+              continue;
+            }
+            if (index >= 4 && index <= 7) {
+              const decision = randomUUID();
+              const projection = {
+                ...receipt,
+                revision: 1,
+                outcome: { kind: "input-required", requestId: decision },
+              };
+              await store.reviseOutcome(projection);
+              const { requestId } = await store.currentNotification(ref);
+              if (index !== 4) {
+                const reserved = await store.reserveContinuation(
+                  requestId,
+                  projection,
+                  "ready",
+                );
+                assert.ok(reserved);
+                if (index !== 7) {
+                  assert.ok(
+                    await store.recheckContinuation(
+                      reserved,
+                      projection,
+                      "ready",
+                    ),
+                  );
+                  if (index === 5)
+                    await store.recordContinuationUnknown(reserved);
+                  else
+                    await store.recordContinuationAccepted({
+                      originSessionId: source.session,
+                      conversationId: main,
+                      ...ref,
+                      requestId,
+                      submissionId: "123",
+                    });
+                }
+              }
+              const expected = [
+                "notification-only",
+                "unknown",
+                "accepted",
+                "reserved",
+              ][index - 4];
+              assert.equal(
+                (await store.currentNotification(ref)).state,
+                expected,
+              );
+              dispositions.push({
+                attempt: attempt.attemptId,
+                decision,
+                label: [
+                  "notification-only",
+                  "unknown · do not retry",
+                  "accepted (input only)",
+                  "reserved · do not retry",
+                ][index - 4],
+              });
               continue;
             }
             if (index === 2) retry = receipt;
@@ -1008,6 +1084,7 @@ test(
           original: original.attemptId,
           retry: retry.attemptId,
           review: review.attemptId,
+          dispositions,
           delegation: unmatched.delegation,
           participate: async (enabled) =>
             assert.equal(

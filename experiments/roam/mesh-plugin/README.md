@@ -81,3 +81,10 @@ normal answer without a report and released that fact to the origin. It is
 not a current observation, nor proof of success or failure. It never prompts
 the agent. A later explicit outcome takes precedence. The pane reads only
 local history; it does not request new evidence or renew access.
+
+The recorded attention counts cover the visible **attempt page**, not the
+notification page, pending approvals or current worker state. Input requests
+can include superseded attempts. Unconfirmed delivery covers uncertain
+dispatch and reserved or unknown follow-ups. A row can contribute to more
+than one count. Decision IDs and recorded follow-up dispositions are visible
+without expanding the assignment. An accepted follow-up is not an answer.

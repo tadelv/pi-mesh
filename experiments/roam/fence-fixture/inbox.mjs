@@ -145,6 +145,34 @@ export async function inboxStop(
   allowStop,
   cancel,
 ) {
+  return turnQuestion(origin, caller, link, accepted, allowStop, cancel, false);
+}
+
+export const steerChoice = "Send the fixed correction once";
+export const skipSteer = "Do not steer";
+const offered = new WeakSet();
+export async function inboxSteer(
+  origin,
+  caller,
+  link,
+  accepted,
+  allowSteer,
+  cancel,
+) {
+  // One disposable origin per task. Claim before the first asynchronous check.
+  if (offered.has(origin.server)) throw Error("Steer offer spent");
+  offered.add(origin.server);
+  return turnQuestion(origin, caller, link, accepted, allowSteer, cancel, true);
+}
+async function turnQuestion(
+  origin,
+  caller,
+  link,
+  accepted,
+  allowed,
+  cancel,
+  steer,
+) {
   const { session, conversation, server } = origin;
   const { peer, options } = link;
   const peerId = peer.id;
@@ -153,6 +181,10 @@ export async function inboxStop(
   const pinned = () =>
     origin.server === server &&
     !cancel.aborted &&
+    origin.session === session &&
+    origin.conversation === conversation &&
+    link.peer === peer &&
+    link.options === options &&
     peer.transport === "roam-tls" &&
     peer.id === peerId &&
     caller !== peerId &&
@@ -176,39 +208,50 @@ export async function inboxStop(
         row.peerId !== peerId ||
         row.binding?.jobId !== undefined ||
         row.binding?.sessionId !== session_id ||
-        row.binding?.submissionId !== submission_id ||
-        row.outcome?.outcome.kind !== "completed"
+        row.binding?.submissionId !== submission_id
       )
         return;
-      return row.outcome.revision;
+      if (steer) return row.outcome === undefined ? "bound" : undefined;
+      if (row.outcome?.outcome.kind === "completed")
+        return row.outcome.revision;
     });
   const revision = await read();
-  if (!revision || !pinned() || allowStop() !== true)
-    throw Error("No eligible completed binding");
+  if (!revision || !pinned() || allowed() !== true)
+    throw Error(
+      steer ? "No eligible steer binding" : "No eligible completed binding",
+    );
+  const target = `From ${caller}, session ${session}, main ${conversation}. Destination ${peerId}, session ${session_id}, submission ${submission_id}. Delegation ${delegation_id}, attempt ${attempt_id}.`;
+  const skill = steer ? "roam.steer" : "roam.stop";
   return askOnce(
     origin,
     cancel,
-    60000,
-    `Irreversible terminal stop after completion. From ${caller}, session ${session}, main ${conversation}. Destination ${peerId}, session ${session_id}, submission ${submission_id}. Delegation ${delegation_id}, attempt ${attempt_id}. The worker will be stopped and this attempt cannot resume.`,
-    stopChoice,
-    keepChoice,
+    steer ? 30000 : 60000,
+    steer
+      ? `Send “Apply the isolated correction.” only to the original held turn. No replacement turn or retry. ${target}`
+      : `Irreversible terminal stop after completion. ${target} The worker will be stopped and this attempt cannot resume.`,
+    steer ? steerChoice : stopChoice,
+    steer ? skipSteer : keepChoice,
     async (current) => {
-      if (
-        !current() ||
-        (await read()) !== revision ||
-        allowStop() !== true ||
-        !pinned() ||
-        !current()
-      )
+      try {
+        if (
+          !current() ||
+          (await read()) !== revision ||
+          allowed() !== true ||
+          !pinned() ||
+          !current()
+        )
+          return "denied";
+      } catch {
         return "denied";
+      }
       try {
         const response = await agent.sendSkill(
           peer,
-          "roam.stop",
+          skill,
           { ...receipt },
           options,
         );
-        return controlReceipt(response, receipt, "roam.stop").state;
+        return controlReceipt(response, receipt, skill).state;
       } catch {
         return "unknown";
       }

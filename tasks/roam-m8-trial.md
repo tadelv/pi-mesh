@@ -275,3 +275,27 @@ PID reported no workers and the attempt still had one accepted row for
 submission 8. This passes attended receipt visibility, not native Coding
 reopen. The no-start-request assertion comes from the headless test, not
 from the point-in-time worker count.
+
+## ADR 0096 — steering rehearsal with an automated owner
+
+[Held-turn steering](../docs/adr/0096-inbox-held-steering.md), 2026-12-29:
+Phobos headless Chromium answered a native Inbox question on a disposable
+stock server. A fresh swarm and mTLS binding reached a separate disposable
+Artemis server over LAN discovery. Neither signed-in M8 installation took
+part. Origin `01a2c1b3-ef60-7063-86ee-3250ab0f8e31`, attempt
+`01a2c1b3-ef70-7063-86ee-327fbe735d5d`, destination
+`01a2c1b3-f188-74df-a452-4b050029644d`, original submission 8, question
+`01a2c1b3-f781-7063-86ee-32d7a71259c2`. The operator observed the held tool
+and separately permitted one steer. The authenticated result was `steered`.
+PID 44757 before and after; one start, one correction, two inputs sharing
+one final answer, zero queued inputs. No work report or origin start.
+Both controllers exited 0. Scripted model, not Gemma or an attended steer.
+
+With the stock modules and headless shell set as above, run
+`bash experiments/roam/test-delegation.sh --inbox` in a built checkout.
+Five browser cases passed, including steer approval and refusal with the
+correction and target visible. Seven focused steering cases and six stop
+regressions passed. Withdrawing local permission before the answer sent
+nothing; revoking destination permission preserved the held turn. A lost
+receipt stayed unknown without another send. Removing the last local
+permission check in scratch failed the named withdrawal assertion.

@@ -12,6 +12,7 @@ export async function choose(
   request,
   attempt,
   affirmative = startChoice,
+  expected = [],
 ) {
   const source = {
     roam: host.server,
@@ -50,6 +51,13 @@ export async function choose(
       `document.querySelector('[data-coding-inbox-detail="${request}"]')?.textContent.includes('${attempt}')`,
     );
     const detail = `[data-coding-inbox-detail="${request}"]`;
+    if (expected.length) {
+      const shown = await page.evaluate(
+        `document.querySelector('${detail}').innerText`,
+      );
+      for (const field of expected)
+        assert.ok(shown.includes(field), `Inbox must show ${field}`);
+    }
     if (typeof affirmative === "boolean") {
       const answer = affirmative ? "Yes" : "No";
       assert.equal(

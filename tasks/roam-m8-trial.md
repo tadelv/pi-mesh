@@ -196,3 +196,22 @@ The UI showed a loading shimmer until the scheduled continuation admitted
 the worker. Automatic display passed; readable waiting state did not.
 Future trials need a visible pending state without granting a worker start
 on navigation, including when no continuation will arrive.
+
+## ADR 0094 — restart rehearsal (not attended)
+
+[Separate Start and read phases](../docs/adr/0094-attended-restart.md)
+passed a two-Mac rehearsal on separate stock servers with automated owners.
+The original Phobos operator exited after binding, the disposable origin
+was stopped, then a different process reopened the origin while the Artemis
+question was pending. Attempt `01a2c164-eb89-73bf-908d-f0540c35baa8`,
+reopened at +12,944 ms, scratch-only 42 s sample, one accepted notice for
+`01a2c165-29ce-735a-b27d-2bca2b420085`. Three reads, two isolated Gemma
+POSTs, private listener closed. The first harness rejected its own reader
+role; a separate preflight encountered the occupied model port. Neither
+was resumed. Thirteen focused tests passed. Removing the stop-marker check
+failed “stopped origin must not connect to a cold reader”.
+
+The attended variant must additionally witness the same open phone request
+before, during and after stopping only the temporary origin. The supervisor
+uses SSH to observe that request and provisions the fresh reader; this is
+not unattended recovery or a pass on the no-operator requirement.

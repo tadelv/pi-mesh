@@ -2,14 +2,14 @@
 /* global URL */
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-export async function stage(dir, target, role) {
+export async function stage(dir, target, role, split = false) {
   if (!["origin", "destination"].includes(role) || !target.startsWith("/"))
     throw Error("Missing target");
   await mkdir(dir, { mode: 0o700 });
   const put = (name, data) =>
     writeFile(join(dir, name), data, { flag: "wx", mode: 0o600 });
   const info = {
-    name: "mesh.attended",
+    name: split ? "mesh.restart" : "mesh.attended",
     title: "M8 attended trial",
     description: "One scoped, fixed M8 trial.",
     version: "0.0.1",
@@ -38,12 +38,12 @@ export async function stage(dir, target, role) {
   );
   await put(
     "target.ts",
-    `// SPDX-License-Identifier: GPL-3.0-or-later\nexport const target:string=${JSON.stringify(target)};\n`,
+    `// SPDX-License-Identifier: GPL-3.0-or-later\nexport const target:string=${JSON.stringify(target)};export const split:boolean=${split};\n`,
   );
   await put(
     "plugin.ts",
     `// SPDX-License-Identifier: GPL-3.0-or-later
-import {plugin} from "@earendil-works/pi-roam/v1";export const meshPlugin=plugin("mesh.attended");`,
+import {plugin} from "@earendil-works/pi-roam/v1";export const meshPlugin=plugin("${info.name}");`,
   );
   for (const source of [
     "channel",
@@ -71,6 +71,7 @@ import {plugin} from "@earendil-works/pi-roam/v1";export const meshPlugin=plugin
           ? "server"
           : source.split("/").at(-1)) + ".ts",
       raw
+        .replaceAll("mesh.attended", info.name)
         .replaceAll("./contract.ts", "./private.ts")
         .replaceAll("../mesh-plugin/", "./")
         .replaceAll("../fence-fixture/", "./"),

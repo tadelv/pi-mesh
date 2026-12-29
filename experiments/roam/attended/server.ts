@@ -82,7 +82,11 @@ import {
 } from "@earendil-works/pi-roam/v1/sessions";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { split } from "./target.ts";
+import { hrtime } from "node:process";
+import { join } from "node:path";
+import { writeFile, readFile, realpath } from "node:fs/promises";
 import { Check, Notice, notice } from "./contract.ts";
 import { endpoint } from "./endpoint.ts";
 import { ask } from "./decision.ts";
@@ -93,6 +97,7 @@ import {
 } from "../mesh-plugin/attempts.ts";
 import { reconcile } from "../fence-fixture/reconcile.ts";
 function attach(host: Parameters<typeof serveAttemptStore>[0]) {
+  let stopPath: string | undefined;
   let target: SessionId | undefined,
     stopped = false,
     permit = false;
@@ -146,7 +151,10 @@ function attach(host: Parameters<typeof serveAttemptStore>[0]) {
         return inner.start(address, context);
       },
       stop(session) {
-        if (target && session === target) stopped = true;
+        if (target && session === target && !stopped) {
+          stopped = true;
+          if (stopPath) writeFileSync(stopPath, "stopped", { mode: 0o600 });
+        }
         return inner.stop(session);
       },
       retry: inner.retry.bind(inner),
@@ -162,11 +170,12 @@ function attach(host: Parameters<typeof serveAttemptStore>[0]) {
         const timer = setTimeout(() => {
           const rt = runtime.value;
           void endpoint(rt, "origin", control.signal, async (link, cfg) => {
+            if (split) stopPath = join(cfg.dir, "stopped");
             const folder = (await realpath(cfg.folder)) as FolderPath;
             requireTrial(folder === cfg.folder);
             const root = rt.host;
-            const { session, project, provider, machine, person } =
-              await root.root(
+            const create = () =>
+              root.root(
                 async (ctx) => {
                   const things = await ctx.get(Things, {});
                   const person = await things.owner({}, ctx);
@@ -210,7 +219,9 @@ function attach(host: Parameters<typeof serveAttemptStore>[0]) {
                         SessionWorkspace,
                         {
                           workspace: project,
-                          name: "M8 · Artemis decision",
+                          name: split
+                            ? "M8 · Restart decision"
+                            : "M8 · Artemis decision",
                           by: { kind: "plugin", plugin: trial.name },
                           input: {
                             shared: false,
@@ -238,6 +249,29 @@ function attach(host: Parameters<typeof serveAttemptStore>[0]) {
                 },
                 withAbortSignal(link.signal, c),
               );
+            const pinPath = join(cfg.dir, "pins.json");
+            type Pins = Awaited<ReturnType<typeof create>> & {
+              main: string;
+              peer: string;
+              id: string;
+              run: string;
+              delegationId: string;
+              attemptId: string;
+              at: number;
+            };
+            const pins: Pins | undefined = cfg.cold
+              ? JSON.parse(await readFile(pinPath, "utf8"))
+              : undefined;
+            requireTrial(
+              !cfg.cold ||
+                (pins &&
+                  pins.run === cfg.run &&
+                  pins.id === cfg.id &&
+                  pins.peer === cfg.peer),
+            );
+            const { session, project, provider, machine, person } =
+              pins ?? (await create());
+            target = session;
             const verify = async (idle = true) =>
               root.root(
                 async (ctx) => {
@@ -331,51 +365,130 @@ function attach(host: Parameters<typeof serveAttemptStore>[0]) {
                   c,
                 ),
               );
-            const { attempt } = await use((store) =>
-              store.create({
-                requestId: randomUUID(),
+            const clock = () => Number(hrtime.bigint() / 1000000n);
+            if (!pins) {
+              const { attempt } = await use((store) =>
+                store.create({
+                  requestId: randomUUID(),
+                  peerId: cfg.peer,
+                  assignment: "Report the isolated test decision.",
+                }),
+              );
+              const { delegationId, attemptId } = attempt;
+              const ref = { delegationId, attemptId };
+              link.send(delegationId, attemptId, session);
+              const [armed, remote] = await link.receive(2, 240000);
+              uuid(remote);
+              requireTrial(armed === attemptId);
+              const request = await ask(
+                rt,
+                link,
+                `Phobos → Artemis · Start one private Gemma 4 missing-value test? Approve status sharing separately in the Artemis Inbox on your phone. One check four minutes after acceptance; one automatic notice here if approved. No tools except the fixed report. Origin ${session}, main ${main}, peer ${cfg.peer}, destination ${remote}, delegation ${delegationId}, attempt ${attemptId}.`,
+                "Start one Artemis test",
+                1200000,
+                session,
+              );
+              requireTrial(
+                (await use((store) => store.claimDispatch(ref))) &&
+                  (await verify()) === main &&
+                  !stopped,
+              );
+              link.send("dispatch", attemptId, request);
+              const [bound, sub] = await link.receive(2, 12000);
+              requireTrial(
+                bound === remote &&
+                  sub &&
+                  /^[1-9][0-9]*$/.test(sub) &&
+                  Number.isSafeInteger(Number(sub)),
+              );
+              const accepted = {
+                ...ref,
                 peerId: cfg.peer,
-                assignment: "Report the isolated test decision.",
-              }),
+                sessionId: remote,
+                submissionId: sub,
+              };
+              await use((store) => store.bind(accepted));
+              if (split) {
+                requireTrial(
+                  !stopped && !started && !rt.currentWorker(session),
+                );
+                await writeFile(
+                  pinPath,
+                  JSON.stringify({
+                    session,
+                    project,
+                    provider,
+                    machine,
+                    person,
+                    main,
+                    peer: cfg.peer,
+                    id: cfg.id,
+                    run: cfg.run,
+                    ...ref,
+                    at: clock(),
+                  }),
+                  { flag: "wx", mode: 0o600 },
+                );
+                link.send("bound", attemptId);
+                await link.expect(6000, "park", attemptId);
+                return;
+              }
+            }
+            const page = await use((store) => store.list());
+            const row = page.rows[0];
+            requireTrial(
+              row &&
+                page.rows.length === 1 &&
+                !page.next &&
+                row.peerId === cfg.peer &&
+                row.dispatch === "bound" &&
+                row.binding &&
+                !row.outcome &&
+                !(await use((store) =>
+                  store.currentNotification({
+                    delegationId: row.delegationId,
+                    attemptId: row.attemptId,
+                  }),
+                )),
             );
-            const { delegationId, attemptId } = attempt;
+            const { delegationId, attemptId } = row;
             const ref = { delegationId, attemptId };
-            link.send(delegationId, attemptId, session);
-            const [armed, remote] = await link.receive(2, 240000);
-            uuid(remote);
-            requireTrial(armed === attemptId);
-            const request = await ask(
-              rt,
-              link,
-              `Phobos → Artemis · Start one private Gemma 4 missing-value test? Approve status sharing separately in the Artemis Inbox on your phone. One check four minutes after acceptance; one automatic notice here if approved. No tools except the fixed report. Origin ${session}, main ${main}, peer ${cfg.peer}, destination ${remote}, delegation ${delegationId}, attempt ${attemptId}.`,
-              "Start one Artemis test",
-              1200000,
-              session,
-            );
-            requireTrial(
-              (await use((store) => store.claimDispatch(ref))) &&
-                (await verify()) === main &&
-                !stopped,
-            );
-            link.send("dispatch", attemptId, request);
-            const [bound, sub] = await link.receive(2, 12000);
-            requireTrial(
-              bound === remote &&
-                sub &&
-                /^[1-9][0-9]*$/.test(sub) &&
-                Number.isSafeInteger(Number(sub)),
-            );
+            const { sessionId: remote, submissionId: sub } = row.binding;
             const binding = {
               ...ref,
               peerId: cfg.peer,
               sessionId: remote,
               submissionId: sub,
             };
-            await use((store) => store.bind(binding));
-            const due = performance.now() + 240000;
-            link.send("bound", attemptId);
-            await link.expect(255000, "sample", attemptId);
-            requireTrial(performance.now() >= due);
+            if (pins) {
+              requireTrial(
+                pins.main === main &&
+                  pins.delegationId === delegationId &&
+                  pins.attemptId === attemptId &&
+                  Number.isSafeInteger(pins.at) &&
+                  clock() >= pins.at &&
+                  clock() - pins.at < 240000 &&
+                  !rt.currentWorker(session),
+              );
+              link.send(
+                "readOnly",
+                delegationId,
+                attemptId,
+                session,
+                remote,
+                sub,
+                String(pins.at),
+              );
+              await link.expect(255000, "sample", attemptId);
+              requireTrial(
+                clock() - pins.at >= 240000 && clock() - pins.at < 250000,
+              );
+            } else {
+              const due = performance.now() + 240000;
+              link.send("bound", attemptId);
+              await link.expect(255000, "sample", attemptId);
+              requireTrial(performance.now() >= due);
+            }
             const deadline = performance.now() + 35000;
             const active = () =>
               !stopped && link.live() && performance.now() < deadline;

@@ -5,7 +5,12 @@ import { writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
-import { connectLocal, originate, destinationGate } from "./controller.mjs";
+import {
+  connectLocal,
+  recover,
+  originate,
+  destinationGate,
+} from "./controller.mjs";
 import { requireTrial as check, uuid } from "./channel.ts";
 const clean = [],
   after = (fn) => clean.push(fn);
@@ -17,11 +22,12 @@ const record = (name, value) =>
 async function run() {
   const agent = await import("./trial-agent.mjs");
   const signal = AbortSignal.timeout(1800000);
-  const { link, id, other, source } = await connectLocal(
+  const { link, phase, id, other, source } = await connectLocal(
     process.argv[2],
     signal,
     after,
   );
+  check(!phase || (source && ["park", "read"].includes(phase)));
   const swarmKey = await readFile("swarm");
   check(swarmKey.length === 32);
   const identity = { name: "m8-" + id.slice(0, 8), peerId: id };
@@ -117,6 +123,13 @@ async function run() {
     throw Error("Not staged");
   }
   async function call(skill, input) {
+    check(
+      phase === "read"
+        ? skill === "roam.outcome"
+        : phase === "park"
+          ? skill === "roam.delegate"
+          : true,
+    );
     const target = peer();
     check(target && link.live());
     check((await agent.handshake(target, options)) === other && link.live());
@@ -125,7 +138,8 @@ async function run() {
       ? agent.delegationAcceptance(value, input)
       : agent.verifiedOutcome(value, input);
   }
-  await originate(link, stage, call, record);
+  if (phase === "read") await recover(link, call, record);
+  else await originate(link, stage, call, record, phase === "park");
 }
 try {
   await run();

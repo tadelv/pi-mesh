@@ -26,18 +26,20 @@ import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { channel } from "./attended/channel.ts";
 import { destinationGate } from "./attended/controller.mjs";
 import { stage } from "./attended/stage.mjs";
-async function setup(t, role) {
+async function setup(t, role, split = false) {
   const dataDir = await realpath(await mkdtemp(resolve("trial-"))),
-    priv = join(dataDir, "m8-once"),
+    priv = join(dataDir, split ? "m8-split" : "m8-once"),
     dir = dataDir + "-plugin";
   await mkdir(priv, { mode: 0o700 });
   await mkdir(join(priv, "workspace"));
-  await stage(dir, dataDir, role);
+  await stage(dir, dataDir, role, split);
   const source = join(dir, "server.ts");
   const src = await readFile(source, "utf8");
   await writeFile(
     source,
-    src.replace("performance.now() + 240000", "performance.now() + 100"),
+    split
+      ? src.replaceAll("240000", "4000")
+      : src.replace("performance.now() + 240000", "performance.now() + 100"),
   );
   const cfg = {
     id: randomUUID(),
@@ -113,7 +115,48 @@ async function setup(t, role) {
     assert.deepEqual(await server.workers(c), {});
   }
 
-  return { link, choose, marked, server, questions, restart, runner };
+  async function reopen(mode) {
+    const dir = join(priv, "read");
+    await mkdir(dir, { mode: 0o700 });
+    const cold = {
+      ...cfg,
+      server: randomBytes(32).toString("hex"),
+      client: randomBytes(32).toString("hex"),
+    };
+    await writeFile(join(dir, "config.json"), JSON.stringify(cold));
+    if (mode === "changed") {
+      const path = join(priv, "pins.json");
+      const pins = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({ ...pins, main: randomUUID() }));
+    }
+    const accept = Promise.withResolvers();
+    let connected = false;
+    const socket = createServer((s) => {
+      connected = true;
+      if (mode === "stopped") s.destroy();
+      else accept.resolve(s);
+    });
+    socket.listen(join(dir, "trial.sock"));
+    t.after(() => socket.close());
+    server = await server.restart(c);
+    if (mode === "stopped") {
+      await marked("read/reserved");
+      await delay(200);
+      assert.equal(
+        connected,
+        false,
+        "stopped origin must not connect to a cold reader",
+      );
+      assert.deepEqual(await server.workers(c), {});
+      return;
+    }
+    const next = channel(await accept.promise, AbortSignal.timeout(12000));
+    t.after(() => next.close());
+    next.send(cold.server, cold.run);
+    await next.expect(2000, cold.client, cold.run);
+    return next;
+  }
+  return { link, choose, marked, server, questions, restart, runner, reopen };
 }
 for (const mode of [
   "accept",
@@ -293,3 +336,45 @@ test("ADR 0093 no grant until exact approval; revoke even during a read", async 
   assert.equal(reads, 1);
   await assert.rejects(running, { name: "AbortError" });
 });
+for (const mode of ["accept", "changed", "stopped"])
+  test("ADR 0094 bound restart " + mode, { timeout: 22000 }, async (t) => {
+    const { link, choose, marked, reopen, runner } = await setup(
+      t,
+      "origin",
+      true,
+    );
+    const [delegation, attempt, session] = await link.receive(3);
+    const remote = randomUUID();
+    link.send(attempt, remote);
+    const request = await choose("Start one Artemis test");
+    await link.expect(3000, "dispatch", attempt, request);
+    link.send(remote, "8");
+    await link.expect(3000, "bound", attempt);
+    link.send("park", attempt);
+    await marked("done");
+    link.close();
+    if (mode === "stopped") await (await runner()).stop(session);
+    const next = await reopen(mode);
+    if (mode === "stopped") return;
+    if (mode === "changed") {
+      await marked("read/unconfirmed");
+      await assert.rejects(next.receive(7, 500));
+      return;
+    }
+    const frame = await next.receive(7);
+    assert.deepEqual(
+      frame.slice(0, 6),
+      ["readOnly", delegation, attempt, session, remote, "8"],
+      "only the original bound tuple can be read",
+    );
+    await delay(4200);
+    next.send("sample", attempt);
+    const decision = randomUUID();
+    for (let i = 1; i <= 3; i++) {
+      await next.expect(3000, "read", attempt, String(i));
+      next.send(attempt, decision);
+    }
+    await next.expect(7000, "accepted", attempt);
+    next.send("done", attempt);
+    await marked("read/done");
+  });

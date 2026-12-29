@@ -3,6 +3,7 @@
 // One trial process beside each Roam. Operator supplies a fresh, private
 // working directory. No CLI switch, live Pi installation or listener reuse.
 import { createServer } from "node:net";
+import { hrtime } from "node:process";
 import { once } from "node:events";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -34,9 +35,15 @@ export async function connectLocal(dir, signal, after) {
   after(() => link.close());
   link.send(cfg.server, cfg.run);
   await link.expect(6000, cfg.client, cfg.run);
-  return { link, id: cfg.id, other: cfg.peer, source: cfg.role === "origin" };
+  return {
+    link,
+    phase: cfg.phase,
+    id: cfg.id,
+    other: cfg.peer,
+    source: cfg.role === "origin",
+  };
 }
-export async function originate(link, stage, call, record) {
+export async function originate(link, stage, call, record, park = false) {
   const [delegation_id, attempt_id, session] = await link.receive(3);
   uuid(delegation_id);
   uuid(attempt_id);
@@ -60,6 +67,45 @@ export async function originate(link, stage, call, record) {
   await link.expect(8000, "bound", attempt_id);
   const due = performance.now() + 240000;
   await record("bound", receipt);
+  if (park) {
+    link.send("park", attempt_id);
+    await delay(400);
+    return;
+  }
+  await finish(link, session, receipt, call, record, due);
+}
+export async function recover(link, call, record) {
+  const [
+    mode,
+    delegation_id,
+    attempt_id,
+    session,
+    session_id,
+    submission_id,
+    time,
+  ] = await link.receive(7);
+  for (const id of [delegation_id, attempt_id, session, session_id]) uuid(id);
+  const elapsed = Number(hrtime.bigint() / 1000000n) - Number(time);
+  check(
+    mode === "readOnly" &&
+      /^([1-9][0-9]*)$/.test(submission_id) &&
+      Number.isSafeInteger(elapsed) &&
+      elapsed >= 0 &&
+      elapsed < 240000,
+  );
+  const due = performance.now() + 240000 - elapsed + 5;
+  await record("reopened", { attempt_id, session, elapsed });
+  await finish(
+    link,
+    session,
+    { delegation_id, attempt_id, session_id, submission_id },
+    call,
+    record,
+    due,
+  );
+}
+async function finish(link, session, receipt, call, record, due) {
+  const { attempt_id } = receipt;
   while (performance.now() < due)
     await delay(Math.ceil(due - performance.now()), undefined, {
       signal: link.signal,

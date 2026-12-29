@@ -122,6 +122,11 @@ children and the Artemis Roam worker were left in place.
 Vid confirmed steering and approving the Artemis codec check from his
 iPhone over WireGuard without operator intervention. The result appeared
 on the phone without a reload. This passes the attended mobile workflow
-for the fixed check. The desktop conversation was not reopened to verify
-the result in this run. This is owner testimony, not a separate audit of
-the attempt, process or transcript. No full cutover or M9 retirement follows.
+for the fixed check.
+
+Vid then reopened the original Phobos Roam session
+`01a2c348-86be-775b-94f3-cd55623d3658` in desktop Safari and confirmed
+that all messages loaded. This confirms desktop reopening for the same
+attended workflow. These observations are owner testimony, not a separate
+audit of the attempt, process or transcript. No full cutover or M9
+retirement follows.

@@ -135,3 +135,11 @@ probe returned exactly `READY` and stopped. This checks the endpoint, not
 a Roam session or delegation. No Mesh approval follows from selecting it.
 Include the temporary Ollama job, its model files and trial-only provider
 configuration in withdrawal; do not touch the ordinary Ollama installation.
+
+**Attended Roam inference passed.** Vid reported the exact expected reply
+`Artemis is ready.` from the M8 Artemis conversation. The private daemon
+logged two successful loopback chat POSTs in total: the 13.65 s preflight
+and a subsequent 43.84 s request. The latter is endpoint timing, not a
+correlated Mesh receipt. It exceeds ADR 0091's 18 s sample and 28 s overall
+budget. Do not rely on that schedule for interactive work, classify a missed
+sample as failure, or resend. No cross-host execution was tested here.

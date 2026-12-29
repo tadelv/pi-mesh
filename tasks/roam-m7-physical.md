@@ -208,3 +208,26 @@ is the pane's actual RPC data, not a browser rendering on each physical Mac.
 The corresponding loopback cases are part of the 54-case isolated suite.
 Forcing `accepted` on the packaged server failed the named unknown-delivery
 comparison. This extension is **not** part of the earlier frozen overnight run.
+
+## ADR 0072 — one report notification on the LAN
+
+Phobos → Artemis, `5dd37e1`, 2026-12-29 UTC, disposable stock Roam servers,
+scripted providers and fresh identities. Multicast discovery, native mTLS
+on the LAN, SSH for staging and test barriers only. No live agent changes.
+
+Phobos bound submission `8` on Artemis. An ordinary outcome read was denied
+before a separate read grant. The controller then sent one `roam.awaitOutcome`.
+The destination held publication until its authenticated local observer was
+attached. Attachment released that barrier; **no controller command timed the
+origin reconciliation**. Both hosts recorded decision
+`01a2bfbb-e80b-719a-b9c6-1faeb1c4cf9c`. Artemis counted one wait, one attach
+and one detach. Phobos verified no notice or handoff from the hint alone,
+three fresh outcome reads through reservation and release, and exactly one
+accepted fixed input with its own matching settlement. The origin did not
+answer the input request.
+
+After both Roam restarts the destination remained asleep and reconciliation
+produced no duplicate. Withdrawal denied another read; terminal stop passed.
+One cumulative worker start on each host, controller exits 0/0. Local log
+`h72/r1`. This tests an armed one-shot request, not unattended rearming,
+continuous connectivity, real human approval or production admission.

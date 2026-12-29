@@ -110,4 +110,13 @@ stock two-client test confirmed one question, dismissal on the other client,
 stale answer refused, no workers and no repeat after restart. Allowing an
 overwrite of the reservation failed the restart assertion. The actual
 attended request `01a2c13f-04ce-719d-971e-6849af6bb4ec` was raised once;
-no worker running. Await the human result separately from automated evidence.
+no worker running. **Attended sync passed:** Vid answered “Visible on phone”
+on his phone and saw the desktop Inbox update without a refresh. A read-only
+check of the same request confirmed a closed, resolved outcome with that
+choice. This was an Inbox synchronization check, not a worker approval.
+
+Vid reported difficulty signing in to OpenAI and selected OpenCode Go instead.
+That is a provider setup observation, not a verified inference call. Both
+trial servers restrict outbound IP connections to loopback. Do not copy
+provider credentials, infer account failure, or change network policy based
+on the sign-in result. Keep the keyless local-model worker separate.

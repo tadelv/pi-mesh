@@ -14,6 +14,8 @@ import {
   raiseAsServer,
   RequestOutcomeOf,
 } from "@earendil-works/pi-roam/v1/server";
+import { attemptsForOrigin } from "../mesh-plugin/attempts.ts";
+import { agent, controlReceipt } from "./transport.mjs";
 import { fixture } from "./contract.ts";
 import { assignment, stagedIntent } from "./intent.mjs";
 import { verifyPrivateTarget } from "./destination.mjs";
@@ -45,6 +47,27 @@ export async function inboxIntent(
   )
     throw Error("Invalid staged intent");
   const live = () => origin.server === server && !cancel.aborted;
+  const coordinator = stagedIntent(origin, { ...attempt }, caller, link, {
+    execute: () => live() && permissions.execute() === true,
+    observe: () => live() && permissions.observe() === true,
+    continue: () => live() && permissions.continue() === true,
+  });
+  const decision = await askOnce(
+    origin,
+    cancel,
+    lasts,
+    `${assignment} From ${caller}, session ${session}, main ${conversation}, to ${peerId}. Delegation ${delegationId}, attempt ${attemptId}. Follow-up: ${continuation}.`,
+    startChoice,
+    refuseChoice,
+    () => coordinator.start(cancel),
+  );
+  return { ...decision, authority: coordinator.authority };
+}
+
+// No callable answer or retry surface: exactly one observer owns the action.
+async function askOnce(origin, cancel, lasts, question, yes, no, act) {
+  const { server, session } = origin;
+  const live = () => origin.server === server && !cancel.aborted;
   await verifyPrivateTarget(origin);
   const person = await origin.root(
     async (ctx) => (await owner(server, ctx)).person,
@@ -53,11 +76,6 @@ export async function inboxIntent(
   const end = performance.now() + lasts;
   const signal = AbortSignal.any([cancel, AbortSignal.timeout(lasts)]);
   const current = () => live() && !signal.aborted && performance.now() < end;
-  const coordinator = stagedIntent(origin, { ...attempt }, caller, link, {
-    execute: () => live() && permissions.execute() === true,
-    observe: () => live() && permissions.observe() === true,
-    continue: () => live() && permissions.continue() === true,
-  });
   const { request, status } = await origin.root(async (ctx) => {
     const things = await ctx.get(Things, {});
     if (!current()) throw Error("Closed intent");
@@ -71,10 +89,7 @@ export async function inboxIntent(
         lasts,
         to: [person],
         why: "One isolated test only; no external actions.",
-        input: {
-          question: `${assignment} From ${caller}, session ${session}, main ${conversation}, to ${peerId}. Delegation ${delegationId}, attempt ${attemptId}. Follow-up: ${continuation}.`,
-          choices: [startChoice, refuseChoice],
-        },
+        input: { question, choices: [yes, no] },
       },
       ctx,
     );
@@ -98,8 +113,8 @@ export async function inboxIntent(
         outcome.request !== request ||
         outcome.answers.length !== 1 ||
         outcome.answers[0].person !== person ||
-        outcome.answers[0].answer?.text !== startChoice ||
-        outcome.result?.text !== startChoice
+        outcome.answers[0].answer?.text !== yes ||
+        outcome.result?.text !== yes
       )
         return "denied";
       await verifyPrivateTarget(origin);
@@ -113,7 +128,88 @@ export async function inboxIntent(
     } catch {
       return "denied";
     }
-    return coordinator.start(cancel);
+    return act(current);
   })();
-  return { authority: coordinator.authority, request, done };
+  return { request, done };
+}
+
+export const stopChoice = "Permanently stop this isolated attempt";
+export const keepChoice = "Leave it running";
+export async function inboxStop(
+  origin,
+  caller,
+  link,
+  accepted,
+  allowStop,
+  cancel,
+) {
+  const { session, conversation, server } = origin;
+  const { peer, options } = link;
+  const peerId = peer.id;
+  const { delegation_id, attempt_id, session_id, submission_id } = accepted;
+  const receipt = { delegation_id, attempt_id, session_id, submission_id };
+  const pinned = () =>
+    origin.server === server &&
+    !cancel.aborted &&
+    peer.transport === "roam-tls" &&
+    peer.id === peerId &&
+    caller !== peerId &&
+    options.identity.peerId === caller;
+  const read = async () =>
+    origin.root(async (ctx) => {
+      const store = attemptsForOrigin(ctx, async () => {
+        await verifyPrivateTarget(origin);
+        return { originSessionId: session, conversationId: conversation };
+      });
+      const { rows, next } = await store.list();
+      const [row] = rows;
+      if (
+        next !== undefined ||
+        rows.length !== 1 ||
+        row.retryOfAttemptId ||
+        row.assignment !== assignment ||
+        row.dispatch !== "bound" ||
+        row.delegationId !== delegation_id ||
+        row.attemptId !== attempt_id ||
+        row.peerId !== peerId ||
+        row.binding?.jobId !== undefined ||
+        row.binding?.sessionId !== session_id ||
+        row.binding?.submissionId !== submission_id ||
+        row.outcome?.outcome.kind !== "completed"
+      )
+        return;
+      return row.outcome.revision;
+    });
+  const revision = await read();
+  if (!revision || !pinned() || allowStop() !== true)
+    throw Error("No eligible completed binding");
+  return askOnce(
+    origin,
+    cancel,
+    60000,
+    `Irreversible terminal stop after completion. From ${caller}, session ${session}, main ${conversation}. Destination ${peerId}, session ${session_id}, submission ${submission_id}. Delegation ${delegation_id}, attempt ${attempt_id}. The worker will be stopped and this attempt cannot resume.`,
+    stopChoice,
+    keepChoice,
+    async (current) => {
+      if (
+        !current() ||
+        (await read()) !== revision ||
+        allowStop() !== true ||
+        !pinned() ||
+        !current()
+      )
+        return "denied";
+      try {
+        const response = await agent.sendSkill(
+          peer,
+          "roam.stop",
+          { ...receipt },
+          options,
+        );
+        return controlReceipt(response, receipt, "roam.stop").state;
+      } catch {
+        return "unknown";
+      }
+    },
+  );
 }

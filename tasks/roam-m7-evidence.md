@@ -832,3 +832,16 @@ With `ROAM_MODULES` and `CHROMIUM_BIN` set, run
 Chromium test. It passed, as did [the physical trial](roam-m7-physical.md#adr-0086--native-owner-inbox-on-phobos-assignment-on-artemis).
 This tests a real owner answer path for a fixed isolated **start**, not
 standing approval, a real model or an answer to a later worker question.
+
+## ADR 0087 — Native terminal control after completion
+
+Six focused owner-client cases, plus the separate `--inbox` Chromium path
+and [two-Mac proof](roam-m7-physical.md#adr-0087--separate-native-start-and-terminal-stop).
+An incorrect submission could not raise a question. An answer for start
+could not answer the stop form. Keeping the worker, withdrawing local control
+or advancing the same outcome to a newer revision prevented a send. Remote
+revocation preserved the original PID. A lost receipt left the origin unsure
+even though the independent destination observed exit. No second stop.
+Removing the revision check, removing the final local permission check or
+inverting the stop choice each failed the dedicated stop assertion with
+`exit-confirmed` rather than `denied`.

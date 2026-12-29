@@ -6,6 +6,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import {
+  inboxStop,
+  stopChoice,
+  keepChoice,
   inboxIntent,
   startChoice,
   refuseChoice,
@@ -20,12 +23,18 @@ import { MeshOverseer } from "./packaged/own.ts";
 import { attemptsForOrigin } from "./mesh-plugin/attempts.ts";
 import { makeHost } from "./fence-fixture/host.mjs";
 import { makeDestination } from "./fence-fixture/destination.mjs";
-import { Placement } from "./fence-fixture/contract.ts";
+import { Fence, Placement } from "./fence-fixture/contract.ts";
 import { listenTrial } from "./fence-fixture/transport.mjs";
 import { assignment, stagedIntent } from "./fence-fixture/intent.mjs";
 
 for (const mode of [
   ...(process.env.M7_INBOX_UI === "1" ? ["inbox browser"] : []),
+  "inbox stop",
+  "inbox stop refused",
+  "inbox stop withdrawn",
+  "inbox stop lost",
+  "inbox stop keep",
+  "inbox stop stale",
   "inbox yes",
   "inbox no",
   "inbox decline",
@@ -52,7 +61,7 @@ for (const mode of [
   "superseded",
 ])
   test(
-    `${mode.startsWith("inbox ") ? "ADR 0086" : "ADR 0085 unattended staged intent:"} ${mode}`,
+    `${mode.startsWith("inbox stop") ? "ADR 0087" : mode.startsWith("inbox ") ? "ADR 0086" : "ADR 0085 unattended staged intent:"} ${mode}`,
     { timeout: mode === "inbox browser" ? 80000 : 25000 },
     async (t) => {
       const caller = randomUUID(),
@@ -111,34 +120,55 @@ for (const mode of [
       let receipt,
         dispatchState,
         allowed = true;
-      const link = await listenTrial(t, caller, peerId, {
-        place: async (peer, input, recheck) => {
-          counts.dispatch++;
-          dispatchState = (
-            await use((store) =>
-              store.get({
-                delegationId: attempt.delegationId,
-                attemptId: attempt.attemptId,
-              }),
-            )
-          ).dispatch;
-          receipt = await dest.place(peer, input, recheck);
-          if (readGrant) dest.allowRead(caller, receipt);
-          if (mode === "late acceptance") await delay(4000);
-          if (mode === "lost acceptance") throw Error("withheld receipt");
-          if (mode === "cancel in flight") cancel.abort();
-          return receipt;
+      const stopping =
+        mode.startsWith("inbox stop") || mode === "inbox browser";
+      let stops = 0;
+      const link = await listenTrial(
+        t,
+        caller,
+        peerId,
+        {
+          place: async (peer, input, recheck) => {
+            counts.dispatch++;
+            dispatchState = (
+              await use((store) =>
+                store.get({
+                  delegationId: attempt.delegationId,
+                  attemptId: attempt.attemptId,
+                }),
+              )
+            ).dispatch;
+            receipt = await dest.place(peer, input, recheck);
+            if (readGrant) dest.allowRead(caller, receipt);
+            if (mode === "late acceptance") await delay(4000);
+            if (mode === "lost acceptance") throw Error("withheld receipt");
+            if (mode === "cancel in flight") cancel.abort();
+            return receipt;
+          },
+          awaitOutcome: (...args) => {
+            counts.wait++;
+            return dest.observeReport(...args);
+          },
+          readOutcome: (...args) => {
+            counts.read++;
+            if (mode === "lost permission" && counts.read === 2)
+              allowed = false;
+            return dest.readOutcome(...args);
+          },
         },
-        awaitOutcome: (...args) => {
-          counts.wait++;
-          return dest.observeReport(...args);
-        },
-        readOutcome: (...args) => {
-          counts.read++;
-          if (mode === "lost permission" && counts.read === 2) allowed = false;
-          return dest.readOutcome(...args);
-        },
-      });
+        stopping
+          ? {
+              ...dest.controls,
+              "roam.stop": async (...args) => {
+                stops++;
+                const result = await dest.controls["roam.stop"](...args);
+                if (mode === "inbox stop lost")
+                  throw Error("Withheld terminal receipt");
+                return result;
+              },
+            }
+          : undefined,
+      );
       const permissions = {
         execute: () => mode !== "execution denied" && mode !== "inbox denied",
         observe: () => mode !== "observation denied",
@@ -257,7 +287,7 @@ for (const mode of [
             "closed owner question rejects another answer",
           );
         }
-        if (!["inbox yes", "inbox browser"].includes(mode)) {
+        if (!stopping && mode !== "inbox yes") {
           if (mode === "inbox expiry") {
             await run();
             await assert.rejects(
@@ -403,6 +433,106 @@ for (const mode of [
               : `A delegated attempt ${kind}.`,
           );
         });
+      if (stopping) {
+        const { host } = dest;
+        const pids = async () => (await host.runner()).pids();
+        const phase = () =>
+          host.root(async (ctx) => (await ctx.get(Fence, {})).phase({}, ctx));
+        const alive = await pids();
+        assert.equal(
+          alive.length,
+          1,
+          "completion leaves an actual worker to stop",
+        );
+        assert.equal(stops, 0, "start approval does not grant stop");
+        const offer = (tuple) =>
+          inboxStop(origin, caller, link, tuple, () => allowed, cancel.signal);
+        await assert.rejects(
+          offer({ ...receipt, submission_id: "99" }),
+          /No eligible completed binding/,
+        );
+        dest.allowStop(caller, receipt);
+        const stop = await offer(receipt);
+        assert.notEqual(stop.request, coordinator.request);
+        if (mode === "inbox stop withdrawn") allowed = false;
+        if (mode === "inbox stop refused") dest.revokeStop();
+        if (mode === "inbox stop stale")
+          await use((store) =>
+            store.reviseOutcome({
+              delegationId: attempt.delegationId,
+              attemptId: attempt.attemptId,
+              peerId,
+              sessionId: receipt.session_id,
+              submissionId: receipt.submission_id,
+              revision: 2,
+              outcome: { kind: "completed" },
+            }),
+          );
+        const client = await origin.server.client(
+          await owner(origin.server, c),
+          c,
+        );
+        const answer = (text) =>
+          client.root(
+            async (ctx) =>
+              (await ctx.get(Request, { request: stop.request })).answer(
+                { answer: { text } },
+                ctx,
+              ),
+            c,
+          );
+        await assert.rejects(
+          answer(startChoice),
+          { code: "invalid" },
+          "start answer cannot authorize stop",
+        );
+        if (mode === "inbox browser")
+          await (
+            await import("./fence-fixture/inbox-browser.mjs")
+          ).choose(origin, stop.request, attempt.attemptId, stopChoice);
+        else await answer(mode === "inbox stop keep" ? keepChoice : stopChoice);
+        await assert.rejects(answer(stopChoice), { code: "invalid" });
+        const denied = [
+          "inbox stop withdrawn",
+          "inbox stop keep",
+          "inbox stop stale",
+        ].includes(mode);
+        const stopped = !denied && mode !== "inbox stop refused";
+        assert.equal(
+          await stop.done,
+          denied
+            ? "denied"
+            : mode === "inbox stop lost" || !stopped
+              ? "unknown"
+              : "exit-confirmed",
+          "separate owner choice, current binding and exact stop receipt required",
+        );
+        assert.equal(
+          stops,
+          denied ? 0 : 1,
+          "one stop at most, none after origin refusal",
+        );
+        assert.deepEqual(
+          await pids(),
+          stopped ? [] : alive,
+          "only both approvals can terminate the original worker",
+        );
+        assert.equal(await phase(), stopped ? "stopped" : "reserved");
+        if (stopped) {
+          await host.restart();
+          assert.equal(
+            await phase(),
+            "stopped",
+            "terminal decision persisted before exit",
+          );
+        }
+        if (mode === "inbox stop stale") return;
+        assert.deepEqual(
+          (await view()).attempts,
+          before.attempts,
+          "terminal action leaves completion history unchanged",
+        );
+      }
       const previous = { ...counts };
       await origin.restart();
       coordinator = open();

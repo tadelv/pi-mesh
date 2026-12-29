@@ -7,7 +7,12 @@ import {
   SIGN_IN_STORAGE,
 } from "@earendil-works/pi-roam/v1";
 import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
-export async function choose(host, request, attempt) {
+export async function choose(
+  host,
+  request,
+  attempt,
+  affirmative = startChoice,
+) {
   const source = {
     roam: host.server,
     admin: await owner(host.server, c),
@@ -49,7 +54,7 @@ export async function choose(host, request, attempt) {
       `(()=>{const radios=Array.from(document.querySelector('${detail}').querySelectorAll('input[type=radio]'));return radios.map(n=>[n.value, ...Array.from(n.labels,l=>l.textContent.trim())]);})()`,
     );
     assert.equal(radio.length, 2);
-    const choice = radio.findIndex((values) => values.includes(startChoice));
+    const choice = radio.findIndex((values) => values.includes(affirmative));
     assert.notEqual(choice, -1, JSON.stringify(radio));
     await page.evaluate(
       `document.querySelector('${detail}').querySelectorAll('input[type=radio]')[${choice}].click()`,

@@ -302,3 +302,19 @@ Artemis witnessed exactly one dispatch for attempt
 reads over pinned mTLS. The private owner snapshot showed `input-required`
 and `accepted`; one fixed notice settled, not an answer to that request.
 Both restarted, spent claim refused, no additional start, both exited 0.
+
+## ADR 0087 — Separate native start and terminal stop
+
+In `h87/lifecycle.log`, disposable Phobos Chromium answered start request
+`01a2c0a4-c952-7748-8374-194800db2816` and the origin received completion
+and an accepted notice. Artemis independently witnessed one placement,
+one wait, three reads and **zero stops**. Worker 74286 was still alive on
+session `01a2c0a4-c4b5-70b9-be62-0ffaf5f171e4`, submission `8`.
+
+Only then did the destination grant terminal control of that exact tuple.
+The origin offered a new native Inbox decision. Chromium approved request
+`01a2c0a4-d609-7748-8374-1c22fa0ecfb1`; the origin verified `exit-confirmed`.
+Artemis counted one stop, no remaining worker and a terminal fence before
+and after restart. Phobos retained the same completion history. Both exited
+0. This was an automated owner lifecycle on disposable hosts, not attended
+human approval, a live deployment or an answer to a held tool call.

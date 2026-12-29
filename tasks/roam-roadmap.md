@@ -95,7 +95,10 @@ status and control capabilities rather than building a parallel monitoring syste
 
 ## M8 — Daily-driver trial and cutover decision
 
-**[Trial underway](roam-m8-trial.md); isolated and supervised proofs only. No cutover.**
+**[Evaluation complete, 2026-12-29](roam-m8-trial.md#final-decision): no cutover.**
+The attended phone run and automated same-conversation run passed separately.
+The unattended daily-driver and fleet promotion gates did not pass. Temporary
+sites withdrawn; retain production services. M9 is not authorized.
 M7 demonstrated the long cold interval and the live-worker disconnection
 separately. Do not count those as an overnight two-host run or a release gate.
 

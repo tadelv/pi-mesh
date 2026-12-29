@@ -6,7 +6,10 @@ login, trial listener and the full federation plugin are **not** canary
 packages. Never point them at a signed-in installation. The existing
 Artemis job limit, sessions, Roam worker and agent stay as they are.
 
-## Next human trial (separate approval)
+## Completed human trial (historical scope)
+
+[ADR 0106 passed once and was withdrawn](roam-m8-trial.md#final-decision).
+The following was its approved scope. Do not repeat it or rearm the sites.
 
 Proposed scope: one fresh attempt, one pinned offline check at `5425334`,
 no shell, provider grants or project access beyond the three reviewed

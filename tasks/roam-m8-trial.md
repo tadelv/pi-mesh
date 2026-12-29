@@ -1,6 +1,8 @@
 # M8 — Daily-driver trial record
 
-**Disposable viewers online, 2026-12-29. No production trial or cutover authorized.**
+**Evaluation closed 2026-12-29: do not cut over.** [Final evidence and rollback](#final-decision).
+The following entries are chronological. Temporary sites are now offline;
+previous URLs, deadlines and one-use approvals are historical, not instructions.
 Baseline: `feat/roam-m6` at `75e6893` on Phobos and Artemis. Both shared
 installations remain on their restored configuration. Use disposable data,
 identities, grants and isolated services only. Never install a fixture on
@@ -583,5 +585,91 @@ Both production HTTPS origins and temporary Phobos returned 200.
 worker and approved execution on his iPhone over WireGuard. The desktop
 receipt updated without a manual refresh. These device and network details
 come from Vid, not from the Inbox logs. The continuation was in a separate
-disposable conversation, not an ordinary signed-in session. M8 remains open;
+disposable conversation, not an ordinary signed-in session. At this checkpoint M8 remained open;
 no production promotion.
+
+## Final decision
+
+**Close the evaluation, retain the current stack.** The M4 daily-driver
+workflow did not pass as a single operator-free exercise. No deployment,
+retirement or transfer of authority follows. The evidence below supersedes
+the entry matrix, not the unresolved M7.7 or ADR 0082 findings.
+
+### Original conversation — 29 December, 17:51 UTC
+
+[ADR 0107](../docs/adr/0107-existing-plan.md), implementation `8143b10`.
+On Phobos an automated desktop owner typed a plan into native Coding,
+saw the answer and closed the browser. The worker stayed live. A fresh
+browser accepted Start. On Artemis a separate mTLS paired RPC agent ran
+real Pi with the pinned offline provider and test tool. Phone-sized Chromium
+steered and authorized the pending check in separate browser sessions.
+Two fresh desktop clients reopened the original Coding URL, not a result
+page. Both saw the prior exchange, **27 passed, 0 skipped**, and the reply.
+The result text was local and fixed, not a remote model assertion.
+
+- Phobos `01a2c2ed-e736-7066-a9f8-b796f85e7ffe`, attempt
+  `01a2c2ed-f39b-7066-a9f8-b94195d1792c`, PID 68290 throughout. Entries
+  8/12 unchanged, 13/16 added. One worker start and one accepted continuation.
+- Artemis job `00ec9915-38a5-45b5-89da-3bacc8bb50aa`, session
+  `01a2c2ed-f92f-7464-a756-4a66e908d4e8`, input `58ea18d0`, PID 19874.
+  One dispatch, six signed reads, one tool run and one settlement. Independent
+  report inspection: 27 tests, 27 passes, no failures, cancellations, skips
+  or todo. Job exited; both harnesses exited 0.
+- An intervening settled owner turn prevented dispatch. The stock lock was
+  acquirable before opening, then blocked the independent contender. Using
+  a wrong lock name failed `independent writer must wait for the session lock`.
+  This is **not** exclusion of concurrent human sends during placement.
+
+The physical phone/WireGuard evidence belongs to ADR 0106, not this run.
+Browser reconnection is not restarting the session host. ADR 0094 needed
+operator setup and a replacement controller; it did not restart a host with
+an unanswered request. ADR 0095's cold Coding reopen failure still stands.
+No claim that an ordinary production thread, arbitrary workload or model
+can use this adapter. No direct TUI attachment or Pocket restart in this run.
+
+### ADR 0020 disposition
+
+| Check | Evidence and missing requirement |
+| --- | --- |
+| Configured fleet | Both Apple Silicon Macs ran stock Roam and Pi 1.12.0, Node 26.15.1. Real tool, scripted provider, no ambient extensions. Local Gemma separately. Not configured-provider parity. Debian arm64 `devpi.local`: Pi 1.5.0 and Node 22.23.2 satisfy the Mesh floor, not Roam 1.12.0's `>=26.15.1`. `node --test-isolation=none --version` also refused the fixed test flag. No upgrade or workload there. |
+| Closed restart and terminal stop | ADRs 0103–0104 distinguish abort from exit on real Macs. No production-safe closed restart proof; deferred ADR 0082. Linux successful job cleanup is not an interruption test. |
+| Clients and writers | Two Mac browser clients, one worker, stock lock contention on macOS and Linux. No TUI attachment or atomic idle-to-submit guarantee. |
+| Secrets, overflow, reconnect | Clean environment and pinned paired TLS refusals; existing spawner, decision and stream suites. Fresh clients see committed history. No end-to-end overflow or configured secret-filtering proof across the fleet. |
+| Independent operation | Two Macs and Linux worked without a control plane. Requires disposable provisioning and a controller; no operator-free installation. |
+
+Linux arm64: same pinned Bookworm image and isolation as the reader run
+above, no network. Built agent modules bundled for Node; stock CLI and its
+`jiti` loader mounted read-only. Without that loader `-32105` was a harness
+failure, not a policy refusal. With it, both plan cases passed twice using
+stock owner APIs rather than Chromium. `experiments/roam/test-rpc.sh --plan-server-only`
+selects that subset on a built host with matching Pi
+and Roam dependencies. Phobos: 18/18 focused, both plan cases again after
+lock-test cleanup, build, typecheck, lint, formatting, 921 workspace tests
+passed (four skipped) and 33 dashboard Chromium tests passed.
+
+### Cost and withdrawal
+
+`git diff --shortstat 75e6893 8143b10`: 97 files, +8,713/−101; experiments
+alone 77 files, +7,727/−101. Includes tests and documents, not installed
+production code. Two temporary sites, two TLS gateways, separate Ollama,
+private routes and DNS, manual identity provisioning, per-run controllers,
+agent staging and independent verification. **Zero existing services retired.**
+No maintenance reduction. Reconsider only with a supported fleet, scoped
+installable adapter, closed restart and writer guarantees, and one complete
+unstaged workflow. Seek separate approval before any production change.
+
+At 17:55 UTC both trial request queues were empty and neither temporary
+server had a worker. Verified exact staged configuration and DNS before
+withdrawal. Restored Apollo's original dynamic file byte-for-byte, checked
+both temporary Host routes returned 404, removed only the two DNS entries
+(41 → 39), checked no private answers. Unloaded five scoped launch jobs
+per Mac including inactive controllers. No temporary listeners on 17478,
+58328 or 49438. Preserved offline trial data, spent markers, private key
+material and evidence pending separately scoped disposal; this is service
+withdrawal, not erasure. Both offline SQLite quick checks returned `ok`.
+
+Both original HTTPS sites, both Pocket agent cards and Apollo dashboard
+returned 200. Signed Mesh process and Intercom queries succeeded. Original
+Roam workers on Phobos (35126/81778) and Artemis (91460/84400) retained
+PID, parent and start time across withdrawal. Normal Ollama 20545 remained
+on 11434. No production restart or credential replacement.

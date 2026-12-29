@@ -139,3 +139,29 @@ from revision 1. Mutating selection to the visible notification page or to
 peer and session alone failed the off-page and retry clauses respectively.
 The lifecycle case verified the inline decision and delivery after Apply and
 restart. No action, remote grant or extra worker demand was added.
+
+## Host admission decision after ADR 0082
+
+Stock 1.12.0 remains suitable for the isolated observer and federation work.
+It is not a verified execution host. Required plugin selection alone did
+not keep a denied pending start closed through an operator facet change.
+No further permutations of that plugin test can establish a host invariant.
+
+**Recommendation:** design an upstream-compatible host change in a separate,
+disposable source checkout, rather than take ownership of a production fork.
+That requires an owner decision about scope, not deployment approval. The
+alternative is to stay stock and keep M7 execution disabled. Neither route
+permits starting a live canary, modifying device policy or retiring Pocket.
+
+Acceptance for any host proposal:
+
+1. Persist the requirement independently of plugin presence. Refuse missing
+   or incompatible policy before the pending pass, including after an upgrade.
+2. Enforce admission in the host before every start. Keep a denied pending
+   session closed across Apply, retries, loss, backoff and runner changes.
+3. Fence new inputs and queued recovery separately on already-running
+   workers. Preserve exact durable receipts and terminal stop semantics.
+4. Re-run the failing control from ADR 0082 with positive authorization on
+   an independent copy. Prove a new worker actually starts only when allowed.
+5. Keep ordinary unmanaged sessions working. Evaluate maintenance cost and
+   fleet compatibility under ADRs 0020 and 0035 before proposing deployment.

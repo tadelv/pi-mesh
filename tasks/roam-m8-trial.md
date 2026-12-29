@@ -326,3 +326,28 @@ permission check in scratch failed the named withdrawal assertion.
   with a deterministic conditional provider, not a general transcript,
   real-model steer, automatic continuation, physical iPhone test or change
   to either signed-in M8 installation. Native reopening remains blocked.
+
+## ADR 0098 — reading ordinary conversation text without a worker
+
+On 29 Dec 2026 the [snapshot experiment](../docs/adr/0098-private-text-snapshot.md)
+passed on stock Roam 1.12.0. Run `bash experiments/roam/test-reading.sh`
+with `ROAM_MODULES` and `CHROMIUM_BIN` as for the Inbox tests. No Mesh
+attempt, notice or hardcoded exchange in the reader. Two ordinary owner
+inputs and two scripted answers with fresh random markers, including
+literal HTML and a line break, matched the committed text in order.
+
+- Desktop after actual idle eviction; separately signed-in phone viewport
+  after test-server restart. Two opens each; zero additional worker start
+  requests. Control: the first ordinary turn admitted one worker; a direct
+  `AgentConversation` read after restart hit the spent guard. Bound that
+  negative read with cancellation; a timeout alone does not pass the test.
+- Missing snapshot, non-owner, stale main and modified snapshot refused.
+  Removing the live main comparison failed `saved main must still be the
+  current main`. The extraction test excludes sender metadata, mention
+  expansion, chat context, images, thinking and non-final answers.
+- The operator in the disposable test retains the pin across restart and
+  saves one page from the existing authorized hold (latest 50 entries,
+  8,192 characters per message, 128 KiB total). The reader is independent
+  of that hold. No automatic capture, recovery of pins, cross-host copy,
+  historical backfill or deployment to either signed-in site. This is not
+  a fix for native Coding or a production retention policy.

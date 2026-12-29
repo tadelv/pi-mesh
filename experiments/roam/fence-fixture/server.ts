@@ -17,11 +17,13 @@ import {
   type SessionId,
   type Context,
 } from "@earendil-works/pi-roam/v1";
+import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   WorkerRunnerWraps,
   ServerRuntime,
 } from "@earendil-works/pi-roam/v1/server";
 import {
+  Review,
   Seal,
   Authority,
   Claim,
@@ -46,6 +48,11 @@ const Target = fixture.table("target", {
   key: ["slot"],
 });
 const Accepted = fixture.table("accepted", {
+  version: 1,
+  columns: { slot: str(), delegation: str(), submission: str() },
+  key: ["slot"],
+});
+const Reviews = fixture.table("settlement-review", {
   version: 1,
   columns: { slot: str(), delegation: str(), submission: str() },
   key: ["slot"],
@@ -189,7 +196,9 @@ export default defineFacet((host) => {
         runner.pids().length === 0 && (!state || state.status === "failed")
       );
     }
-    const reports = self.table(Reports);
+    const reports = self.table(Reports),
+      reviews = self.table(Reviews),
+      review = self.registry(Review);
     const rows = self.table(Slot),
       targets = self.table(Target);
     const runtime = self.registry(ServerRuntime);
@@ -215,12 +224,50 @@ export default defineFacet((host) => {
     );
     const reportRows = self.liveQuery(reportQueries.one, {}, { first: 1 });
     const slotRows = self.liveQuery(slotQueries.one, {}, { first: 1 });
+    const reviewStatus = (
+      ref: Parameters<typeof inspect>[0],
+      ctx: Context,
+      generation?: string,
+    ) =>
+      self.tx(async (tx) => {
+        const slot = await tx.get(rows, key),
+          target = await tx.get(targets, key),
+          binding = await tx.get(accepted, key),
+          record = await tx.get(reviews, key),
+          report = await tx.get(reports, key);
+        if (
+          sealed ||
+          !slot ||
+          slot.stopped ||
+          slot.peer !== ref.peer ||
+          slot.session !== ref.session ||
+          slot.attempt !== ref.attempt ||
+          target?.conversation !== ref.conversation ||
+          binding?.delegation !== ref.delegation ||
+          binding.submission !== ref.submission ||
+          report
+        )
+          return false;
+        if (generation === undefined)
+          return (
+            record?.delegation === ref.delegation &&
+            record.submission === ref.submission
+          );
+        if (record || review.value?.check({ ...ref, generation }) !== true)
+          return false;
+        tx.put(reviews, {
+          ...key,
+          delegation: ref.delegation,
+          submission: ref.submission,
+        });
+        return true;
+      }, ctx);
     const inspect = (
       ref: {
         session: SessionId;
         peer: string;
         attempt: string;
-        conversation: string;
+        conversation: ConversationKey;
         delegation: string;
         submission: string;
       },
@@ -355,6 +402,8 @@ export default defineFacet((host) => {
           return "fenced";
         }
       },
+      markReview: (ref, ctx) => reviewStatus(ref, ctx, ref.generation),
+      needsReview: (ref, ctx) => reviewStatus(ref, ctx),
       publish: async (ref, ctx) =>
         self.tx(async (tx) => {
           const binding = await tx.get(accepted, key);
@@ -373,6 +422,8 @@ export default defineFacet((host) => {
             (await tx.get(reports, key))
           )
             return false;
+          // Any in-flight review must fail closed even if commit later fails.
+          review.value?.invalidate();
           tx.put(reports, {
             ...key,
             delegation: ref.delegation,

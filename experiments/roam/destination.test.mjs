@@ -238,6 +238,66 @@ for (const [label, script, expected, competing] of [
       expected === null ? null : { kind: expected },
       "words, idle and placement are not outcome evidence",
     );
+    const review = () => destination.readReview(peer, receipt, () => {});
+    destination.allowRead(peer, receipt);
+    await assert.rejects(
+      review(),
+      /approval unavailable/,
+      "outcome grant never enables review",
+    );
+    destination.allowReview(peer, receipt);
+    if (competing || expected) {
+      await assert.rejects(
+        review(),
+        /approval unavailable/,
+        "a declaration is never a clean report-free turn",
+      );
+    } else {
+      assert.equal(
+        audit?.reportFree,
+        true,
+        "clean answer positively witnessed by original worker",
+      );
+      const evidence = await review();
+      assert.deepEqual(
+        evidence.projection,
+        { ...receipt, state: "needs-review" },
+        "a settled answer is not an outcome",
+      );
+      assert.equal(evidence.authorizeRelease(), true);
+      destination.allowReview(peer, receipt);
+      assert.equal(
+        evidence.authorizeRelease(),
+        false,
+        "replacement is not the original review grant",
+      );
+      await destination.host.restart();
+      assert.deepEqual((await review()).projection, evidence.projection);
+      assert.deepEqual(
+        destination.host.starts,
+        [destination.host.session],
+        "passive review after restart never starts a worker",
+      );
+      await assert.rejects(
+        destination.readReview(
+          peer,
+          { ...receipt, submission_id: "999999" },
+          () => {},
+        ),
+        /approval unavailable/,
+      );
+      await assert.rejects(
+        destination.readReview(randomUUID(), receipt, () => {}),
+        /approval unavailable/,
+      );
+      await assert.rejects(
+        destination.readOutcome(peer, receipt, () => {}),
+        /approval unavailable/,
+        "review never populates report storage",
+      );
+      destination.revokeReview();
+      await assert.rejects(review(), /approval unavailable/);
+    }
     assert.equal(await destination.stop(), true);
     await assert.rejects(
       destination.read(peer, tuple, receipt.submission_id, () => {}),
@@ -1015,3 +1075,167 @@ for (const mode of [
       );
     },
   );
+
+for (const revoke of [false, true])
+  test(
+    `ADR 0073 review publication ${revoke ? "lost authority" : "current authority"}`,
+    { timeout: 20000 },
+    async (t) => {
+      const tuple = request();
+      let settled = false,
+        checked = false;
+      const dest = await makeDestination(
+        t,
+        { peer, destinationId, ...tuple },
+        ["A plain answer"],
+        undefined,
+        {
+          audited: (a) => {
+            settled = a.reportFree === true;
+          },
+        },
+      );
+      const receipt = await dest.place(peer, tuple, () => {
+        if (settled) {
+          checked = true;
+          if (revoke) throw Error("publication withdrawn");
+        }
+      });
+      assert.equal(await dest.observed(), false, "no report publication");
+      assert.equal(
+        settled,
+        true,
+        "the same clean answer settled on both paths",
+      );
+      assert.equal(
+        checked,
+        true,
+        "original transport rechecked at review publication",
+      );
+      const ref = {
+        peer,
+        session: dest.host.session,
+        conversation: dest.host.conversation,
+        attempt: tuple.attempt_id,
+        delegation: tuple.delegation_id,
+        submission: receipt.submission_id,
+      };
+      const stored = () =>
+        dest.host.root(async (ctx) =>
+          (await ctx.get(Fence, {})).needsReview(ref, ctx),
+        );
+      assert.equal(
+        await stored(),
+        !revoke,
+        "only a current original grant can record review",
+      );
+      dest.allowReview(peer, receipt);
+      if (!revoke) {
+        let checks = 0;
+        await assert.rejects(
+          dest.readReview(peer, receipt, () => {
+            if (++checks === 2) dest.allowReview(peer, receipt);
+          }),
+          /approval unavailable/,
+          "replacement at release is not authorization",
+        );
+        assert.equal(checks, 2);
+        const evidence = await dest.readReview(peer, receipt, () => {});
+        assert.equal(evidence.authorizeRelease(), true);
+        assert.equal(await dest.stop(), true);
+        assert.equal(
+          evidence.authorizeRelease(),
+          false,
+          "terminal withdrawal closes a previously valid review",
+        );
+        await dest.host.restart();
+        assert.equal(
+          await stored(),
+          false,
+          "persisted stop excludes review even without the controller",
+        );
+      }
+      await assert.rejects(
+        dest.readReview(peer, receipt, () => {}),
+        /approval unavailable/,
+      );
+      assert.deepEqual(dest.host.starts, [dest.host.session]);
+    },
+  );
+
+test(
+  "ADR 0073 an intervening report supersedes even an outstanding local review",
+  { timeout: 20000 },
+  async (t) => {
+    const tuple = request();
+    const dest = await makeDestination(t, { peer, destinationId, ...tuple }, [
+      "A plain answer",
+    ]);
+    const receipt = await dest.place(peer, tuple, () => {});
+    assert.equal(await dest.observed(), false);
+    dest.allowReview(peer, receipt);
+    const read = () => dest.readReview(peer, receipt, () => {});
+    const prior = await read();
+    assert.equal(prior.authorizeRelease(), true);
+    // Synthetic privileged conflict injection only; not a second model outcome.
+    const ref = {
+      peer,
+      session: dest.host.session,
+      conversation: dest.host.conversation,
+      attempt: tuple.attempt_id,
+      delegation: tuple.delegation_id,
+      submission: receipt.submission_id,
+    };
+    await dest.host.root(async (ctx) => {
+      const fence = await ctx.get(Fence, {});
+      assert.equal(await fence.publish({ ...ref, kind: "failed" }, ctx), true);
+      assert.equal(await fence.reportState(ref, ctx), "ready");
+    });
+    assert.equal(
+      prior.authorizeRelease(),
+      false,
+      "report takes precedence at review release",
+    );
+    dest.allowReview(peer, receipt);
+    await assert.rejects(
+      read(),
+      /approval unavailable/,
+      "fresh review grant cannot shadow a committed report",
+    );
+  },
+);
+
+test(
+  "ADR 0073 changed main observation before review publication",
+  { timeout: 20000 },
+  async (t) => {
+    const tuple = request();
+    let changed = false;
+    const dest = await makeDestination(
+      t,
+      { peer, destinationId, ...tuple },
+      ["A plain answer"],
+      undefined,
+      {
+        beforeReview: () => {
+          changed = true;
+        },
+      },
+    );
+    const inspect = dest.host.inspect;
+    dest.host.inspect = async (ctx) => {
+      const target = await inspect(ctx);
+      return changed ? { ...target, main: randomUUID() } : target;
+    };
+    const receipt = await dest.place(peer, tuple, () => {});
+    assert.equal(await dest.observed(), false);
+    assert.equal(changed, true, "settled at the review publication barrier");
+    dest.host.inspect = inspect;
+    dest.allowReview(peer, receipt);
+    await assert.rejects(
+      dest.readReview(peer, receipt, () => {}),
+      /approval unavailable/,
+      "restoring a changed main cannot recover a stale review",
+    );
+  },
+);

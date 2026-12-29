@@ -28,15 +28,25 @@ type StopGrant = (request: Static<typeof stopRequest>) => boolean;
 export const Seal = fixture.registry<StopGrant, StopGrant | undefined>("seal", {
   version: 1,
 });
+type ReviewCheck = {
+  check: (request: Static<typeof stopRequest>) => boolean;
+  invalidate: () => void;
+};
+export const Review = fixture.registry<ReviewCheck, ReviewCheck | undefined>(
+  "review",
+  { version: 1 },
+);
 const kind = oneOf("input-required", "failed", "completed");
 export const Fence = fixture.local("control", {
-  version: 2,
+  version: 3,
   params: {},
   members: {
     reserve: method(obj(reference), bool()),
     terminal: method(obj(reference), bool()),
     bind: method(obj(bound), bool()),
     stopAccepted: method(stopRequest, oneOf("fenced", "exit-confirmed")),
+    markReview: method(stopRequest, bool()),
+    needsReview: method(obj(bound), bool()),
     publish: method(obj({ ...bound, kind }), bool()),
     reportHint: oneOf("empty", "ready", "closed"),
     reportState: method(obj(bound), oneOf("absent", "ready", "unavailable")),
@@ -55,7 +65,7 @@ const turn = {
   conversation: ConversationKey,
 };
 export const Placement = fixture.remote("placement", {
-  version: 4,
+  version: 5,
   state: { held: nullable(obj(turn)) },
   ticks: { read: { gives: ["held"] } },
   params: { session: SessionId },
@@ -99,6 +109,7 @@ export const Placement = fixture.remote("placement", {
       obj({ conversation: ConversationKey }),
       obj({
         outcome: str(),
+        reportFree: opt(bool()),
         competingReports: opt(str()),
         confirmed: opt(str()),
         marker: opt(str()),

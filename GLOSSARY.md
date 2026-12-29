@@ -19,3 +19,5 @@ Independent machines cooperate without transferring ownership of their sessions.
 **Attempt**: One explicitly authorized execution of a delegation at its destination. Recovering a missing observation does not create another attempt.
 
 **Continuation**: One follow-up to the originating conversation for a verified actionable outcome of an attempt. A chat reply is not a continuation.
+
+**Needs review**: A verified task input received an answer without an actionable outcome. Silence or an unavailable observation alone cannot establish this status.

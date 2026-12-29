@@ -9,7 +9,7 @@ import {
   SessionControl,
 } from "@earendil-works/pi-roam/v1/sessions";
 import { Fence, Placement, fixture } from "./contract.ts";
-import { makeHost, reopenHost } from "./host.mjs";
+import { makeHost, reopenHost, sessionAgent } from "./host.mjs";
 
 // ADR 0050. One immutable approval in one disposable installation, never a
 // caller-selected session or prompt. No browser, env var or plugin entrypoint.
@@ -27,7 +27,7 @@ export async function makeDestination(
     check;
   const checks = new Map();
   let waiting;
-  let stopGeneration, turnApproval, route, action;
+  let stopGeneration, turnApproval, route, action, reviewGrant, reviewClaim;
   let consumedControl = false;
   const host = recovery
     ? await reopenHost(t, recovery.target)
@@ -76,6 +76,35 @@ export async function makeDestination(
           waiting?.abort();
           return true;
         },
+        {
+          review: {
+            invalidate: () => {
+              reviewGrant = undefined;
+            },
+            check: (target) => {
+              const claim = reviewClaim;
+              if (
+                !claim ||
+                claim.generation !== target.generation ||
+                target.peer !== peer ||
+                target.session !== session ||
+                target.conversation !== conversation ||
+                target.delegation !== delegation_id ||
+                target.attempt !== attempt_id ||
+                target.submission !== accepted?.submission_id
+              )
+                return false;
+              claim.recheck();
+              return (
+                !withdrawn &&
+                !consumedControl &&
+                claim.sameMain() &&
+                !!claim.worker &&
+                host.currentWorker(session) === claim.worker
+              );
+            },
+          },
+        },
       );
   const { root, session, conversation } = host;
   const ref = { peer, session, conversation, attempt: attempt_id };
@@ -110,6 +139,38 @@ export async function makeDestination(
     host,
     // Operator actions only, never on the wire. Replace rather than mutate
     // the grant so revoke-and-regrant cannot authorize an in-flight read.
+    allowReview(caller, receipt) {
+      if (withdrawn || caller !== peer || !matches(accepted, receipt))
+        return refuse();
+      reviewGrant = { ...accepted };
+    },
+    revokeReview() {
+      reviewGrant = undefined;
+    },
+    async readReview(caller, receipt, recheck) {
+      const current = reviewGrant;
+      if (withdrawn || caller !== peer || !matches(current, receipt))
+        return refuse();
+      recheck();
+      await verifyTarget();
+      const marked = await root(async (ctx) =>
+        (await ctx.get(Fence, {})).needsReview(
+          {
+            ...ref,
+            delegation: delegation_id,
+            submission: current.submission_id,
+          },
+          ctx,
+        ),
+      );
+      recheck();
+      const authorizeRelease = () => !withdrawn && current === reviewGrant;
+      if (!marked || !authorizeRelease()) return refuse();
+      return {
+        projection: { ...current, state: "needs-review" },
+        authorizeRelease,
+      };
+    },
     allowRead(caller, receipt) {
       if (withdrawn || caller !== peer || !matches(accepted, receipt))
         return refuse();
@@ -607,7 +668,6 @@ export async function makeDestination(
           )
             confirmationReceipt.disposition = "confirmed";
           if (
-            evidence.outcome === "unknown" ||
             evidence.submissionId !== receipt.submissionId ||
             evidence.plugin !== fixture.name ||
             evidence.text !== "Report the isolated test decision."
@@ -615,6 +675,58 @@ export async function makeDestination(
             return false;
           await verifyTarget();
           if (withdrawn) return false;
+          if (evidence.outcome === "unknown") {
+            if (
+              evidence.reportFree === true &&
+              evidence.inputs === "1" &&
+              evidence.answers === "1" &&
+              evidence.queued === "0" &&
+              !consumedControl
+            ) {
+              const generation = randomUUID();
+              const main = await (
+                await sessionAgent(session, ctx)
+              ).main.watch(ctx);
+              let valid = main.value === conversation;
+              try {
+                main.start(async (frame) => {
+                  if (
+                    frame.kind !== "value" ||
+                    frame.retired ||
+                    frame.value !== conversation
+                  )
+                    valid = false;
+                });
+                void main.closed.then(() => {
+                  valid = false;
+                });
+                await probe.beforeReview?.();
+                await verifyTarget();
+                reviewClaim = {
+                  generation,
+                  worker,
+                  recheck,
+                  sameMain: () =>
+                    valid &&
+                    main.value === conversation &&
+                    host.conversation === conversation,
+                };
+                await fence.markReview(
+                  {
+                    ...ref,
+                    delegation: delegation_id,
+                    submission: receipt.submissionId,
+                    generation,
+                  },
+                  ctx,
+                );
+              } finally {
+                reviewClaim = undefined;
+                await main.stop();
+              }
+            }
+            return false;
+          }
           await probe.beforePublish?.();
           if (withdrawn) return false;
           recheck();

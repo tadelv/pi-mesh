@@ -562,3 +562,22 @@ A scratch last-declaration-wins mutation failed both new cases at `only a
 single explicit report is actionable`; a single valid completion still passed.
 All 72 isolated cases passed. Positive repeated revisions still require
 independently authorized, independently settled evidence under a new ADR.
+
+## ADR 0073 — local settlement review is not an outcome
+
+Two ordinary text answers (including apparent success) left outcome reads
+empty but produced a separate authorized review marker. The original worker
+verified the Durable request, conversation, single input, matching answer,
+empty queue, normal text-only termination and absence of tools. Competing
+reports, a normal reported outcome, lost authority and a changed main at the
+publication barrier produced no review. Roam restart preserved the correct
+review without another worker start; a durable stop blocked it.
+
+Review found two gaps: checking main only before the publication window,
+and a report overtaking an outstanding review. Added a passive main watch
+and target recheck, and invalidation inside the report write transaction.
+The latter test injects a synthetic conflicting server report, not another
+model result. Five scratch mutations failed by name: omitted stop check,
+replacement grant acceptance, skipped original authorization, missing report
+invalidation and skipped target recheck. This proof assumes the isolated
+sole writer and immutable main; a folded watch is not cross-plugin locking.

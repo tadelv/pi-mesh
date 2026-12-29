@@ -417,8 +417,34 @@ export default defineFacet((host) => {
               message.content.length === 2
                 ? message.content[1]
                 : undefined;
+            const answer = answers[0]?.model?.[0];
+            const reportFree =
+              admitted === found.id &&
+              settled &&
+              queued === 0 &&
+              !reports.length &&
+              !confirmation &&
+              !holding &&
+              !open.closing &&
+              settings.value?.known &&
+              !settings.value.ended &&
+              settings.value.main === conversation &&
+              inputs.length === 1 &&
+              answers.length === 1 &&
+              inputs[0]?.id === settled.entry &&
+              answers[0]?.id === settled.answer &&
+              answer?.role === "assistant" &&
+              answer.stopReason === "stop" &&
+              answer.content.length > 0 &&
+              answer.content.every((part) => part.type === "text") &&
+              page.items
+                .filter((e) => e.kind !== "pi.system")
+                .flatMap((e) => e.model ?? [])
+                .map((m) => m.role)
+                .join(",") === "assistant,user";
             return {
               outcome,
+              ...(reportFree ? { reportFree: true } : {}),
               // Test witness only. Match both successful calls to durable results;
               // never promote a sequence of declarations to a revision.
               ...(reports.length === 2 &&
@@ -730,7 +756,13 @@ export default defineFacet((host) => {
             };
           proof = async (context) => {
             const record = await submission!.wait(context);
-            if (record.type !== "input" || record.status !== "done")
+            if (
+              record.type !== "input" ||
+              record.status !== "done" ||
+              record.id !== id ||
+              record.requestId !== requestId ||
+              record.conversationId !== conversationId(conversation)
+            )
               throw forbidden("Not answered");
             return {
               id: record.id,

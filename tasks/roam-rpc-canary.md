@@ -116,3 +116,12 @@ check passed on the staged package. A fresh loopback CLI installation loaded
 the staged package via Apply. No claim that the live Phobos instance has
 loaded it until its own plugin list confirms that. All four existing Pi
 children and the Artemis Roam worker were left in place.
+
+### Live phone verification — ADR 0110
+
+Vid confirmed steering and approving the Artemis codec check from his
+iPhone over WireGuard without operator intervention. The result appeared
+on the phone without a reload. This passes the attended mobile workflow
+for the fixed check. The desktop conversation was not reopened to verify
+the result in this run. This is owner testimony, not a separate audit of
+the attempt, process or transcript. No full cutover or M9 retirement follows.

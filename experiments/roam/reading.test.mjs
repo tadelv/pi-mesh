@@ -179,8 +179,12 @@ for (const retirement of ["disable", "remove"])
         }),
       );
       const client = await server.client(admin, c);
-      const read = (who) =>
-        who.root(async (ctx) => (await ctx.get(History, {})).read({}, ctx), c);
+      const read = (who, target = session) =>
+        who.root(
+          async (ctx) =>
+            (await ctx.get(History, {})).read({ session: target }, ctx),
+          c,
+        );
       await assert.rejects(read(client), /unavailable/i);
       assert.deepEqual(attempts, [], "uncaptured view cannot start anything");
       await assert.rejects(
@@ -291,6 +295,11 @@ for (const retirement of ["disable", "remove"])
       for (const viewport of [DESKTOP, PHONE]) {
         if (viewport === PHONE) server = await server.restart(c);
         const current = await server.client(admin, c);
+        await assert.rejects(
+          read(current, randomUUID()),
+          /unavailable/i,
+          "wrong session link cannot read the pinned snapshot",
+        );
         const page = await read(current);
         assert.deepEqual(
           page.rows.filter((r) => r.role !== "Omitted").map((r) => r.text),
@@ -302,7 +311,7 @@ for (const retirement of ["disable", "remove"])
           c,
         );
         await assert.rejects(read(stranger), /denied|forbidden|owner|access/i);
-        await display(server, admin, viewport, expected);
+        await display(server, admin, viewport, expected, session);
         assert.deepEqual(
           attempts,
           [session],
@@ -380,7 +389,7 @@ for (const retirement of ["disable", "remove"])
       assert.deepEqual(await server.workers(c), {});
     },
   );
-async function display(server, admin, viewport, expected) {
+async function display(server, admin, viewport, expected, session) {
   const issued = await server.host.root(
     async (ctx) =>
       (await ctx.get(SignIns, {})).issue(
@@ -405,7 +414,9 @@ async function display(server, admin, viewport, expected) {
       `localStorage.setItem(${JSON.stringify(SIGN_IN_STORAGE)},${JSON.stringify(issued.token)})`,
     );
     for (let i = 0; i < 2; i++) {
-      await page.open(`${base}/?app=mesh.reading.saved`);
+      await page.open(
+        `${base}/?app=mesh.reading.saved&savedSession=${session}`,
+      );
       await page.wait(`document.querySelectorAll('[data-saved]').length===4`);
       assert.deepEqual(
         await page.evaluate(

@@ -16,6 +16,23 @@ echo '{"name":"mesh.reading","version":"0.0.1","type":"module","peerDependencies
 node_modules/.bin/tsc --jsx react-jsx --noEmit --target es2022 --module nodenext --strict \
   --exactOptionalPropertyTypes --noUncheckedIndexedAccess --noUnusedLocals \
   --allowImportingTsExtensions --skipLibCheck --types node "$scratch/reading/"*.ts*
+if [[ ${1:-} == --navigation ]]; then
+  repo=$PWD
+  intercom=${INTERCOM_MODULES:-$HOME/.pi/agent/npm/node_modules}
+  node experiments/roam/package-plugin.mjs "$scratch/plugin"
+  cp -R experiments/roam/{reading-nav,live-m6.test.mjs,manual-terminal.mjs} "$scratch/"
+  mkdir "$scratch/mesh-plugin"
+  cp "$scratch/plugin/"{plugin,contract}.ts "$scratch/mesh-plugin/"
+  node_modules/.bin/tsc --jsx react-jsx --noEmit --target es2022 --module nodenext --strict \
+    --exactOptionalPropertyTypes --noUncheckedIndexedAccess --noUnusedLocals \
+    --allowImportingTsExtensions --skipLibCheck --types node "$scratch/reading-nav/"*.ts*
+  cd "$scratch"
+  env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH="$PATH" CHROMIUM_BIN="$CHROMIUM_BIN" PI_ROAM_BROWSER_TESTS=1 \
+    M6_AGENT_MODULE="$repo/packages/agent/dist/index.js" M6_PLUGIN_ROOT="$scratch/plugin" MESH_READING_NAV=1 \
+    M6_BROKER_ENTRY="$intercom/pi-intercom/broker/broker.ts" M6_TSX_LOADER="$intercom/tsx/dist/loader.mjs" \
+    node --import @earendil-works/pi-roam/v1/testing/register --test --test-name-pattern='ADR 0101' live-m6.test.mjs
+  exit
+fi
 cd "$scratch"
 env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" PATH="$PATH" CHROMIUM_BIN="$CHROMIUM_BIN" PI_ROAM_BROWSER_TESTS=1 \
   node --import @earendil-works/pi-roam/v1/testing/register --test reading.test.mjs

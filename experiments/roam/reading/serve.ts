@@ -46,10 +46,11 @@ export function viewer(current: () => Readonly<Pin> | undefined) {
       (_, principal, _admitted, self) => {
         const runtime = self.registry(ServerRuntime);
         return {
-          read: async (_, ctx) => {
+          read: async (request, ctx) => {
             const pin = current();
             requireView(
               pin &&
+                request.session === pin.session &&
                 principal.kind === "person" &&
                 principal.person === pin.person,
             );

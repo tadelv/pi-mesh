@@ -21,11 +21,11 @@ const page = obj({
 });
 export type Page = Static<typeof page>;
 export const History = reader.remote("text", {
-  version: 1,
+  version: 2,
   params: {},
   hostAddress: () => Server(),
   admission: obj({}),
-  methods: { read: method(obj({}), page) },
+  methods: { read: method(obj({ session: str() }), page) },
 });
 
 // Only the session's current worker can contribute a local snapshot.

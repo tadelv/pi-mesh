@@ -291,7 +291,7 @@ async function holdExit(release, start) {
   }
 }
 
-async function fixture(closers, dataDir) {
+async function fixture(closers, dataDir, extra = {}) {
   let runner;
   let stateObserver;
   const starts = [];
@@ -323,9 +323,13 @@ async function fixture(closers, dataDir) {
       dataDir,
       plugins: dataDir
         ? [TEST_MODEL_PROVIDER]
-        : [TEST_MODEL_PROVIDER, process.env.M6_PLUGIN_ROOT],
+        : [
+            TEST_MODEL_PROVIDER,
+            process.env.M6_PLUGIN_ROOT,
+            ...(extra.plugins ?? []),
+          ],
       idleMs: 1800,
-      facets: [{ name: "m6.probe", facet: probe }],
+      facets: [{ name: "m6.probe", facet: probe }, ...(extra.facets ?? [])],
     },
     c,
   );
@@ -414,6 +418,7 @@ async function fixture(closers, dataDir) {
     }, c);
   return {
     roam,
+    project,
     admin,
     session,
     port: roam.port,
@@ -2526,3 +2531,38 @@ test(
     }
   },
 );
+
+if (process.env.MESH_READING_NAV === "1")
+  test(
+    "ADR 0101 Mesh navigation to passive text",
+    { timeout: 60000 },
+    async () => {
+      const { proveNavigation } = await import("./reading-nav/trial.mjs");
+      const agent = await import(pathToFileURL(process.env.M6_AGENT_MODULE));
+      const { MeshPanel } = await import(
+        pathToFileURL(join(process.env.M6_PLUGIN_ROOT, "own.ts"))
+      );
+      const base = await mkdtemp(join(tmpdir(), "m8n.")),
+        closers = [],
+        key = randomBytes(32);
+      try {
+        const tls = await transport(base);
+        const a = await machine(agent, key, "a", base, closers, await tls("a"));
+        const b = await machine(agent, key, "b", base, closers, await tls("b"));
+        a.registry.add(b.peer);
+        b.registry.add(a.peer);
+        await proveNavigation({
+          a,
+          b,
+          base,
+          fixture: (extra) => fixture(closers, undefined, extra),
+          setConfig,
+          MeshPanel,
+          untilClause,
+        });
+      } finally {
+        for (const close of closers.reverse()) await close();
+        await rm(base, { recursive: true, force: true, maxRetries: 3 });
+      }
+    },
+  );

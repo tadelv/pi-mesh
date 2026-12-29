@@ -10,18 +10,27 @@ import { appView, InfoIcon, useHeld } from "@earendil-works/pi-roam/v1/web";
 import { History, reader, type Page } from "./contract.ts";
 const messages = reader.messages({ en: { title: "Saved conversation" } });
 function Saved() {
+  const [sessionId] = useState(() => {
+    const ids = new URLSearchParams(window.location.search).getAll(
+      "savedSession",
+    );
+    return ids.length === 1 ? ids[0] : undefined;
+  });
   const held = useHeld(History, {}, []);
   const api = held.kind === "ready" ? held.held.plain : undefined;
   const [snapshot, set] = useState<{ source: typeof api; page?: Page }>();
   useEffect(() => {
-    if (!api) return;
+    if (!api || !sessionId) return;
     const abort = new AbortController();
     const timer = setTimeout(() => {
       abort.abort();
       set({ source: api });
     }, 6000);
     void api
-      .read({}, withAbortSignal(abort.signal, BACKGROUND_CONTEXT))
+      .read(
+        { session: sessionId },
+        withAbortSignal(abort.signal, BACKGROUND_CONTEXT),
+      )
       .then(
         (page) => {
           if (!abort.signal.aborted) set({ source: api, page });
@@ -35,7 +44,8 @@ function Saved() {
       clearTimeout(timer);
       abort.abort();
     };
-  }, [api]);
+  }, [api, sessionId]);
+  if (!sessionId) return <p>Saved conversation unavailable</p>;
   if (!api || snapshot?.source !== api || !snapshot.page)
     return (
       <p role="status">

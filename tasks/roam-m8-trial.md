@@ -1,0 +1,72 @@
+# M8 — Daily-driver trial record
+
+**Planning only, 2026-12-29. No production trial or cutover authorized.**
+Baseline: `feat/roam-m6` at `75e6893` on Phobos and Artemis. Both shared
+installations remain on their restored configuration. Use disposable data,
+identities, grants and isolated services only. Never install a fixture on
+an existing server or expose either test harness to the LAN over HTTP.
+
+## Entry assessment
+
+[The M7 matrix](roam-status-m7.md) supports preparing an attended trial,
+not claiming production readiness. Compare [the original workflow](pi-pocket-roadmap.md#m4--daily-driver-trial).
+A scripted Chromium owner, a phone-sized viewport and Vid on a physical
+phone are three different witnesses. None substitutes for the others.
+
+| M7 clause | Evidence | Limit carried forward |
+| --- | --- | --- |
+| Authorized start and exact outcome | ADRs 0085–86, 0090–91: authenticated acceptance, Durable submission, real local model and packaged history | One fixed isolated assignment; not arbitrary project execution |
+| Steer, abort, irreversible stop | [Physical controls](roam-m7-physical.md), ADRs 0053–55 and 0087 | Dedicated held turn or exact accepted target; no general shared-session control |
+| Scope, unattended decisions, duplicate answers | ADRs 0057–58, 0086–88: both choices, expiry, changed access, missing grant, wrong invocation and duplicate refusal | Automated owner; no standing approval delegation |
+| Lost reply, restart and permission loss | ADRs 0059–60, 0067, 0081: unknown stays unknown, new authority required, enforcing fixture refuses interrupted worker start | ADR 0082 operator replacement exception deferred by owner; no shared execution |
+| Disconnection and one visible notification | [Physical expiry with a living worker](roam-m7-physical.md#adr-0090--disconnected-origin-real-decision-worker-still-alive), [nine-hour local cold case](roam-m7-evidence.md#nine-hour-cold-interval--passed-on-phobos), ADR 0091 unattended sample | Complementary tests, **not** a single overnight two-host run. M7.7 combined scenario remains unverified |
+
+## First attended run — not started
+
+Prerequisite: record approval for a specific isolated setup, secure viewer
+route and cleanup. The present fixtures do **not** implement the complete
+phone-driven workflow. Keep this table unpassed until it works without
+operator commands. Use an actual answerable request, not the historical
+`input-required` label or its notice.
+
+1. On desktop, select the two private sessions. Record host, origin/main,
+   worker incarnation, assignment, target, attempt and expected writer count.
+2. Start once. Match authenticated acceptance and submission. Disconnect
+   the origin and restart its disposable Roam server while work is pending.
+3. On the physical phone over WireGuard, authenticate independently on the
+   owning host. Answer the original pending request once. Confirm a stale
+   answer cannot act. Neither a link nor a follow-up is permission.
+4. Exercise a separately authorized steer on the intended active turn.
+   Reopen the original desktop conversation. Compare exact identities,
+   transcript entries, process counts and panel decision with agent evidence.
+5. Record every manual workaround, duplicate, unavailable state or SSH step.
+   A manual recovery cannot pass the no-intervention gate. Preserve uncertainty;
+   never repeat an unconfirmed start, control, approval or handoff.
+
+## Promotion and rollback
+
+[ADR 0020](../docs/adr/0020-use-pi-durable-for-agent-spawning.md#promotion-gate)
+and [ADR 0035](../docs/adr/0035-roam-session-host.md#before-switching) still
+apply. Record build, platform, configuration and dated evidence per cell.
+
+| Required check | Isolated macOS | Linux | Actual fleet including Pi |
+| --- | --- | --- | --- |
+| Configured Pi, extensions and model compatibility | Partial M5 and local inference | Open | Open |
+| Closed execution gate after restart; terminal stop | Fixture only, known host limitation | Open | Open |
+| Two clients, writer exclusion and TUI attachment | Open; terminal participation is not attachment | Open | Open |
+| Secret filtering, overflow, reconnect | Partial transport and reconnect | Open | Open |
+| Independent operation without a control plane | Two disposable Macs | Open | Open |
+
+**Rollback:** abort the trial on wrong identity, uncertain action or access
+loss. Withdraw only trial grants, stop only identified disposable listeners
+and workers, verify no trial routes remain and confirm original HTTPS,
+signed Mesh, Pocket and dashboard access. Keep evidence separate from
+private keys. Do not remove historical readers, change service launch files,
+redirect production traffic or replace a credential to finish a test.
+
+**Maintenance:** additional adapters, scoped grants, outbox, diagnostics,
+fixture upkeep, certificate renewal and independent Roam operations are
+costs. Nothing was retired in M7. Measure operator steps, recovery burden,
+code and service count against the existing stack before proposing removal.
+No demonstrated net reduction yet. Require a separate owner decision before
+cutover; no M9 removals follow from starting M8 planning.

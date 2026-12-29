@@ -4,6 +4,12 @@ Agreed M7 scope, not a wire change. In the first M6 delegation Artemis's Pi proc
 
 ## Acceptance status — isolated trials, not a cutover
 
+**Proceed to [M8 planning](roam-m8-trial.md), not shared execution.** The
+nine-hour cold test checks duration and duplicate suppression. The separate
+52.46 s two-Mac test checks a real decision, discovery expiry, a living
+worker, restarted origin and matching owner evidence. Together they justify
+preparing the next trial; they do not close the combined M7.7 scenario.
+
 | Area | Demonstrated | Still open |
 | --- | --- | --- |
 | M7.1 relationships | [Exact binding and opt-out through an actual model switch, compaction and restart](roam-m71-continuity.md); late passive outcome | Authenticated loopback placement also verified; not a physical or real-model compaction trial |

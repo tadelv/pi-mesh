@@ -95,6 +95,10 @@ status and control capabilities rather than building a parallel monitoring syste
 
 ## M8 — Daily-driver trial and cutover decision
 
+**[Trial planning started](roam-m8-trial.md); attended workflow not run.**
+M7 demonstrated the long cold interval and the live-worker disconnection
+separately. Do not count those as an overnight two-host run or a release gate.
+
 Repeat the [M4 workflow](pi-pocket-roadmap.md#m4--daily-driver-trial) through
 Roam. Verify [ADR 0020's promotion checks](../docs/adr/0020-use-pi-durable-for-agent-spawning.md#promotion-gate)
 on macOS, Linux and the actual fleet. Record unresolved gaps, rollback steps

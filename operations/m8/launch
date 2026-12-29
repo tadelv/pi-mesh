@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+umask 077
+release=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+root="$HOME/.local/share/pi-mesh-m8/state"
+cli="$HOME/.pi/agent/install/releases/1.12.0/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+test -r "$cli" && test -d "$root/spent" || exit 1
+cd "$release"
+/usr/bin/shasum -a 256 -c SHA256SUMS >/dev/null
+exec /usr/bin/env -i PATH=/opt/homebrew/bin:/usr/bin:/bin HOME="$root" CODEC_PI="$cli" PI_SKIP_VERSION_CHECK=1 PI_OFFLINE=1 /opt/homebrew/bin/node "$release/destination.mjs" "$root"

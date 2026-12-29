@@ -39,26 +39,60 @@ export async function freshAgent(t, fixture = {}) {
     piBinary: binary,
     sessionsRoot,
   });
-  const jobs = new mesh.JobManager({
-    spawnJob: (spec, report) => {
-      assert.equal(starts, 0, "one disposable process only");
-      assert.equal(spec.peerId, id);
-      assert.equal(spec.originKind, "control");
-      assert.equal(spec.cwd, project);
-      assert.equal(spec.project, "trial");
-      assert.equal(spec.interactive, true);
-      assert.equal(spec.model, undefined);
-      assert.equal(spec.sessionFile, undefined);
-      starts++;
-      return spawn(spec, {
-        ...report,
-        event: (event) => {
-          events.push(event.type);
-          report.event?.(event);
-        },
-      });
-    },
-  });
+  const spawnJob = (spec, report) => {
+    assert.equal(starts, 0, "one disposable process only");
+    assert.equal(spec.peerId, id);
+    assert.equal(spec.originKind, "control");
+    assert.equal(spec.cwd, project);
+    assert.equal(spec.project, "trial");
+    assert.equal(spec.interactive, true);
+    assert.equal(spec.model, undefined);
+    assert.equal(spec.sessionFile, undefined);
+    starts++;
+    return spawn(spec, {
+      ...report,
+      event: (event) => {
+        events.push(event.type);
+        report.event?.(event);
+      },
+    });
+  };
+  if (fixture.lease) {
+    const { serveCodecLease } = await import(
+      join(env.M7_ROOT, "packages/agent/dist/codec-lease.js")
+    );
+    const options = {
+      ...fixture.lease,
+      nonce,
+      control: id,
+      local: peerId,
+      credential: key,
+      cwd: project,
+      sessionsRoot,
+      runsTmp: home,
+      spawn: spawnJob,
+    };
+    const lease = await serveCodecLease(options);
+    t.after(async () =>
+      assert.equal(
+        await lease.close(),
+        "closed",
+        "dedicated job exit confirmed",
+      ),
+    );
+    return {
+      project,
+      nonce,
+      peerId,
+      id,
+      events,
+      sessionsRoot,
+      starts: () => starts,
+      lease,
+      reopen: () => serveCodecLease(options),
+    };
+  }
+  const jobs = new mesh.JobManager({ spawnJob });
   const presence = new mesh.SessionPresence();
   const opts = {
     jobs,

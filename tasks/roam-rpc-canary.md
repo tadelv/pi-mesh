@@ -73,3 +73,29 @@ destination registry for the fixed codec check only. No CLI, default registry
 or active service change. Removing its one-use check failed both concurrent
 and lost-receipt dispatch assertions. The production client, dedicated
 transport, lifecycle guard and private origin integration are still required.
+
+### ADR 0109 — 29 December 2026, 19:02 UTC
+
+Installed the [inactive codec release](../operations/m8/README.md) on both
+Macs. Manifest digest `1795c777adb7789e85caa036a64d8f715e990e3e08432689dd145260ce050b76`,
+all nine entries verified per host. Not selected for automatic launch. No
+credential, grant, active service or Roam plugin installed. Both production
+state trees are separate from the single-run verification data.
+
+Exercised these exact installed bytes with fresh private operator roots,
+65-second lease, separate disposable Phobos Roam and desktop/phone Chromium.
+Artemis job `e1bc1b6a-d9e4-4891-a832-4a79ba7a03ba`, session
+`01a2c32e-eb46-7479-abd3-b757217a5945`, input `7148733d`, PID 32913.
+One dispatch, six authenticated session reads, independently checked 27
+passes and zero skips. Same Phobos session
+`01a2c32e-d9d9-7285-8734-eae33a74973f` worker 88192 before/after, entries
+8/12 and 13/16. Listener 41003 closed after expiry, job and dedicated
+server gone, both harness exits 0. Both original HTTPS sites 200. No
+production restart. Four existing Mesh children and Roam worker unchanged.
+
+20 RPC checks passed, including automatic expiry during a live dialog,
+rejected HTTP bootstrap and refused nonce reuse. Removing nonce consumption
+in a scratch bundle failed `spent grant cannot restart`. The owner waiver
+covered the attended rerun. This automated release check is **not** a live
+origin deployment or evidence for arbitrary work. Production origin authority
+and supervision remain required.

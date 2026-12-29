@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-/* global AbortSignal */
+/* global AbortSignal, fetch */
 import { prepare, runCheck, passing } from "./rpc-fixture/check.mjs";
 import { makeView } from "./rpc-fixture/view.mjs";
 import { inspect, packagedStore } from "./rpc-fixture/overseer.mjs";
 import { env } from "node:process";
 import { randomBytes } from "node:crypto";
-import { attachTrial, pairedExchange } from "./rpc-fixture/paired.mjs";
+import { pairedExchange } from "./rpc-fixture/paired.mjs";
 import { access, realpath, mkdtemp, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PHONE, DESKTOP } from "@earendil-works/pi-roam/v1/testing";
 import {
+  observe,
   auditDestination,
   freshAgent,
   controller,
@@ -20,7 +21,7 @@ import { stage } from "./rpc-fixture/trial.mjs";
 import { makeHost } from "./fence-fixture/host.mjs";
 import { choose } from "./fence-fixture/inbox-browser.mjs";
 
-async function paired(t) {
+async function paired(t, lifetime = 60000) {
   const {
     makeRoamPki,
     loopback: host,
@@ -42,13 +43,22 @@ async function paired(t) {
   const key = randomBytes(32);
   const local = await freshAgent(t, {
     key,
-    attach: attachTrial(
-      t,
-      peer,
-      { host, fingerprint256: client.fingerprint256 },
-      { ...server, ca },
-    ),
+    lease: {
+      ledger: await realpath(await mkdtemp(join(env.TMPDIR, "grant-"))),
+      expires: Date.now() + lifetime,
+      listen: peer,
+      client: { host, fingerprint256: client.fingerprint256 },
+      tls: { ...server, ca },
+    },
   });
+  await assert.rejects(
+    fetch(
+      `http://127.0.0.1:${local.lease.bootstrapPort}/.well-known/agent-card.json`,
+      { signal: AbortSignal.timeout(2000) },
+    ),
+    /fetch failed/,
+    "bootstrap cannot serve HTTP",
+  );
   const auth = { id: local.id, peerId: local.peerId, key };
   const tryList = async (link) => link.call("process.list", {});
   const channel = pairedExchange(peer, { ...client, ca });
@@ -282,4 +292,47 @@ test("ADR 0105: reject suite replacement, missing cases and skips", async () => 
   await rename(path, path + ".original");
   await writeFile(path, 'throw Error("should not execute")', { flag: "wx" });
   await assert.rejects(runCheck(dir), /Reviewed suite pin changed/);
+});
+
+test(
+  "ADR 0109 origin disappearance expires held Pi and spent grant cannot reopen",
+  { timeout: 25000 },
+  async (t) => {
+    const agent = await paired(t, 7000);
+    const job = await agent.call("process.spawn", {
+      cwd: agent.project,
+      project: "trial",
+      interactive: true,
+      prompt: `Run codec suite 5425334 · ${agent.nonce}`,
+    });
+    await observe(
+      async () =>
+        (await agent.call("session.decisions", { job_id: job.job_id }))
+          .decisions.length === 1,
+      "must have a real pending question before disconnect",
+    );
+    assert.equal(agent.starts(), 1);
+    assert.equal(
+      await agent.lease.done,
+      "closed",
+      "lease expiry must observe terminal exit",
+    );
+    await assert.rejects(
+      agent.call("process.list", {}),
+      /ECONNREFUSED/,
+      "expired listener refuses new clients",
+    );
+    await assert.rejects(access(join(agent.project, "report.json")), {
+      code: "ENOENT",
+    });
+  },
+);
+test("ADR 0109 restart cannot rearm the same nonce even with time remaining", async (t) => {
+  const agent = await paired(t);
+  assert.equal(await agent.lease.close(), "closed");
+  await assert.rejects(
+    agent.reopen(),
+    { code: "EEXIST" },
+    "reservation survives listener closure",
+  );
 });

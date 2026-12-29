@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+/* global AbortController, AbortSignal */
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { until, Workspace } from "@earendil-works/pi-roam/v1";
+import { until, Workspace, withAbortSignal } from "@earendil-works/pi-roam/v1";
 import {
   SessionWorkspace,
   SessionControl,
@@ -17,6 +18,7 @@ export async function makeDestination(
   { peer, destinationId, delegation_id, attempt_id },
   script,
   recovery,
+  probe = {},
 ) {
   if (!destinationId || !peer || peer === destinationId)
     throw Error("Distinct pinned peers required");
@@ -24,6 +26,7 @@ export async function makeDestination(
     consumed = false,
     check;
   const checks = new Map();
+  let waiting;
   let stopGeneration, turnApproval, route, action;
   let consumedControl = false;
   const host = recovery
@@ -70,6 +73,7 @@ export async function makeDestination(
           withdrawn = true;
           check = undefined;
           grant = undefined;
+          waiting?.abort();
           return true;
         },
       );
@@ -109,10 +113,97 @@ export async function makeDestination(
     allowRead(caller, receipt) {
       if (withdrawn || caller !== peer || !matches(accepted, receipt))
         return refuse();
+      waiting?.abort();
       grant = { ...accepted };
     },
     revokeRead() {
+      waiting?.abort();
       grant = undefined;
+    },
+    // ADR 0071: local operator only. Never return the hint as evidence.
+    async observeReport(caller, request, recheck, signal) {
+      const current = grant;
+      if (
+        waiting ||
+        withdrawn ||
+        caller !== peer ||
+        !matches(current, request) ||
+        signal.aborted
+      )
+        return refuse();
+      const controller = new AbortController();
+      waiting = controller;
+      const deadline = performance.now() + 2000;
+      const bound = AbortSignal.any([
+        controller.signal,
+        signal,
+        AbortSignal.timeout(2000),
+      ]);
+      const live = () =>
+        !bound.aborted &&
+        performance.now() < deadline &&
+        !withdrawn &&
+        grant === current;
+      const check = () => {
+        recheck();
+        if (!live()) return refuse();
+      };
+      try {
+        check();
+        await verifyTarget();
+        check();
+        await root(async (ctx) => {
+          const fence = await ctx.get(Fence, {});
+          const status = await fence.reportState(
+            {
+              ...ref,
+              delegation: delegation_id,
+              submission: current.submission_id,
+            },
+            ctx,
+          );
+          if (status === "unavailable") return refuse();
+          await probe.beforeAttach?.(status);
+          check();
+          const watch = await fence.reportHint.watch(
+            withAbortSignal(bound, ctx),
+          );
+          try {
+            check();
+            if (watch.value === "ready") return;
+            if (watch.value !== "empty" || status === "ready") return refuse();
+            const change = Promise.withResolvers();
+            watch.start(async (frame) =>
+              change.resolve(
+                frame.kind === "value" &&
+                  !frame.retired &&
+                  frame.value === "ready",
+              ),
+            );
+            probe.attached?.();
+            if (
+              !(await Promise.race([
+                change.promise,
+                watch.closed.then(() => false),
+              ]))
+            )
+              return refuse();
+          } finally {
+            await watch.stop();
+            probe.detached?.();
+          }
+        });
+        check();
+        const result = await destination.readOutcome(caller, current, check);
+        check();
+        if (!result.authorizeRelease()) return refuse();
+        return {
+          projection: result.projection,
+          authorizeRelease: () => live() && result.authorizeRelease(),
+        };
+      } finally {
+        waiting = undefined;
+      }
     },
     async readOutcome(caller, request, recheck) {
       const current = grant;
@@ -435,10 +526,12 @@ export async function makeDestination(
       );
     },
     withdraw() {
+      waiting?.abort();
       withdrawn = true;
       check = undefined;
     },
     async stop() {
+      waiting?.abort();
       withdrawn = true;
       check = undefined;
       return root(async (ctx) => (await ctx.get(Fence, {})).terminal(ref, ctx));
@@ -520,6 +613,8 @@ export async function makeDestination(
           )
             return false;
           await verifyTarget();
+          if (withdrawn) return false;
+          await probe.beforePublish?.();
           if (withdrawn) return false;
           recheck();
           return await fence.publish(

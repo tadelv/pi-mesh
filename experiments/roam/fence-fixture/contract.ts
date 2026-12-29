@@ -30,7 +30,7 @@ export const Seal = fixture.registry<StopGrant, StopGrant | undefined>("seal", {
 });
 const kind = oneOf("input-required", "failed", "completed");
 export const Fence = fixture.local("control", {
-  version: 1,
+  version: 2,
   params: {},
   members: {
     reserve: method(obj(reference), bool()),
@@ -38,6 +38,8 @@ export const Fence = fixture.local("control", {
     bind: method(obj(bound), bool()),
     stopAccepted: method(stopRequest, oneOf("fenced", "exit-confirmed")),
     publish: method(obj({ ...bound, kind }), bool()),
+    reportHint: oneOf("empty", "ready", "closed"),
+    reportState: method(obj(bound), oneOf("absent", "ready", "unavailable")),
     readReport: method(
       obj(bound),
       nullable(obj({ kind, requestId: opt(str()) })),

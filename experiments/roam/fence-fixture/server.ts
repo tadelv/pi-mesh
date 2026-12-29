@@ -2,6 +2,9 @@
 // ADR 0049. Never install on a shared server: deliberately refuses ALL other workers.
 import {
   contribute,
+  obj,
+  query,
+  eq,
   allow,
   deny,
   constant,
@@ -190,6 +193,75 @@ export default defineFacet((host) => {
     const rows = self.table(Slot),
       targets = self.table(Target);
     const runtime = self.registry(ServerRuntime);
+    const reportQueries = self.queries(
+      reports,
+      { map: ({ slot }) => ({ slot }) },
+      {
+        one: [
+          obj({}),
+          () => query(Reports).where((row) => eq(row.slot, key.slot)),
+        ],
+      },
+    );
+    const slotQueries = self.queries(
+      rows,
+      { map: ({ stopped }) => ({ stopped }) },
+      {
+        one: [
+          obj({}),
+          () => query(Slot).where((row) => eq(row.slot, key.slot)),
+        ],
+      },
+    );
+    const reportRows = self.liveQuery(reportQueries.one, {}, { first: 1 });
+    const slotRows = self.liveQuery(slotQueries.one, {}, { first: 1 });
+    const inspect = (
+      ref: {
+        session: SessionId;
+        peer: string;
+        attempt: string;
+        conversation: string;
+        delegation: string;
+        submission: string;
+      },
+      ctx: Context,
+    ) =>
+      self.tx(async (tx) => {
+        const binding = await tx.get(accepted, key);
+        const slot = await tx.get(rows, key),
+          target = await tx.get(targets, key),
+          record = await tx.get(reports, key);
+        if (
+          !binding ||
+          binding.delegation !== ref.delegation ||
+          binding.submission !== ref.submission ||
+          !slot ||
+          slot.stopped ||
+          slot.peer !== ref.peer ||
+          slot.session !== ref.session ||
+          slot.attempt !== ref.attempt ||
+          target?.conversation !== ref.conversation ||
+          sealed
+        )
+          return null;
+        if (!record) return "absent" as const;
+        if (
+          record.delegation !== ref.delegation ||
+          record.submission !== ref.submission ||
+          (record.kind === "input-required"
+            ? typeof record.requestId !== "string" ||
+              !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+                record.requestId,
+              )
+            : !["completed", "failed"].includes(record.kind) ||
+              record.requestId !== undefined)
+        )
+          return null;
+        return {
+          kind: record.kind,
+          ...(record.requestId ? { requestId: record.requestId } : {}),
+        };
+      }, ctx);
     return {
       reserve: async (ref, ctx) => {
         const deadline = performance.now() + 5000;
@@ -310,39 +382,27 @@ export default defineFacet((host) => {
           });
           return true;
         }, ctx),
-      readReport: async (ref, ctx) =>
-        self.tx(async (tx) => {
-          const binding = await tx.get(accepted, key);
-          const slot = await tx.get(rows, key),
-            target = await tx.get(targets, key),
-            record = await tx.get(reports, key);
-          if (
-            !binding ||
-            binding.delegation !== ref.delegation ||
-            binding.submission !== ref.submission ||
-            !slot ||
-            slot.stopped ||
-            slot.peer !== ref.peer ||
-            slot.session !== ref.session ||
-            slot.attempt !== ref.attempt ||
-            target?.conversation !== ref.conversation ||
-            !record ||
-            record.delegation !== ref.delegation ||
-            record.submission !== ref.submission ||
-            (record.kind === "input-required"
-              ? typeof record.requestId !== "string" ||
-                !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
-                  record.requestId,
-                )
-              : !["completed", "failed"].includes(record.kind) ||
-                record.requestId !== undefined)
-          )
-            return null;
-          return {
-            kind: record.kind,
-            ...(record.requestId ? { requestId: record.requestId } : {}),
-          };
-        }, ctx),
+      reportHint: self.derive(
+        [reportRows, slotRows],
+        ([{ rows: reports }, { rows: slots }]) =>
+          !slots[0] || slots[0].stopped
+            ? ("closed" as const)
+            : reports.length
+              ? ("ready" as const)
+              : ("empty" as const),
+      ),
+      reportState: async (ref, ctx) => {
+        const result = await inspect(ref, ctx);
+        return result === null
+          ? "unavailable"
+          : result === "absent"
+            ? "absent"
+            : "ready";
+      },
+      readReport: async (ref, ctx) => {
+        const result = await inspect(ref, ctx);
+        return result === "absent" ? null : result;
+      },
       phase: async (_input, ctx) => {
         const row = await rows.get(key, ctx);
         return !row ? "empty" : row.stopped ? "stopped" : "reserved";

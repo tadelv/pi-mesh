@@ -502,3 +502,20 @@ one new pass, including fresh outcome, eligibility and release checks.
 This reacts to **local readiness for a known result**. It does not discover
 new remote outcomes. The initial trigger and grants remain explicit, and the
 one-writer fixture still excludes other inputs and changes of policy.
+
+## ADR 0071 — passive destination report observation
+
+An isolated server-local Chord live query tracks the single committed report
+and terminal fence. Its initial value covers a commit between the authorized
+absence check and watch attachment. Only a fresh exact read can release a
+result. The test pauses publication after real worker settlement, not inside
+a transaction. The first experiment exposed a required Chord private query
+argument schema; a separate race control exposed premature release of the
+fixture barrier. The corrected race requires `absent` before it commits.
+
+All 68 isolated cases passed. Publication before, during and after attachment
+released the exact recorded decision. Replacement grant, stop, cancellation
+and deadline released nothing; the observer detached. Disabling only the
+live frame handler failed `committed report must wake the pre-publication
+observer` while the already-committed restart case passed. This is not a
+remote signal or an automatic continuation.

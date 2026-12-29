@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+/* global AbortController */
 import { performance } from "node:perf_hooks";
 import { Fence, Placement } from "./fence-fixture/contract.ts";
 import { SessionControl } from "@earendil-works/pi-roam/v1/sessions";
@@ -834,3 +835,144 @@ test(
     assert.deepEqual(dest.host.starts, [dest.host.session]);
   },
 );
+
+for (const mode of [
+  "after attach",
+  "before attach",
+  "race",
+  "regrant",
+  "stop",
+  "cancel",
+  "deadline",
+])
+  test(
+    `ADR 0071 committed observation: ${mode}`,
+    { timeout: 15000 },
+    async (t) => {
+      const tuple = request();
+      const publish = Promise.withResolvers(),
+        ready = Promise.withResolvers(),
+        attached = Promise.withResolvers();
+      let watches = 0,
+        stops = 0,
+        initial;
+      const dest = await makeDestination(
+        t,
+        { peer, destinationId, ...tuple },
+        undefined,
+        undefined,
+        {
+          beforePublish: () => {
+            ready.resolve();
+            return publish.promise;
+          },
+          beforeAttach: async (status) => {
+            initial = status;
+            if (mode === "race") {
+              publish.resolve();
+              assert.equal(await dest.observed(), true);
+            }
+          },
+          attached: () => {
+            watches++;
+            attached.resolve();
+          },
+          detached: () => stops++,
+        },
+      );
+      const receipt = await dest.place(peer, tuple, () => {});
+      await Promise.race([
+        ready.promise,
+        dest
+          .observed()
+          .then(() =>
+            assert.fail("report missing before the publication barrier"),
+          ),
+      ]);
+      const cancel = new AbortController();
+      const observe = (caller = peer, target = receipt) =>
+        dest.observeReport(caller, target, () => {}, cancel.signal);
+      await assert.rejects(observe(), /approval unavailable/);
+      dest.allowRead(peer, receipt);
+      await assert.rejects(observe(randomUUID()), /approval unavailable/);
+      await assert.rejects(
+        observe(peer, { ...receipt, submission_id: "999999" }),
+        /approval unavailable/,
+      );
+      assert.equal(stops, 0);
+      if (mode === "before attach") {
+        publish.resolve();
+        assert.equal(await dest.observed(), true);
+        await dest.host.restart();
+      }
+      const began = performance.now();
+      const result = observe();
+      if (mode !== "before attach" && mode !== "race") {
+        await Promise.race([
+          attached.promise,
+          result.then(() => assert.fail("result before durable report")),
+        ]);
+        assert.equal(watches, 1);
+        await assert.rejects(
+          observe(),
+          /approval unavailable/,
+          "concurrent second observer refused",
+        );
+      }
+      if (["regrant", "stop", "cancel", "deadline"].includes(mode)) {
+        const refused = assert.rejects(
+          result,
+          /approval unavailable/,
+          "invalidated waiter cannot release",
+        );
+        if (mode === "regrant") {
+          dest.revokeRead();
+          dest.allowRead(peer, receipt);
+        }
+        if (mode === "stop") {
+          dest.allowStop(peer, receipt);
+          await dest.stopAccepted(peer, receipt);
+        }
+        if (mode === "cancel") cancel.abort();
+        await refused;
+        if (mode === "deadline")
+          assert.ok(
+            performance.now() - began >= 1950,
+            "authorized empty observation waited for its deadline",
+          );
+        else
+          assert.ok(
+            performance.now() - began < 1800,
+            "invalidation detaches without waiting for expiry",
+          );
+        publish.resolve();
+        assert.equal(await dest.observed(), mode !== "stop");
+      } else {
+        if (mode === "after attach") publish.resolve();
+        const observed = await result.catch((e) => {
+          if (mode !== "after attach") throw e;
+          assert.fail(
+            "committed report must wake the pre-publication observer",
+          );
+        });
+        assert.equal(await dest.observed(), true);
+        assert.equal(observed.authorizeRelease(), true);
+        assert.deepEqual(
+          observed.projection,
+          (await dest.readOutcome(peer, receipt, () => {})).projection,
+          "wake corresponds to the exact committed decision",
+        );
+        assert.equal(observed.projection.revision, 1);
+        assert.equal(observed.projection.outcome.kind, "input-required");
+        dest.revokeRead();
+        assert.equal(observed.authorizeRelease(), false);
+      }
+      assert.equal(initial, mode === "before attach" ? "ready" : "absent");
+      assert.equal(stops, 1, "one observation detached before return");
+      assert.deepEqual(
+        dest.host.starts,
+        [dest.host.session],
+        "report observation cannot demand another worker",
+      );
+    },
+  );

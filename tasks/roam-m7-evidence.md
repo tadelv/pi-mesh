@@ -867,3 +867,18 @@ and rejection of stale discovery, without extending either deadline.
 
 [Physical evidence](roam-m7-physical.md#adr-0088--native-worker-permission-on-the-destination).
 Final gate: 132 ordinary cases, 3 Chromium Inbox cases and workspace build, typecheck, lint, formatting, unit and browser gates all passed after the fixture readiness fix. Four credential-dependent Pi cases skipped in the isolated workspace.
+
+## ADR 0089 — Isolated inference checks
+
+`node --test experiments/roam/inference-codec.test.mjs`: 27 tests. With
+`ROAM_MODULES` set, `bash experiments/roam/test-inference.sh text` and
+`bash experiments/roam/test-inference.sh declare` use a local stub, not a
+model. Optional second argument for `declare`: `input`, `other`, `extra`,
+`redirect`, `oversize` or `settlement`. All eight stock offline runs passed.
+Unrelated input sent nothing; refused first responses released no tool;
+a refused settlement retained one prior declaration but no positive answer.
+The stub requires exact constant-built payloads without credentials. Checks
+also reject mismatched results, a missing success flag, wrong main and a
+consumed grant. An early offline plugin load used a registry outside its
+object scope; the corrected contribution loads and serves both scenarios.
+Strict standalone typecheck, scoped lint and formatting passed.

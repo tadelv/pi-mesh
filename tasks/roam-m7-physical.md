@@ -339,3 +339,30 @@ zero queued, one destination worker and no origin start. Both servers
 restarted; unchanged origin evidence, no second worker or dispatch. Both
 pairs exited 0. Earlier `allow.log` and `deny.log` predated the independent
 invocation check. No remote answer grant or unattended rearming demonstrated.
+
+## ADR 0089 — Real local model inside a disposable Artemis worker
+
+On Artemis, Node 26.15.1 and stock Roam 1.12.0, a temporary keyless provider
+used a separate Ollama process, not the normal listener. Verified preinstalled
+`gemma4:12b` manifest `4eb23ef187e2c5462566d6a1d3bbbc2f1346d0b4327cbb66d58fffbcc9b2b05c`;
+private copy-on-write model files, isolated homes and environment, no cloud or
+pruning, loopback-only listener 49439. The disposable processes and children
+were sandboxed to local IP and Unix sockets. This is not a claim that the
+sandbox permits only the model endpoint; the adapter hardcodes the one route.
+No device policy or live provider changes. Both runs closed their listener.
+
+- `h89/text2.log`: one real chat POST, uppercase transformation of a fresh
+  nonce, main input 8 → final answer 12. No tools.
+- `h89/declare2.log`: two real chat POSTs. Input 8 → one native
+  `report_attempt({kind:"input-required"})` → successful tool result with
+  matching local ID → exact `RECORDED`, answer 16. Exclusive phase and
+  execution witnesses. No free-text conversion or synthetic final answer.
+
+The first process profile refused Roam's local IPC. A fresh offline preflight
+allowed Unix sockets. The first model probes each rejected an unfamiliar
+response shape after one POST: an extra cached-token counter, then native
+call-ID metadata. Separate synthetic format probes identified those fields;
+the decoder now accepts only bounded valid metadata and never forwards the
+ID. No ambiguous send was repeated. This is a test-owner-authored local
+challenge, **not** a Mesh submission, live credential test or proof of task
+success. See [the boundary](../docs/research/roam-isolated-inference.md).

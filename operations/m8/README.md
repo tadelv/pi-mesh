@@ -44,3 +44,31 @@ independently authorized production origin and supervision exist.
 
 Rollback of an inactive release means leaving it unselected. Retain receipts,
 spent markers and existing services. No host configuration change is needed.
+
+## ADR 0110 — Phobos origin
+
+The release alone remains inactive. The separately deployed `mesh.codec`
+plugin provides `artemis_codec_check` only for an owner-approved check in a
+private main under the pinned pi-mesh project. Do not use shared sessions.
+After staging in the Pi's own plugins folder the owner can Apply when idle;
+no Pi version change or Artemis restart. Check `mesh.codec` is loaded before
+asking for a run. Do not Apply from the conversation rolling out the plugin.
+
+1. In a fresh private Phobos pi-mesh session, ask for `artemis_codec_check`.
+2. In Inbox approve Start once. The server provisions a one-use Artemis
+   service only after this decision, using the fixed supervisor over SSH for
+   operator staging. All signed control and evidence travel directly over
+   mTLS. No SSH agent or port forwarding. No general shell or model choice.
+3. In Inbox on desktop or phone choose Steer once, Abort run, Stop job or
+   Do not authorize. Steering requires a separate Run tests once decision.
+   Each decision lasts 105 seconds. A late answer may be refused.
+4. Return to the same conversation. A verified result comes back through the
+   pending tool call, not a second queued prompt. No replay. A lost result
+   is unknown; inspect before taking any other action. Do not remove markers.
+
+`operations/m8/pack.mjs` bundles the origin with an explicit server directory,
+project and owner. `operations/m8/supervisor.mjs` must already be installed on
+Artemis under its hash, with the fixed manifest-pinned release. Base tests:
+`ROAM_MODULES=<stock node_modules> bash operations/m8/test-origin.sh` checks
+shared denial and private decline with stock Roam. `M8_HARDWARE=1` instead
+provisions a real one-use cross-host job, so only run with explicit scope.

@@ -99,3 +99,20 @@ in a scratch bundle failed `spent grant cannot restart`. The owner waiver
 covered the attended rerun. This automated release check is **not** a live
 origin deployment or evidence for arbitrary work. Production origin authority
 and supervision remain required.
+
+### ADR 0110 — 29 December 2026
+
+Installed the fixed supervisor on Artemis and staged the owner-pinned
+`mesh.codec` plugin in Phobos's own plugins folder. No production Apply or
+restart during the rollout turn. Both Roam instances already online. The
+current rollout conversation is shared and not eligible for execution.
+
+Automatic provisioning, native Inbox decisions and a verified same-turn
+result passed twice with disposable stock Phobos origins and actual Artemis
+Pi. The original owner-only main received the fixed result, shared origin
+was refused, and a second invocation was refused. Separate decline passed.
+The 20 RPC regressions passed during integration. Strict TS and stock plugin
+check passed on the staged package. A fresh loopback CLI installation loaded
+the staged package via Apply. No claim that the live Phobos instance has
+loaded it until its own plugin list confirms that. All four existing Pi
+children and the Artemis Roam worker were left in place.

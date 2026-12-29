@@ -4,6 +4,7 @@ import {
   arr,
   bool,
   type Ctx,
+  type Context,
   defineFacet,
   eq,
   forbidden,
@@ -922,7 +923,7 @@ export function serveAttemptStore(host: RoamFacetHost): void {
  * exact stable origin on every call. Return null to deny; never trust a scope
  * selected by the browser or model. The local store itself grants nothing.
  */
-export function attemptsForOrigin<C extends Ctx>(
+export function attemptsForOrigin<C extends Context & Pick<Ctx, "get">>(
   ctx: C,
   authorizeOrigin: (ctx: C) => Promise<AttemptOrigin | null>,
 ) {
